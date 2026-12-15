@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ams-core",
+    "crates/ams-ui",
+    "crates/arm-core",
+    "crates/arm-ui",
+    "crates/arm-curve-core",
+    "crates/arm-curve-ui",
+    "crates/tx-core",
+    "crates/tx-ui",
+    "crates/rockmag-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

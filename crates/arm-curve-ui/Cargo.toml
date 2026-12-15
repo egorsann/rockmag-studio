@@ -1,0 +1,17 @@
+[package]
+name = "arm-curve-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+build = false
+
+[dependencies]
+arm-curve-core = { path = "../arm-curve-core" }
+eframe = "0.37.0"
+egui = "0.37"
+egui_system_font_provider = "0.37.0"
+rfd = "0.18.0"
+serde_json = "1.0.154"
+sha2 = "0.10"
+ureq = "3"

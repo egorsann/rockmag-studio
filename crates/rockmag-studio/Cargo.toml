@@ -1,0 +1,25 @@
+[package]
+name = "rockmag-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ams-core = { path = "../ams-core" }
+ams-ui = { path = "../ams-ui" }
+arm-core = { path = "../arm-core" }
+arm-ui = { path = "../arm-ui" }
+arm-curve-core = { path = "../arm-curve-core" }
+arm-curve-ui = { path = "../arm-curve-ui" }
+tx-core = { path = "../tx-core" }
+tx-ui = { path = "../tx-ui" }
+eframe = "0.37.0"
+egui = "0.37"
+egui_system_font_provider = "0.37.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+ureq = "3"
+
+[build-dependencies]
+embed-resource = "3"

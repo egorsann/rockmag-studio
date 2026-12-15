@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev
+      - run: cargo test --locked --workspace
+      - run: cargo build --release --locked -p rockmag-studio
+      - name: Package Linux asset
+        run: |
+          mkdir -p dist
+          cp target/release/rockmag-studio dist/rockmag-studio-linux-x64
+          chmod +x dist/rockmag-studio-linux-x64
+          (cd dist && sha256sum rockmag-studio-linux-x64 > rockmag-studio-linux-x64.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --workspace
+      - run: cargo build --release --locked -p rockmag-studio
+      - name: Package Windows asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/rockmag-studio.exe dist/rockmag-studio-windows-x64.exe
+          (cd dist && sha256sum rockmag-studio-windows-x64.exe > rockmag-studio-windows-x64.exe.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/linux-x64/rockmag-studio-linux-x64
+            artifacts/linux-x64/rockmag-studio-linux-x64.sha256
+            artifacts/windows-x64/rockmag-studio-windows-x64.exe
+            artifacts/windows-x64/rockmag-studio-windows-x64.exe.sha256
+          generate_release_notes: true

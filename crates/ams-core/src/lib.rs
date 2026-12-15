@@ -1,0 +1,25 @@
+//! Core of AMS Studio: `.ams` reading and anisotropy maths (no GUI).
+pub mod airm;
+pub mod alteration;
+pub mod ams;
+pub mod coords;
+pub mod core;
+pub mod curvefit;
+pub mod density;
+pub mod depjson;
+pub mod export;
+pub mod georot;
+pub mod ged;
+pub mod gmm;
+pub mod gis;
+pub mod import;
+pub mod lab;
+pub mod orient;
+pub mod owens_table;
+pub mod params;
+pub mod phases;
+pub mod recombine;
+pub mod specset;
+pub mod stats;
+pub mod tensor;
+pub mod tools;
