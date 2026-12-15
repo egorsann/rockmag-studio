@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub struct Prefs {
     pub update_check: bool,
     pub last_dir: Option<PathBuf>,
+    pub last_file: Option<PathBuf>,
     pub vol_corr_enabled: bool,
     pub vol_assumed: f64,
     pub vol_actual: f64,
@@ -17,6 +18,7 @@ impl Default for Prefs {
         Self {
             update_check: true,
             last_dir: None,
+            last_file: None,
             vol_corr_enabled: true,
             vol_assumed: 10.0,
             vol_actual: 3.375,
@@ -66,6 +68,7 @@ impl Prefs {
             match k.trim() {
                 "update_check" => p.update_check = b(),
                 "last_dir" => p.last_dir = pb(),
+                "last_file" => p.last_file = pb(),
                 "vol_corr_enabled" => p.vol_corr_enabled = b(),
                 "vol_assumed" => p.vol_assumed = f().filter(|&x| x > 0.0).unwrap_or(p.vol_assumed),
                 "vol_actual" => p.vol_actual = f().filter(|&x| x > 0.0).unwrap_or(p.vol_actual),
@@ -87,6 +90,7 @@ impl Prefs {
         let mut t = String::new();
         t += &format!("update_check={}\n", b(self.update_check));
         t += &format!("last_dir={}\n", ps(&self.last_dir));
+        t += &format!("last_file={}\n", ps(&self.last_file));
         t += &format!("vol_corr_enabled={}\n", b(self.vol_corr_enabled));
         t += &format!("vol_assumed={:.6}\n", self.vol_assumed);
         t += &format!("vol_actual={:.6}\n", self.vol_actual);
@@ -109,5 +113,6 @@ mod tests {
         assert!(p.vol_corr_enabled);
         assert!((p.vol_assumed - 10.0).abs() < 1e-9);
         assert!((p.vol_actual - 3.375).abs() < 1e-9);
+        assert!(p.last_file.is_none());
     }
 }

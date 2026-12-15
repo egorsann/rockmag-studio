@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tx-core = { path = "../tx-core" }
+chrono = { version = "0.4.41", default-features = false, features = ["clock", "std"] }
 egui = "0.37"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.18.0"

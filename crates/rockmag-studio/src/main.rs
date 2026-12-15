@@ -60,6 +60,7 @@ struct RockMagStudio {
     close_pending: bool,
     close_confirmed: bool,
     startup_path: Option<PathBuf>,
+    startup_target: Option<StudioTab>,
     about_open: bool,
     last_crash: Option<String>,
     ams_render_init: bool,
@@ -70,9 +71,8 @@ impl RockMagStudio {
         cc.egui_ctx
             .add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
         let prefs = Prefs::load();
-        let tab = tab_arg
-            .or_else(|| startup_path.as_deref().map(tab_from_path))
-            .unwrap_or(prefs.active_tab);
+        let startup_target = tab_arg.or_else(|| startup_path.as_deref().map(tab_from_path));
+        let tab = startup_target.unwrap_or(prefs.active_tab);
 
         let mut s = Self {
             prefs,
@@ -84,6 +84,7 @@ impl RockMagStudio {
             close_pending: false,
             close_confirmed: false,
             startup_path,
+            startup_target,
             about_open: false,
             last_crash: crash::take_last(),
             ams_render_init: false,
@@ -91,6 +92,9 @@ impl RockMagStudio {
 
         s.prefs.active_tab = tab;
         s.init_tab(&cc.egui_ctx, tab);
+        if tab_arg.is_some() || startup_target.is_some() {
+            s.prefs.save();
+        }
 
         if std::env::var_os("ROCKMAG_STUDIO_NO_UPDATE_CHECK").is_none() && s.prefs.update_check {
             s.updater.check(&cc.egui_ctx, false);
@@ -99,11 +103,19 @@ impl RockMagStudio {
         s
     }
 
+    fn startup_for(&self, tab: StudioTab) -> Option<PathBuf> {
+        if self.startup_target == Some(tab) {
+            self.startup_path.clone()
+        } else {
+            None
+        }
+    }
+
     fn init_tab(&mut self, ctx: &egui::Context, tab: StudioTab) {
         match tab {
             StudioTab::Ams => {
                 if self.ams.is_none() {
-                    let app = AmsApp::new_embedded(ctx, self.startup_path.clone());
+                    let app = AmsApp::new_embedded(ctx, self.startup_for(StudioTab::Ams));
                     self.ams = Some(app);
                 }
                 if let Some(a) = &self.ams {
@@ -112,7 +124,7 @@ impl RockMagStudio {
             }
             StudioTab::Arm => {
                 if self.arm.is_none() {
-                    let path = self.startup_path.clone().into_iter().collect();
+                    let path = self.startup_for(StudioTab::Arm).into_iter().collect();
                     let app = ArmApp::new_embedded(ctx, path);
                     self.arm = Some(app);
                 }
@@ -122,7 +134,7 @@ impl RockMagStudio {
             }
             StudioTab::ArmCurve => {
                 if self.curve.is_none() {
-                    let app = ArmCurveApp::new_embedded(ctx, self.startup_path.clone());
+                    let app = ArmCurveApp::new_embedded(ctx, self.startup_for(StudioTab::ArmCurve));
                     self.curve = Some(app);
                 }
                 if let Some(a) = &self.curve {
@@ -131,7 +143,7 @@ impl RockMagStudio {
             }
             StudioTab::Tx => {
                 if self.tx.is_none() {
-                    let app = TxApp::new_embedded(ctx, self.startup_path.clone());
+                    let app = TxApp::new_embedded(ctx, self.startup_for(StudioTab::Tx));
                     self.tx = Some(app);
                 }
                 if let Some(a) = &self.tx {
@@ -143,6 +155,7 @@ impl RockMagStudio {
 
     fn switch_tab(&mut self, ctx: &egui::Context, tab: StudioTab) {
         self.prefs.active_tab = tab;
+        self.prefs.save();
         self.init_tab(ctx, tab);
     }
 }

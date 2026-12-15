@@ -240,7 +240,15 @@ pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
 
 /// Draw a small rounded "pill" label (like `.pill.ht`, `.pill.lt` etc. in the CSS).
 pub fn badge(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) {
-    let _ = badge_responsive(ui, label, bg, fg);
+    let galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), FontId::proportional(10.5), fg)
+    });
+    let desired = galley.rect.size() + egui::vec2(10.0, 2.0);
+    let (rect, _resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    let text_pos = rect.center() - galley.rect.size() * 0.5;
+    painter.galley(text_pos, galley, fg);
 }
 
 /// Variant that returns whether the badge was clicked.

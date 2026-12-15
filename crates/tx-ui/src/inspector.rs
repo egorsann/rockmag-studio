@@ -1,13 +1,14 @@
 // crates/tx-ui/src/inspector.rs
+// crates/tx-ui/src/inspector.rs
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use egui::{Color32, Context, CornerRadius, Margin, RichText, Ui};
+use egui::{Color32, CornerRadius, Context, Margin, RichText, Stroke, Ui};
 
 use crate::state::*;
 use crate::theme::*;
-use tx_core::holder::{CorrectedCurve as CorrCurve, SmoothingMode};
-use tx_core::parser::{Segment, RunLabelResult};
+use tx_core::holder::SmoothingMode;
+use tx_core::parser::{CurvePoint, RunLabelResult};
 use tx_core::physics;
 use tx_core::tidy;
 
@@ -18,12 +19,13 @@ pub enum InspectorAction {
     JumpToRange(f64, f64),
     JumpToTemp(f64),
     StartLink(String),
+    SelectRun(String),
     OpenFolder(PathBuf),
     ExportRuns { run_ids: Vec<String>, confirmed: bool },
     ConfirmOverwrite { run_ids: Vec<String>, targets: Vec<PathBuf> },
 }
 
-// ── Helper constants ──────────────────────────────────────────────────────
+// ── Constants ─────────────────────────────────────────────────────────────
 const NOTE_TAGS: &[&str] = &[
     "paramagnetic", "magnetite", "hematite", "pyrrhotite",
     "goethite", "pyrite", "siderite",
@@ -33,36 +35,128 @@ const NOTE_TAGS: &[&str] = &[
 
 const DAY_MS: f64 = 86_400_000.0;
 
+// ── Helpers ───────────────────────────────────────────────────────────────
+fn section_title(ui: &mut Ui, title: &str) {
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(title)
+            .size(11.0)
+            .strong()
+            .color(crate::theme::palette(false).text_muted),
+    );
+}
+
+fn notice_card(ui: &mut Ui, kind: &str, text: RichText) {
+    let pal = palette(false);
+    let (fg, bg) = match kind {
+        "ok" => (pal.ok_fg, pal.ok_bg),
+        "warn" => (pal.warn_fg, pal.warn_bg),
+        _ => (pal.text_muted, pal.panel_alt),
+    };
+    egui::Frame::group(ui.style())
+        .fill(bg)
+        .stroke(Stroke::new(1.0, fg.gamma_multiply(0.5)))
+        .inner_margin(Margin::same(6))
+        .corner_radius(CornerRadius::same(4))
+        .show(ui, |ui| {
+            let icon = match kind { "ok" => "✓", "warn" => "⚠", _ => "ℹ" };
+            ui.horizontal(|ui| {
+                ui.colored_label(fg, icon);
+                ui.label(text.color(fg));
+            });
+        });
+}
+
+#[allow(dead_code)]
+fn soft_notice_with_ok(
+    ui: &mut Ui,
+    text: &str,
+    acked: bool,
+) -> bool {
+    let mut result = acked;
+    let pal = palette(false);
+    egui::Frame::group(ui.style())
+        .fill(if acked { pal.panel } else { pal.warn_bg })
+        .inner_margin(Margin::same(6))
+        .corner_radius(CornerRadius::same(4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(pal.warn_fg, "⚠");
+                ui.label(RichText::new(text).color(if acked { pal.text_muted } else { pal.warn_fg }).size(12.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if acked { "OK ✓" } else { "[OK]" };
+                    let resp = ui.button(RichText::new(lbl).size(11.0));
+                    if resp.clicked() { result = !acked; }
+                });
+            });
+        })
+        .inner;
+    result
+}
+
+fn kv_table<K: AsRef<str>>(ui: &mut Ui, rows: &[(K, String)]) {
+    egui::Grid::new(ui.scope_id().with("kv_table"))
+        .num_columns(2)
+        .min_col_width(112.0)
+        .spacing([10.0, 3.0])
+        .show(ui, |ui| {
+            for (k, v) in rows {
+                ui.add(egui::Label::new(RichText::new(k.as_ref()).color(ui.visuals().weak_text_color()).size(11.5)).extend());
+                ui.add(egui::Label::new(RichText::new(v).size(11.5)).wrap());
+                ui.end_row();
+            }
+        });
+}
+
 // ── Public entry point ────────────────────────────────────────────────────
-/// Renders the right inspector panel for `selected_ids`. Returns any action
-/// the parent frame should act on (e.g. jump the plot, export runs).
 pub fn render_inspector(
     _ctx: &Context,
     ui: &mut Ui,
     state: &mut TxState,
 ) -> InspectorAction {
-    let pal = palette(state.settings.theme == ThemeMode::Dark);
+    let pal = palette(is_dark(state, ui.style().visuals.dark_mode));
 
     if state.selected_ids.is_empty() {
         ui.label(RichText::new("No run selected").color(pal.text_muted));
         return InspectorAction::None;
     }
 
-    if state.selected_ids.len() > 1 {
-        return render_selection_card(ui, state, &pal);
-    }
+    // The whole inspector body lives in a vertical scroll area so the right
+    // panel scrolls smoothly and never snaps/expands horizontally to wide
+    // widgets.
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-    let id = state.selected_ids[0].clone();
-    let Some(run) = state.runs.get(&id).cloned() else {
-        ui.label(RichText::new("Run not found").color(pal.text_muted));
-        return InspectorAction::None;
-    };
+            if state.selected_ids.len() > 1 {
+                return render_selection_card(ui, state, &pal);
+            }
 
-    render_single_run_card(ui, state, &run, &pal)
+            let id = state.selected_ids[0].clone();
+            let Some(run) = state.runs.get(&id).cloned() else {
+                ui.label(RichText::new("Run not found").color(pal.text_muted));
+                return InspectorAction::None;
+            };
+
+            render_single_run(ui, state, &run, &pal)
+        })
+        .inner
 }
 
-// ── Single-run inspector ──────────────────────────────────────────────────
-fn render_single_run_card(
+fn is_dark(state: &TxState, ui_dark: bool) -> bool {
+    match state.settings.theme {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => ui_dark,
+    }
+}
+
+// ── Single-run dispatcher ────────────────────────────────────────────────
+fn render_single_run(
     ui: &mut Ui,
     state: &mut TxState,
     run: &RunItem,
@@ -71,109 +165,123 @@ fn render_single_run_card(
     let mut action = InspectorAction::None;
 
     if run.is_dry_run {
-        action = dry_card(ui, state, run, pal);
+        let a = dry_card(ui, state, run, pal);
+        if a != InspectorAction::None { action = a; }
     } else {
-        action = correction_card(ui, state, run, pal);
+        let a = correction_card(ui, state, run, pal);
+        if a != InspectorAction::None { action = a; }
     }
 
     if !run.is_output && action == InspectorAction::None {
-        let notes_action = notes_card(ui, state, run, pal);
-        if matches!(notes_action, InspectorAction::StartLink(_)) {
-            action = notes_action;
-        }
+        let rid = run.id.clone();
+        let a = notes_card(ui, state, &rid, run, pal);
+        if a != InspectorAction::None { action = a; }
     }
 
     if state.settings.para_enabled && !run.is_dry_run {
-        let para_action = para_card(ui, state, run, pal);
-        if let InspectorAction::JumpToRange(..) | InspectorAction::JumpToTemp(_) = para_action {
-            action = para_action;
+        let rid = run.id.clone();
+        let a = para_card(ui, state, &rid, run, pal);
+        if matches!(a, InspectorAction::JumpToRange(..) | InspectorAction::JumpToTemp(_)) {
+            action = a;
+        } else if action == InspectorAction::None && a != InspectorAction::None {
+            action = a;
         }
     }
 
-    let info_action = run_info_card(ui, run, pal);
-    if let InspectorAction::OpenFolder(_) = &info_action {
-        action = info_action;
+    let a = run_info_card(ui, state, run, pal);
+    if matches!(a, InspectorAction::SelectRun(_)) || matches!(a, InspectorAction::OpenFolder(_)) {
+        action = a;
     }
 
     if !run.is_dry_run && !run.is_output {
-        let export_action = export_card(
-            ui,
-            state,
-            &[run.id.clone()],
-            pal,
-        );
-        if let InspectorAction::ExportRuns { .. } | InspectorAction::ConfirmOverwrite { .. } = &export_action {
-            action = export_action;
+        let rid = run.id.clone();
+        let a = export_card(ui, state, &[rid], pal);
+        if matches!(a, InspectorAction::ExportRuns { .. } | InspectorAction::ConfirmOverwrite { .. }) {
+            action = a;
         }
     }
 
     action
 }
 
-// ── Dry-run (empty holder) card ───────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// DRY-RUN (EMPTY HOLDER) CARD
+// ═══════════════════════════════════════════════════════════════════════════
 fn dry_card(
     ui: &mut Ui,
     state: &mut TxState,
     run: &RunItem,
-    pal: &ThemePalette,
+    _pal: &ThemePalette,
 ) -> InspectorAction {
+    let mut action = InspectorAction::None;
+
     egui::Frame::group(ui.style())
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
+            // Header: "EMPTY HOLDER" + badge
             ui.horizontal(|ui| {
-                ui.heading("Empty Holder");
+                section_title(ui, "EMPTY HOLDER");
+                let pal2 = palette(false);
                 badge_responsive(
                     ui,
-                    if run.is_dry_run { "auto-detected" } else { "marked by you" },
-                    pal.pill_empty_bg,
-                    pal.pill_empty_fg,
+                    if run.is_dry_run { "AUTO-DETECTED" } else { "MARKED BY YOU" },
+                    pal2.pill_empty_bg,
+                    pal2.pill_empty_fg,
                 );
             });
 
-            let desc = if run.kind_label == "HT" {
-                "Empty furnace measurement. Smoothed and subtracted from high-T runs."
-            } else {
-                "Empty cryostat measurement. Smoothed and subtracted from low-T runs."
-            };
-            ui.label(RichText::new(desc).color(pal.text_muted).size(12.0));
+            ui.label(RichText::new(
+                if run.kind_label == "HT" {
+                    "Empty furnace measurement. Smoothed and subtracted from high-T runs."
+                } else {
+                    "Empty cryostat measurement. Smoothed and subtracted from low-T runs."
+                }
+            ).color(_pal.text_muted).size(12.0));
 
-            // Smoothing field for this holder
-            let smooth_action = holder_smoothing_field(ui, state, run, pal, false);
-
-            // Usage list
             ui.add_space(6.0);
-            let used: Vec<&RunItem> = state
-                .runs
-                .values()
-                .filter(|r| {
-                    !r.is_dry_run
-                        && r.kind_label == run.kind_label
-                        && state
-                            .pair_dry(&r.id)
-                            .map(|(d, _)| d.id == run.id)
-                            .unwrap_or(false)
-                })
-                .collect();
 
+            // Segmented smoothing control for this holder
+            let rid = run.id.clone();
+            let smooth_a = segmented_smoothing(ui, state, &rid, &run.curve.rows, false);
+            if smooth_a != InspectorAction::None { action = smooth_a; }
+
+            // Stored-smoothing info
+            let has_stored = tx_core::holder::has_stored_smoothing(&run.curve.rows);
+            let current_smooth = state.smooth_for(&rid);
+            if matches!(current_smooth, SmoothingMode::Stored) && has_stored {
+                let sn = tx_core::holder::stored_smoothing_n(&run.curve.rows);
+                notice_card(ui, "ok", RichText::new(
+                    format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1))
+                ));
+            }
+
+            // List of runs this holder corrects
+            ui.add_space(8.0);
+            let used = state.holder_used_by(&rid);
             if used.is_empty() {
-                ui.label(RichText::new("Not the closest empty holder for any run.").color(pal.text_muted).size(12.0));
+                ui.label(RichText::new("Not the closest empty holder for any run.").color(_pal.text_muted).size(12.0));
             } else {
-                ui.label(format!("Corrects (n={}) run(s):", used.len()));
+                section_title(ui, &format!("CORRECTS {} RUN(S) (n={})", used.len(), used.len()));
                 for u in used.iter().take(12) {
-                    ui.label(RichText::new(&u.stem).color(pal.accent));
+                    let uid = u.id.clone();
+                    if ui.link(&u.stem).clicked() {
+                        action = InspectorAction::SelectRun(uid);
+                    }
                 }
                 if used.len() > 12 {
                     ui.label(format!("… and {} more", used.len() - 12));
                 }
             }
-
-            smooth_action
         })
-        .inner
+        .inner;
+
+    action
 }
 
-// ── Correction card (empty-holder pairing) ────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// CORRECTION CARD (collapsible)
+// ═══════════════════════════════════════════════════════════════════════════
 fn correction_card(
     ui: &mut Ui,
     state: &mut TxState,
@@ -182,78 +290,144 @@ fn correction_card(
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
 
+    // Gather summary info before building the card
+    let cands: Vec<DryRunInfo> = state
+        .dry_run_list
+        .iter()
+        .filter(|d| d.curve.rows.len() > 0 && d.kind_label == run.kind_label)
+        .cloned()
+        .collect();
+
+    // Clone the paired dry-run info so `state` is free again for mutable
+    // access (e.g. toggling the correction card) while the card body runs.
+    let pair_info = state.pair_dry(&run.id).map(|(d, auto)| (d.clone(), auto));
+    let corr_ref = state.cached_correction(&run.id).map(|c| CorrectedSummary {
+        holder_tmin: c.cin.holder_tmin,
+        holder_tmax: c.cin.holder_tmax,
+        cold_count: c.cin.cold_count,
+        warm_count: c.cin.warm_count,
+        compare_mean: c.cin.compare_mean,
+        has_cout: c.cout.is_some(),
+    });
+
+    // Compute summary text and status
+    let (_status_icon, summary) = if cands.is_empty() {
+        ("⚠", "No empty-holder run found – uncorrected".to_string())
+    } else if let Some(ref pi) = pair_info {
+        let stem = tidy::stem_of(&pi.0.main_path);
+        let gap_txt = match (run.timestamp_ms, pi.0.timestamp_ms) {
+            (Some(rt), Some(dt)) => {
+                let d = ((dt - rt).abs() as f64 / DAY_MS).round() as i32;
+                if d == 0 { "same day".to_string() }
+                else { format!("{} d {}", d, if dt > rt { "later" } else { "earlier" }) }
+            }
+            _ => "date unknown".to_string(),
+        };
+        let smooth_txt = match state.smooth_for(&pi.0.id) {
+            SmoothingMode::None => "not smoothed".to_string(),
+            SmoothingMode::Stored => "smoothing from file".to_string(),
+            SmoothingMode::Smooth(n) => format!("mean of {}", n),
+        };
+        let auto_txt = if pi.1 { "" } else { " · chosen by hand" };
+        ("✓", format!("{} · {} · {}{}", stem, gap_txt, smooth_txt, auto_txt))
+    } else {
+        ("ℹ", "Uncorrected".to_string())
+    };
+
+    let status_kind = if cands.is_empty() || pair_info.as_ref().map(|p| !p.1).unwrap_or(false) {
+        "warn"
+    } else if let Some(ref cs) = corr_ref {
+        if cs.cold_count + cs.warm_count > 0 || cs.compare_mean.map(|m| m > 0.5).unwrap_or(false) { "soft" } else { "ok" }
+    } else { "soft" };
+
+    // Collapsible header
+    let is_open = state.corr_card_open;
+    let mut new_open = is_open;
+    egui::Frame::group(ui.style())
+        .inner_margin(Margin::same(6))
+        .corner_radius(CornerRadius::same(6))
+        .show(ui, |ui| {
+            // Clickable header row
+            let header_resp = ui.horizontal(|ui| {
+                let chev = if is_open { "▼" } else { "▶" };
+                let label = RichText::new(format!("{}  EMPTY-HOLDER CORRECTION", chev))
+                    .size(11.0).strong().color(pal.text_muted);
+                ui.label(label);
+
+                // Status icon
+                let (icon_color, icon_txt) = match status_kind {
+                    "ok" => (Color32::from_rgb(34, 139, 34), "✓"),
+                    "warn" => (pal.warn_fg, "⚠"),
+                    _ => (pal.text_muted, "ℹ"),
+                };
+                ui.colored_label(icon_color, icon_txt);
+            });
+            if header_resp.response.clicked()
+                || header_resp.response.hovered() && ui.input(|i| i.pointer.primary_clicked())
+            {
+                new_open = !is_open;
+            }
+
+            // Summary line when collapsed
+            if !is_open {
+                ui.label(RichText::new(&summary).color(pal.text_dim).size(11.0));
+            }
+        })
+        .inner;
+
+    state.corr_card_open = new_open;
+
+    if !state.corr_card_open { return action; }
+
+    // ── Expanded body ────────────────────────────────────────────────
     egui::Frame::group(ui.style())
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading("Empty-holder correction");
-
-            let cands: Vec<DryRunInfo> = state
-                .dry_run_list
-                .iter()
-                .filter(|d| d.curve.rows.len() > 0 && d.kind_label == run.kind_label)
-                .cloned()
-                .collect();
-
             if cands.is_empty() {
-                ui.colored_label(
-                    pal.warn_fg,
-                    format!(
-                        "No {} empty-holder run found.",
-                        if run.kind_label == "HT" { "high-T (.cur)" } else { "low-T (.clw)" }
-                    ),
-                );
+                notice_card(ui, "warn", RichText::new(format!(
+                    "No {} empty-holder run found. Put it in a 'holder' folder next to the data.",
+                    if run.kind_label == "HT" { "high-T (.cur)" } else { "low-T (.clw)" }
+                )));
                 return;
             }
 
-            // Auto / manual picker (clone the pair info so `state` can be
-            // borrowed mutably further down).
-            let auto_pick =
-                state.pair_dry(&run.id).map(|(d, is_auto)| (d.clone(), is_auto));
-            let is_overridden = state.settings.dry_pair_overrides.contains_key(&run.id)
-                || state.settings.dry_pair_overrides.contains_key(&run.main_path());
-            let current_selection: Option<String> = if is_overridden {
-                auto_pick.as_ref().map(|(d, _)| d.id.clone())
+            // Empty holder picker (ComboBox)
+            let current_sel = state.settings.dry_pair_overrides.get(&run.id).cloned();
+            let is_manual = current_sel.is_some() && current_sel.as_deref() != Some("none");
+            let auto_label = pair_info.as_ref().and_then(|(d, _)| {
+                if pair_info.as_ref().map(|(_, a)| *a).unwrap_or(false) {
+                    Some(format!("Automatic — {}", tidy::stem_of(&d.main_path)))
+                } else { None }
+            });
+
+            let combo_label = if is_manual {
+                current_sel.as_ref()
+                    .and_then(|id| cands.iter().find(|c| &c.id == id))
+                    .map(|c| format!("{} (manual)", tidy::stem_of(&c.main_path)))
+                    .unwrap_or_else(|| "Manual".to_string())
             } else {
-                None
+                auto_label.unwrap_or_else(|| "Automatic".to_string())
             };
 
-            let label = match &auto_pick {
-                Some((d, true)) => format!("Automatic — {}", tidy::stem_of(&d.main_path)),
-                Some((d, false)) => format!("Manual — {}", tidy::stem_of(&d.main_path)),
-                None => "No correction".to_string(),
-            };
-
-            let mut next_override: Option<Option<String>> = None;
-            egui::ComboBox::from_id_salt("dry_picker")
-                .selected_text(&label)
+            let mut pick: Option<Option<String>> = None;
+            egui::ComboBox::from_id_salt("corr_picker")
+                .selected_text(&combo_label)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(!is_overridden, "Automatic pairing").clicked() {
-                        next_override = Some(None);
-                    }
-                    if ui.selectable_label(state.settings.dry_pair_overrides.get(&run.id).map(|v| v == "none").unwrap_or(false), "No empty-holder correction").clicked() {
-                        next_override = Some(Some("none".to_string()));
+                    if ui.selectable_value(&mut current_sel.clone(), None, "Automatic pairing").changed() {
+                        pick = Some(None);
                     }
                     for c in &cands {
-                        let display = format!(
-                            "{} · {}",
-                            tidy::stem_of(&c.main_path),
-                            fmt_date(c.timestamp_ms)
-                        );
-                        if ui.selectable_label(
-                            current_selection.as_deref() == Some(c.id.as_str()),
-                            display,
-                        ).clicked() {
-                            next_override = Some(Some(c.id.clone()));
+                        let display = format!("{} · {}", tidy::stem_of(&c.main_path), fmt_date(c.timestamp_ms));
+                        if ui.selectable_value(&mut current_sel.clone(), Some(c.id.clone()), display).changed() {
+                            pick = Some(Some(c.id.clone()));
                         }
                     }
                 });
-            if let Some(ov) = next_override {
+            if let Some(p) = pick {
                 let rid = run.id.clone();
-                let mp = run.main_path();
                 state.update_settings(|s| {
-                    s.dry_pair_overrides.remove(&mp);
-                    match ov {
+                    match p {
                         None => { s.dry_pair_overrides.remove(&rid); }
                         Some(v) => { s.dry_pair_overrides.insert(rid, v); }
                     }
@@ -261,99 +435,151 @@ fn correction_card(
                 state.invalidate_corrections();
             }
 
-            // Pairing rule radio
-            ui.add_space(4.0);
-            ui.label("Automatic pairing:");
-            ui.horizontal(|ui| {
-                let is_nearest = state.settings.pairing_rule != "preceding";
-                if ui.radio(is_nearest, "Nearest in time").clicked() && !is_nearest {
-                    state.update_settings(|s| s.pairing_rule = "nearest".to_string());
-                    state.invalidate_corrections();
-                }
-                if ui.radio(!is_nearest, "Latest before the run").clicked() && is_nearest {
-                    state.update_settings(|s| s.pairing_rule = "preceding".to_string());
-                    state.invalidate_corrections();
-                }
-            });
+            // Pairing rule radio (only when auto)
+            let is_auto_now = !state.settings.dry_pair_overrides.contains_key(&run.id);
+            if is_auto_now {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Automatic pairing:").color(pal.text_muted).size(11.0));
+                ui.horizontal(|ui| {
+                    let nearest = state.settings.pairing_rule != "preceding";
+                    if ui.radio(nearest, "Nearest in time").changed() && !nearest {
+                        state.update_settings(|s| s.pairing_rule = "nearest".to_string());
+                        state.invalidate_corrections();
+                    }
+                    if ui.radio(!nearest, "Latest before the run").changed() && nearest {
+                        state.update_settings(|s| s.pairing_rule = "preceding".to_string());
+                        state.invalidate_corrections();
+                    }
+                });
+            }
 
-            // Smoothing field for paired holder
-            if let Some((ref dry, _)) = auto_pick {
+            // ── 3-way segmented smoothing bar ─────────────────────
+            if let Some((ref dry, _)) = pair_info {
                 let dry_id = dry.id.clone();
-                let smooth_action = {
-                    let mut dummy_run = run.clone();
-                    dummy_run.id = dry_id.clone();
-                    holder_smoothing_field(ui, state, &dummy_run, pal, true)
-                };
-                if matches!(smooth_action, InspectorAction::JumpToRange(..)) {
-                    action = smooth_action;
+                let rows_copy = run.curve.rows.clone();
+                let sa = segmented_smoothing(ui, state, &dry_id, &rows_copy, true);
+                if sa != InspectorAction::None { action = sa; }
+
+                // Smoothing info notice
+                let smooth_now = state.smooth_for(&dry_id);
+                match smooth_now {
+                    SmoothingMode::Stored if tx_core::holder::has_stored_smoothing(&rows_copy) => {
+                        let sn = tx_core::holder::stored_smoothing_n(&rows_copy);
+                        notice_card(ui, "ok", RichText::new(
+                            format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1))
+                        ));
+                    }
+                    SmoothingMode::None => {
+                        notice_card(ui, "warn", RichText::new(
+                            "Not smoothed: noise goes straight into every corrected curve."
+                        ));
+                    }
+                    SmoothingMode::Smooth(n) => {
+                        if tx_core::holder::has_stored_smoothing(&rows_copy) {
+                            let sn = tx_core::holder::stored_smoothing_n(&rows_copy);
+                            notice_card(ui, "info", RichText::new(
+                                format!("The file stores smoothing (mean {}) – choose *From file* to use it.", sn.max(1))
+                            ));
+                        } else {
+                            notice_card(ui, "info", RichText::new(format!(
+                                "Running mean of {} points before subtraction.", n
+                            )));
+                        }
+                    }
+                    SmoothingMode::Stored => {
+                        notice_card(ui, "info", RichText::new(
+                            "No smoothing stored in the file – falling back to a running mean of 5 points."
+                        ));
+                    }
                 }
             }
 
-            // Correction stats
-            if let Some((ref dry, _is_auto)) = auto_pick {
-                if let Some(corr_ref) = state.cached_correction(&run.id) {
-                    ui.add_space(6.0);
-                    egui::Grid::new("corr_stats").num_columns(2).show(ui, |ui| {
-                        ui.label("Empty holder measured");
-                        ui.label(fmt_date(dry.timestamp_ms));
-                        ui.end_row();
+            // ── Correction statistics ─────────────────────────────
+            if let Some(ref pi) = pair_info {
+                let (ref dry, is_auto) = pi;
+                ui.add_space(6.0);
 
-                        if let (Some(rt), Some(dt)) = (run.timestamp_ms, dry.timestamp_ms) {
-                            let gap_days = ((dt - rt).abs() as f64 / DAY_MS).round() as i64;
-                            let gap_label = if gap_days == 0 {
-                                "same day".to_string()
-                            } else {
-                                format!(
-                                    "{}d {}",
-                                    gap_days.abs(),
-                                    if dt > rt { "later" } else { "earlier" }
-                                )
-                            };
-                            ui.label("Gap");
-                            ui.label(gap_label);
-                            ui.end_row();
-                        }
+                let mut stats_rows: Vec<(String, String)> = Vec::new();
+                stats_rows.push(("Empty holder measured".into(),
+                    fmt_date(dry.timestamp_ms)));
+                if let (Some(rt), Some(dt)) = (run.timestamp_ms, dry.timestamp_ms) {
+                    let days = ((dt - rt).abs() as f64 / DAY_MS).round() as i64;
+                    let gap_lbl = if days == 0 { "same day".into() }
+                    else { format!("{} d {}", days.abs(), if dt > rt { "later" } else { "earlier" }) };
+                    stats_rows.push(("Gap".into(), gap_lbl));
+                }
+                if let Some(ref cs) = corr_ref {
+                    stats_rows.push(("Holder T range".into(),
+                        format!("{:.1} … {:.1} °C", cs.holder_tmin, cs.holder_tmax)));
+                    let im_txt = if cs.has_cout { "corrected".to_string() }
+                    else if run.curve_im.is_some() { "empty holder has no _Im".to_string() }
+                    else { "no _Im file".to_string() };
+                    stats_rows.push(("Out-of-phase".into(), im_txt));
+                }
 
-                        let cc = corr_ref.cin;
-                        ui.label("Holder T range");
-                        ui.label(format!(
-                            "{:.1} … {:.1} °C",
-                            cc.holder_tmin, cc.holder_tmax
-                        ));
-                        ui.end_row();
+                kv_table(ui, &stats_rows);
 
-                        ui.label("Out-of-phase");
-                        let im_label = if corr_ref.cout.is_some() {
-                            "corrected"
-                        } else if run.curve_im.is_some() {
-                            "empty holder has no _Im"
+                // Points outside T range → soft notice with OK toggle
+                if let Some(ref cs) = corr_ref {
+                    let outside = cs.cold_count + cs.warm_count;
+                    if outside > 0 && outside > 3 {
+                        let ack_key = format!("range_{}", dry.id);
+                        let was_acked = state.ack_of(&run.id, &ack_key).is_some();
+
+                        egui::Frame::group(ui.style())
+                            .fill(if was_acked { pal.panel } else { pal.warn_bg })
+                            .inner_margin(Margin::same(6))
+                            .corner_radius(CornerRadius::same(4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(pal.warn_fg, "⚠");
+                                    let txt = format!(
+                                        "{} cold, {} warm pts outside holder T range (n={}). End value used.",
+                                        cs.cold_count, cs.warm_count, outside
+                                    );
+                                    ui.label(RichText::new(txt).size(12.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let lbl = if was_acked { "OK ✓" } else { "[OK]" };
+                                        if ui.button(RichText::new(lbl).size(11.0)).clicked() {
+                                            let rid2 = run.id.clone();
+                                            let ak = ack_key.clone();
+                                            state.set_ack(&rid2, &ak, if was_acked { None } else { Some("yes") });
+                                        }
+                                    });
+                                });
+                            })
+                            .inner;
+                    }
+                }
+
+                // Stored-correction delta callout
+                if let Some(ref cs) = corr_ref {
+                    if let Some(mean) = cs.compare_mean {
+                        let msg = if mean < 0.1 {
+                            format!("Matches the correction stored in the file (mean |Δ| {:.3}, max ×10⁻⁶ SI).", mean)
                         } else {
-                            "no _Im file"
+                            format!(
+                                "The file carries an older correction{}, {:.2} ×10⁻⁶ SI off on average. It is replaced.",
+                                if !is_auto { "" } else { "" }, mean
+                            )
                         };
-                        ui.label(im_label);
-                        ui.end_row();
+                        notice_card(
+                            ui,
+                            if mean < 0.1 { "ok" } else { "info" },
+                            RichText::new(msg),
+                        );
+                    }
+                }
 
-                        let outside_total = cc.cold_count + cc.warm_count;
-                        if outside_total > 0 {
-                            ui.label("Outside T range");
-                            ui.label(format!(
-                                "{} cold, {} warm (n={})",
-                                cc.cold_count, cc.warm_count, outside_total
-                            ));
-                            ui.end_row();
-                        }
-
-                        if let Some(mean) = cc.compare_mean {
-                            ui.label("Stored Δ");
-                            let cmp_text = if mean < 0.1 {
-                                format!("matches stored ({:.3})", mean)
-                            } else {
-                                format!("off by {:.2} (replaced)", mean)
-                            };
-                            ui.label(cmp_text);
-                            ui.end_row();
-                        }
-                    });
+                // Large gap warning
+                if let (Some(rt), Some(dt)) = (run.timestamp_ms, dry.timestamp_ms) {
+                    let days = ((dt - rt).abs() as f64 / DAY_MS).round() as f64;
+                    if days > 30.0 {
+                        notice_card(ui, "warn", RichText::new(format!(
+                            "The empty holder was measured {:.0} days {} this run — the holder signal drifts.",
+                            days, if dt > rt { "later" } else { "earlier" }
+                        )));
+                    }
                 }
             }
         })
@@ -362,48 +588,159 @@ fn correction_card(
     action
 }
 
-// ── Notes card ────────────────────────────────────────────────────────────
+/// Summary data extracted from a correction to avoid borrow issues.
+struct CorrectedSummary {
+    holder_tmin: f32,
+    holder_tmax: f32,
+    cold_count: usize,
+    warm_count: usize,
+    compare_mean: Option<f64>,
+    has_cout: bool,
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SEGMENTED SMOOTHING CONTROL
+// ═══════════════════════════════════════════════════════════════════════════
+fn segmented_smoothing(
+    ui: &mut Ui,
+    state: &mut TxState,
+    holder_id: &str,
+    rows: &[CurvePoint],
+    compact: bool,
+) -> InspectorAction {
+    let action = InspectorAction::None;
+
+    let label = if compact {
+        format!("Smoothing of {} before subtraction:", tidy::stem_of(holder_id))
+    } else {
+        "Smoothing before subtraction:".to_string()
+    };
+    ui.label(RichText::new(label).color(palette(false).text_muted).size(11.0));
+
+    let has_stored = tx_core::holder::has_stored_smoothing(rows);
+    let _stored_n = if has_stored { tx_core::holder::stored_smoothing_n(rows) } else { 0 };
+    let current = state.smooth_for(holder_id);
+
+    // Three pill-shaped buttons in a row
+    ui.horizontal(|ui| {
+        // Running mean
+        let rm_active = matches!(current, SmoothingMode::Smooth(_));
+        let rm_btn = egui::Button::new(RichText::new("Running mean").size(11.0))
+            .fill(if rm_active { palette(false).accent } else { palette(false).panel_alt })
+            .corner_radius(CornerRadius::same(10));
+        if ui.add(rm_btn).clicked() {
+            let n = state.settings.smooth_n;
+            state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(n));
+        }
+
+        // From file
+        let st_active = matches!(current, SmoothingMode::Stored);
+        let st_lbl = format!("From file{}", if has_stored { "" } else { " (none)" });
+        let st_btn = egui::Button::new(RichText::new(st_lbl).size(11.0))
+            .fill(if st_active { palette(false).accent } else { palette(false).panel_alt })
+            .corner_radius(CornerRadius::same(10));
+        if ui.add_enabled(has_stored, st_btn).clicked() {
+            state.set_holder_smooth(holder_id, SmoothChoice::Stored);
+        }
+
+        // None
+        let none_active = matches!(current, SmoothingMode::None);
+        let no_btn = egui::Button::new(RichText::new("None").size(11.0))
+            .fill(if none_active { palette(false).accent } else { palette(false).panel_alt })
+            .corner_radius(CornerRadius::same(10));
+        if ui.add(no_btn).clicked() {
+            state.set_holder_smooth(holder_id, SmoothChoice::None);
+        }
+    });
+
+    // N stepper when running-mean is active
+    if let SmoothingMode::Smooth(n) = current {
+        if n > 0 {
+            let mut sn = n as i64;
+            ui.horizontal(|ui| {
+                if ui.button("−").clicked() && sn > 1 {
+                    sn -= 2;
+                    if sn < 1 { sn = 1; }
+                    if sn % 2 == 0 { sn += 1; }
+                    state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(sn.max(1) as usize));
+                }
+                ui.add(egui::DragValue::new(&mut sn).range(1..=51));
+                if ui.button("+").clicked() && sn < 51 {
+                    sn += 2;
+                    if sn > 51 { sn = 51; }
+                    if sn % 2 == 0 { sn += 1; }
+                    state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(sn.max(1) as usize));
+                }
+                ui.label(RichText::new("points").color(palette(false).text_dim).size(11.0));
+            });
+        }
+    }
+
+    // Noise warning
+    let noise = tx_core::holder::noise_sigma(&rows.iter().map(|r| r.csusc).collect::<Vec<f32>>());
+    if noise > 5.0 && !matches!(current, SmoothingMode::Smooth(_)) {
+        ui.colored_label(
+            palette(false).warn_fg,
+            format!("High noise σ = {:.1} — smoothing recommended.", noise),
+        );
+    }
+
+    action
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NOTES CARD
+// ═══════════════════════════════════════════════════════════════════════════
 fn notes_card(
     ui: &mut Ui,
     state: &mut TxState,
+    run_id: &str,
     run: &RunItem,
-    pal: &ThemePalette,
+    _pal: &ThemePalette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
+    let pal2 = palette(false);
 
     egui::Frame::group(ui.style())
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading("Notes");
+            // Header: NOTES + right-aligned specimen tag
+            ui.horizontal(|ui| {
+                section_title(ui, "NOTES");
+                let tag = if !run.label.run.is_empty() {
+                    format!("{} {}", run.label.piece, run.label.run)
+                } else {
+                    run.stem.clone()
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(tag).color(pal2.text_dim).size(11.0));
+                });
+            });
 
-            // Foreign-notes banner
-            if let Some(entry) = state.notes_map.get(&run.id.to_lowercase()) {
+            // Foreign-notes amber banner
+            if let Some(entry) = state.notes_map.get(&run_id.to_lowercase()) {
                 if entry.foreign {
-                    ui.colored_label(
-                        pal.warn_fg,
-                        format!(
-                            "{} already exists and is not a TX Studio notes file — left unchanged.",
-                            tidy::basename(&entry.path.display().to_string()),
-                        ),
-                    );
+                    notice_card(ui, "warn", RichText::new(format!(
+                        "{} already exists and is not a TX Studio notes file — left unchanged.",
+                        tidy::basename(&entry.path.display().to_string()),
+                    )));
                 }
             }
 
-            // Multiline text edit
-            let current_text = state.note_text(&run.id);
+            // TextEdit for note text
+            let current_text = state.note_text(run_id);
             let mut new_text = current_text.clone();
             let te = egui::TextEdit::multiline(&mut new_text)
-                .hint_text(
-                    "Classify this run, items separated by ;",
-                )
+                .hint_text("Classify this run, items separated by ;  e.g. paramagnetic; magnetite forms ≈ 400 °C")
                 .desired_rows(2)
                 .lock_focus(true);
             if ui.add(te).changed() {
-                state.set_note_text(&run.id, &new_text);
+                let rid = run_id.to_string();
+                state.set_note_text(&rid, &new_text);
             }
 
-            // Tag chips
+            // ── Pill-shaped NOTE_TAGS buttons ────────────────────
             ui.add_space(4.0);
             let current_tags: Vec<&str> = parse_note_items(&current_text);
             ui.horizontal_wrapped(|ui| {
@@ -411,34 +748,35 @@ fn notes_card(
                     let is_on = current_tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
                     let btn = egui::Button::new(
                         RichText::new(*tag)
-                            .color(if is_on { pal.accent_text } else { pal.text }),
+                            .color(if is_on { pal2.accent_text } else { pal2.text })
+                            .size(11.0),
                     )
-                    .fill(if is_on { pal.accent } else { pal.panel_alt })
+                    .fill(if is_on { pal2.accent } else { pal2.panel_alt })
                     .corner_radius(CornerRadius::same(10))
                     .small();
 
                     if ui.add(btn).clicked() {
-                        let new_on = state.toggle_note_tag(&run.id, tag);
-                        action = InspectorAction::None; // tags changed in state
-                        let _ = new_on;
+                        let rid = run_id.to_string();
+                        state.toggle_note_tag(&rid, tag);
                     }
                 }
             });
 
-            // Marks / linked points
-            let marks = state.marks_for(&run.id);
+            // ── Linked points / marks ────────────────────────────
+            let marks = state.marks_for(run_id);
             if !marks.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Linked points").color(pal.text_muted).size(12.0));
+                ui.label(RichText::new("Linked points").color(pal2.text_muted).size(11.0));
                 for m in &marks {
                     ui.horizontal(|ui| {
                         let label = if let Some(t) = m.t {
-                            format!("{} @ {:.0} °C", m.text, t)
+                            format!("{} ↗ {:.0} °C", m.text, t)
                         } else {
                             m.text.clone()
                         };
-                        if ui.link(label).clicked() {
-                            if let Some(t) = m.t {
+                        let resp = ui.link(label);
+                        if let Some(t) = m.t {
+                            if resp.clicked() {
                                 action = InspectorAction::JumpToTemp(t);
                             }
                         }
@@ -446,9 +784,24 @@ fn notes_card(
                 }
             }
 
-            // Link button
+            // ── Link point button ────────────────────────────────
             if ui.button("Link point").clicked() {
-                action = InspectorAction::StartLink(run.id.clone());
+                action = InspectorAction::StartLink(run_id.to_string());
+            }
+
+            // Help line + notes file link
+            ui.add_space(4.0);
+            let help_text = "Shown after the name in the sidebar (Alt + hover: one item per line) · saved to ";
+            if let Some(entry) = state.notes_map.get(&run_id.to_lowercase()) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(help_text).color(pal2.text_dim).size(10.0));
+                    let fname = tidy::basename(&entry.path.display().to_string());
+                    if ui.link(fname).clicked() {
+                        action = InspectorAction::OpenFolder(entry.path.clone());
+                    }
+                });
+            } else {
+                ui.label(RichText::new(help_text.trim_end()).color(pal2.text_dim).size(10.0));
             }
         })
         .inner;
@@ -456,11 +809,14 @@ fn notes_card(
     action
 }
 
-// ── Paramagnetic fit card ─────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// PARAMAGNETIC FIT CARD
+// ═══════════════════════════════════════════════════════════════════════════
 fn para_card(
     ui: &mut Ui,
     state: &mut TxState,
-    run: &RunItem,
+    run_id: &str,
+    _run: &RunItem,
     pal: &ThemePalette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
@@ -469,110 +825,156 @@ fn para_card(
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading("Paramagnetic fit");
+            section_title(ui, "PARAMAGNETIC FIT");
+            ui.label(RichText::new(
+                "χ = χ₀ + C / (T − θ) fitted where the curve is paramagnetic on top of a constant χ₀ (Hrouda's hyperbola method)."
+            ).color(pal.text_muted).size(11.0));
 
-            let pstate = state.para_state(&run.id);
+            let pstate = state.para_state(run_id);
             match &pstate {
                 ParaState::NeedsCorrection => {
-                    ui.colored_label(pal.text_muted, "Needs an empty-holder correction first.");
+                    notice_card(ui, "info", RichText::new("Needs an empty-holder correction first."));
                 }
                 ParaState::Blocked(reason) => {
-                    ui.colored_label(pal.warn_fg, reason.clone());
+                    notice_card(ui, "info", RichText::new(reason.clone()));
                 }
                 ParaState::Ready { candidates, active } => {
-                    // Summary of active candidate
-                    let c = &candidates[*active.min(&candidates.len().saturating_sub(1))];
+                    let idx = (*active).min(candidates.len().saturating_sub(1));
+                    let c = &candidates[idx];
 
+                    // Big purple headline
                     let pct_text = if let Some(frac) = c.fraction {
                         format!("{} %", (frac * 100.0).round() as i32)
                     } else {
                         "χ ≤ 0".to_string()
                     };
 
-                    ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.colored_label(
-                            pal.accent,
-                            RichText::new(&pct_text).size(18.0).strong(),
+                            pal.para_purple,
+                            RichText::new(&pct_text).size(20.0).strong(),
                         );
+                        if let Some(_frac) = c.fraction {
+                            ui.label(RichText::new(" paramagnetic").size(14.0));
+                        } else {
+                            ui.label(RichText::new(" at {:.0} °C – diamagnetic overall".replace("{:.0}", "0")).size(13.0));
+                        }
                         if let Some(se) = c.se {
-                            ui.label(format!(
+                            ui.label(RichText::new(format!(
                                 " ± {} % · at {:.0} °C",
-                                (se * 100.0).round() as i32,
-                                c.lo // approximate
+                                (se * 100.0).round() as i32, c.lo
+                            )).color(pal.text_muted).size(12.0));
+                        }
+                    });
+
+                    // Clean 2-col table
+                    ui.add_space(6.0);
+                    let chi0_str = format!("{:.2}", c.chi0);
+                    let c_const_str = format!("{:.0} K", c.c_const);
+                    let r2_str = format!("{:.3}", c.r2);
+                    let stretch_str = format!("{:.0} … {:.0} °C (n={})", c.lo, c.hi, c.n_points);
+
+                    kv_table(ui, &[
+                        ("Paramagnetic χ", chi0_str),
+                        ("Curie constant C", c_const_str),
+                        ("Fit R²", r2_str),
+                        ("Fitted stretch", stretch_str),
+                    ]);
+
+                    // Negative-χ₀ diamagnetic notice
+                    if let Some(frac) = c.fraction {
+                        if frac > 1.02 {
+                            notice_card(ui, "info", RichText::new(
+                                "Above 100 %: χ₀ is negative – a diamagnetic matrix (quartz, calcite) takes away part of the paramagnetic signal."
                             ));
-                        }
-                    });
-
-                    egui::Grid::new("para_stats").num_columns(2).show(ui, |ui| {
-                        ui.label("Paramagnetic χ");
-                        ui.label(format!("{:.2}", c.chi0));
-                        ui.end_row();
-                        ui.label("Curie constant C");
-                        ui.label(format!("{:.0} K", c.c_const));
-                        ui.end_row();
-                        ui.label("Fit R²");
-                        ui.label(format!("{:.3}", c.r2));
-                        ui.end_row();
-                        ui.label("Stretch");
-                        ui.label(format!(
-                            "{:.0} … {:.0} °C (n={})",
-                            c.lo, c.hi, c.n_points
-                        ));
-                        ui.end_row();
-                        if let Some(dt) = c.departure_t {
-                            ui.label("Departure");
-                            let dir_text = match c.departure_dir {
-                                Some(1) => "χ rising above",
-                                _ => "χ falling below",
-                            };
-                            ui.label(format!("{:.0} °C, {}", dt, dir_text));
-                            ui.end_row();
-                        }
-                    });
-
-                    // Candidate selector
-                    if candidates.len() > 1 {
-                        ui.add_space(4.0);
-                        ui.label("Stretches following a hyperbola:");
-                        for (i, cand) in candidates.iter().enumerate() {
-                            let selected = i == *active;
-                            let label = format!(
-                                "{:.0}…{:.0} °C — {}",
-                                cand.lo,
-                                cand.hi,
-                                if let Some(f) = cand.fraction {
-                                    format!("{} %", (f * 100.0).round() as i32)
-                                } else {
-                                    "χ ≤ 0".to_string()
-                                }
-                            );
-                            if ui
-                                .selectable_value(&mut active.clone(), i, label)
-                                .on_hover_text("Click to zoom plot to this stretch")
-                                .changed()
-                            {
-                                state.set_para_pick(&run.id, cand.lo, cand.hi);
-                                action = InspectorAction::JumpToRange(cand.lo, cand.hi);
-                            }
                         }
                     }
 
-                    // Departure markers as clickable labels
+                    // Departure interpretation callout
                     if let Some(dt) = c.departure_t {
                         ui.add_space(4.0);
-                        if ui
-                            .link(format!("→ Jump to departure at {:.0} °C", dt))
-                            .clicked()
-                        {
+                        egui::Frame::group(ui.style())
+                            .fill(pal.panel_alt)
+                            .inner_margin(Margin::same(6))
+                            .corner_radius(CornerRadius::same(8))
+                            .show(ui, |ui| {
+                                let dir_text = match c.departure_dir {
+                                    Some(1) => "χ rising above it – a magnetic mineral forming (e.g. magnetite from pyrite, siderite or clays).",
+                                    _ => "χ falling below it – a Curie point, or a mineral breaking down.",
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(pal.text_muted, "(i)");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "The curve leaves the hyperbola at {:.0} °C, {}",
+                                                dt, dir_text
+                                            ))
+                                            .size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            })
+                            .inner;
+
+                        if ui.link(format!("→ Jump to departure at {:.0} °C", dt)).clicked() {
                             action = InspectorAction::JumpToTemp(dt);
+                        }
+                    }
+
+                    // ── Clickable shaded stretch candidate rows ──
+                    if candidates.len() > 1 || !candidates.is_empty() {
+                        ui.add_space(6.0);
+                        let header = if candidates.len() == 1 {
+                            "Stretch that follows a hyperbola".to_string()
+                        } else {
+                            format!("{} stretches follow a hyperbola – click one to use it", candidates.len())
+                        };
+                        ui.label(RichText::new(header).color(pal.text_muted).size(11.0));
+
+                        for (i, cand) in candidates.iter().enumerate() {
+                            let selected = i == idx;
+                            let pct = if let Some(f) = cand.fraction {
+                                format!("{} %", (f * 100.0).round() as i32)
+                            } else { "χ ≤ 0".to_string() };
+                            let whole_tag = if cand.whole_branch { "whole branch" }
+                                else if cand.at_start { "from the start" }
+                                else { "" };
+
+                            let label_text = format!(
+                                "{:.0} … {:.0} °C   {}   {}",
+                                cand.lo, cand.hi, whole_tag, pct
+                            );
+
+                            let bg = if selected { pal.selection_bg } else { Color32::TRANSPARENT };
+                            let row = egui::Frame::new()
+                                .fill(bg)
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .corner_radius(CornerRadius::same(4))
+                                .show(ui, |ui| {
+                                    ui.selectable_label(selected, RichText::new(label_text).size(12.0))
+                                })
+                                .inner;
+
+                            if row.hovered() {
+                                state.hover_band = Some((cand.lo, cand.hi));
+                            }
+
+                            if row.clicked() && !selected {
+                                let rid = run_id.to_string();
+                                state.set_para_pick(&rid, cand.lo, cand.hi);
+                                action = InspectorAction::JumpToRange(cand.lo, cand.hi);
+                            }
                         }
                     }
                 }
             }
 
-            // Weiss temperature slider
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            // ── Weiss temperature ────────────────────────────────
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Weiss θ:");
                 let mut theta = state.settings.para_theta;
                 let dv = egui::DragValue::new(&mut theta)
@@ -582,21 +984,20 @@ fn para_card(
                 if ui.add(dv).changed() {
                     state.update_settings(|s| s.para_theta = theta);
                 }
-                ui.label("?").on_hover_text(
-                    "0 = Curie law, fine for most paramagnetic minerals",
-                );
+                ui.label("?").on_hover_text("0 = Curie law, fine for most paramagnetic minerals");
             });
 
-            // Mineral model section (collapsible)
+            // ── Mineral model section (collapsible) ──────────────
+            let mut model_on = state.settings.model_enabled;
+            let resp = ui.checkbox(&mut model_on, RichText::new("Mineral model").strong().color(pal.text));
+            if resp.changed() {
+                state.update_settings(|s| s.model_enabled = model_on);
+            }
+
             if state.settings.model_enabled {
-                ui.add_space(8.0);
-                let model_action = model_section(ui, state, run, pal);
-                if let InspectorAction::JumpToRange(..) | InspectorAction::JumpToTemp(_) = &model_action {
-                    action = model_action;
-                }
-            } else {
-                if ui.button("Enable mineral model").clicked() {
-                    state.update_settings(|s| s.model_enabled = true);
+                let ma = mineral_model_section(ui, state, run_id, pal);
+                if action == InspectorAction::None && ma != InspectorAction::None {
+                    action = ma;
                 }
             }
         })
@@ -605,152 +1006,189 @@ fn para_card(
     action
 }
 
-// ── Mineral model section ─────────────────────────────────────────────────
-fn model_section(
+// ═══════════════════════════════════════════════════════════════════════════
+// MINERAL MODEL SECTION (inside Para card)
+// ═══════════════════════════════════════════════════════════════════════════
+fn mineral_model_section(
     ui: &mut Ui,
     state: &mut TxState,
-    run: &RunItem,
+    run_id: &str,
     pal: &ThemePalette,
 ) -> InspectorAction {
-    let mut action = InspectorAction::None;
+    let action = InspectorAction::None;
 
-    ui.collapsing("Mineral Model", |ui| {
-        let mix = state.mineral_mix();
-
-        // Info line
-        if let Some(info) = state.model_run_info(&run.id) {
-            ui.label(format!(
-                "Para χ(25 °C) = {:.0} ×10⁻⁶ SI · C = {:.0} K",
-                info.para_chi_25, info.curie_constant
-            ));
-        }
-
-        // Shift slider
+    // Info line from model_run_info
+    if let Some(info) = state.model_run_info(run_id) {
         ui.add_space(4.0);
-        let mut shift = state.settings.model_shifts.get(&run.id).copied().unwrap_or(0.0);
-        let sv = egui::Slider::new(&mut shift, -2000.0..=2000.0)
+        ui.label(RichText::new(format!(
+            "Its paramagnetic minerals alone: χ {:.0} ×10⁻⁶ SI at 25 °C ({}).",
+            info.para_chi_25, info.name
+        )).color(pal.text_muted).size(11.0));
+    }
+
+    // Shift slider + auto-fit / zero buttons
+    let mut shift = state.settings.model_shifts.get(run_id).copied().unwrap_or(0.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Shift:");
+        let sv = egui::DragValue::new(&mut shift)
             .suffix(" ×10⁻⁶ SI")
-            .text("Shift");
+            .range(-2000.0..=2000.0)
+            .speed(1.0);
         if ui.add(sv).changed() {
-            state.set_model_shift(&run.id, shift);
+            state.set_model_shift(run_id, shift);
         }
 
-        if ui.button("Lay onto curve").on_hover_text(
-            "Shift the model line onto measured data — slope stays",
+        let pstate = state.para_state(run_id);
+        let active_cand = match &pstate {
+            ParaState::Ready { candidates, active } => candidates.get(*active).cloned(),
+            _ => None,
+        };
+        if ui.button("Auto-fit").on_hover_text(
+            "Shift the model line onto measured data — slope stays"
         ).clicked() {
-            // Auto-align via state helper
-            let pstate = state.para_state(&run.id);
-            let active_cand = match &pstate {
-                ParaState::Ready { candidates, active } => candidates.get(*active),
-                _ => None,
-            };
-            let aligned_shift = state.align_shift(&run.id, active_cand);
-            state.set_model_shift(&run.id, aligned_shift);
+            let aligned = state.align_shift(run_id, active_cand.as_ref());
+            state.set_model_shift(run_id, aligned);
         }
-
-        if ui.button("Reset").clicked() {
-            state.reset_mineral_mix();
+        if ui.button("0").on_hover_text("Back to absolute level").clicked() {
+            state.set_model_shift(run_id, 0.0);
         }
+    });
 
-        // Mineral table
-        ui.add_space(6.0);
-        egui::Grid::new("mineral_table")
+    // C-percentage comparison sentence
+    if let (Some(info), ParaState::Ready { candidates: _, active }) = (
+        state.model_run_info(run_id),
+        &state.para_state(run_id),
+    ) {
+        if info.curie_constant > 0.0 {
+            if let ParaState::Ready { candidates: ref cands2, .. } = state.para_state(run_id) {
+                if let Some(c) = cands2.get(*active) {
+                    // We'd need the fit's C from the physics module; approximate here
+                    // Actually we already have c_const in ParaCandidateInfo
+                    let fitted_c = c.c_const;
+                    let model_c = info.curie_constant;
+                    if model_c > 0.0 && fitted_c > 0.0 {
+                        let pct = (100.0 * fitted_c) / model_c;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "The fitted paramagnetic part (C = {:.0} K) is {} % of this mode's (C = {:.0} K) – as if the specimen held {} % of its paramagnetic minerals.",
+                                    fitted_c,
+                                    if pct < 10.0 { format!("{:.1}", pct) } else { format!("{}", pct.round() as i32) },
+                                    model_c,
+                                    if pct < 10.0 { format!("{:.1}", pct) } else { format!("{}", pct.round() as i32) },
+                                ))
+                                .color(pal.text_muted)
+                                .size(11.0),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Mode table (collapsible) ──────────────────────────────────
+    let mix = state.mineral_mix();
+    let sum: f64 = mix.iter().map(|m| {
+        state.settings.model_mix.get(m.id).copied().unwrap_or(0.0)
+    }).sum();
+
+    let toggle_label = format!(
+        "Mode (vol %) · sum {} %{}",
+        (sum * 10.0).round() as i32 / 10,
+        if (sum - 100.0).abs() > 0.5 { " – not 100" } else { "" }
+    );
+
+    let mode_resp = ui.collapsing(toggle_label, |ui| {
+        egui::Grid::new("mineral_mode_table")
             .num_columns(4)
             .striped(true)
+            .spacing([4.0, 2.0])
             .show(ui, |ui| {
-                ui.strong("Mineral");
-                ui.strong("vol %");
-                ui.strong("k ×10⁻⁶ SI");
-                ui.strong("θ (K)");
+                ui.strong(RichText::new("Mineral").size(11.0));
+                ui.strong(RichText::new("vol %").size(11.0));
+                ui.strong(RichText::new("k ×10⁻⁶ SI").size(11.0));
+                ui.strong(RichText::new("θ (K)").size(11.0));
                 ui.end_row();
 
                 for mi in &mix {
-                    let name = mi.name.to_string();
-                    ui.label(&name);
+                    // Name with tooltip
+                    ui.label(RichText::new(mi.name).size(12.0))
+                        .on_hover_text(mi.note);
 
-                    // vol%
-                    let mut pct = state
-                        .settings
-                        .model_mix
-                        .get(mi.id)
-                        .copied()
-                        .unwrap_or(0.0);
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut pct)
-                                .suffix(" %")
-                                .range(0.0..=100.0)
-                                .speed(0.5),
-                        )
-                        .changed()
-                    {
+                    let mut pct = state.settings.model_mix.get(mi.id).copied().unwrap_or(0.0);
+                    if ui.add(
+                        egui::DragValue::new(&mut pct)
+                            .suffix(" %")
+                            .range(0.0..=100.0)
+                            .speed(0.5),
+                    ).changed() {
                         state.update_settings(|s| {
                             s.model_mix.insert(mi.id.to_string(), pct);
                         });
                     }
 
-                    // k override
                     let mut k = mi.k;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut k)
-                                .range(0.0..=50_000.0)
-                                .speed(10.0),
-                        )
-                        .on_hover_text("Mean volume susceptibility at RT")
-                        .changed()
-                    {
+                    if ui.add(
+                        egui::DragValue::new(&mut k)
+                            .range(0.0..=50_000.0)
+                            .speed(10.0),
+                    ).on_hover_text("Mean volume susceptibility at RT").changed() {
                         state.update_settings(|s| {
-                            s.model_props
-                                .insert(mi.id.to_string(), MineralPropOverride {
-                                    k: Some(k),
-                                    theta: None,
-                                });
+                            let e = s.model_props.entry(mi.id.to_string()).or_default();
+                            e.k = Some(k);
                         });
                     }
 
-                    // theta override
-                    let mut theta = mi.theta.unwrap_or(0.0);
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut theta)
-                                .suffix(" K")
-                                .range(-500.0..=500.0)
-                                .speed(1.0),
-                        )
-                        .changed()
-                    {
-                        state.update_settings(|s| {
-                            s.model_props
-                                .insert(mi.id.to_string(), MineralPropOverride {
-                                    k: None,
-                                    theta: Some(Some(theta)),
+                    match mi.theta {
+                        Some(t) => {
+                            let mut th = t;
+                            if ui.add(
+                                egui::DragValue::new(&mut th)
+                                    .suffix(" K")
+                                    .range(-500.0..=500.0)
+                                    .speed(1.0),
+                            ).changed() {
+                                state.update_settings(|s| {
+                                    let e = s.model_props.entry(mi.id.to_string()).or_default();
+                                    e.theta = Some(Some(th));
                                 });
-                        });
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("–").color(pal.text_dim));
+                        }
                     }
-
                     ui.end_row();
                 }
             });
 
-        // Model χ readout at selected temp
+        // Model chi readout
         let model_chi = state.model_chi_at(physics::T_REF_C);
         ui.label(format!(
-            "Model χ({:.0} °C) = {:.2} ×10⁻⁶ SI",
-            physics::T_REF_C, model_chi
+            "Model χ({:.0} °C) = {:.2} ×10⁻⁶ SI", physics::T_REF_C, model_chi
         ));
 
-        if ui.button("Reset to monzogranite").clicked() {
+        if ui.link("Reset to monzogranite").clicked() {
             state.reset_mineral_mix();
         }
+
+        ui.label(RichText::new(
+            "Mean χ from typical FeO content (Rochette 1987). θ = 0 K follows the Curie law."
+        ).color(pal.text_dim).size(10.0));
     });
+    let _ = mode_resp;
 
     action
 }
 
-// ── Run info card ─────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// RUN INFO CARD
+// ═══════════════════════════════════════════════════════════════════════════
 fn run_info_card(
     ui: &mut Ui,
+    state: &mut TxState,
     run: &RunItem,
     pal: &ThemePalette,
 ) -> InspectorAction {
@@ -760,92 +1198,93 @@ fn run_info_card(
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading("Run Info");
+            section_title(ui, "RUN");
 
             let rows = &run.curve.rows;
             let temps: Vec<f32> = rows.iter().map(|r| r.temp).collect();
             let t_min = temps.iter().cloned().fold(f32::INFINITY, f32::min);
             let t_max = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
 
-            egui::Grid::new("run_info").num_columns(2).show(ui, |ui| {
-                ui.label("Specimen");
-                ui.label(&run.label.spec);
-                ui.end_row();
+            // Duration and heating rate
+            let dur_min = if rows.len() >= 2 {
+                (rows.last().unwrap().time - rows.first().unwrap().time) / 60.0
+            } else { 0.0 };
 
-                ui.label("Piece");
-                ui.label(&run.label.piece);
-                ui.end_row();
+            let k_idx = temps.iter().cloned()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
 
-                ui.label("Run code");
-                ui.label(&run.label.run);
-                ui.end_row();
+            let heating_rate = if k_idx > 0 && rows[k_idx].time > rows[0].time {
+                Some((temps[k_idx] - temps[0]) / ((rows[k_idx].time - rows[0].time) / 60.0))
+            } else { None };
 
-                if let Some(ref rec) = run.record_entry {
-                    if let Some(inst) = &rec.instrument {
-                        ui.label("Instrument");
-                        ui.label(inst);
-                        ui.end_row();
-                    }
-                    if let Some(field) = rec.field {
-                        ui.label("Field / freq.");
-                        ui.label(format!("{:.0} A/m · {:.0} Hz", field, rec.freq.unwrap_or(0.0)));
-                        ui.end_row();
+            let mut info_rows: Vec<(String, String)> = Vec::new();
+
+            if let Some(ts) = run.timestamp_ms {
+                info_rows.push(("Measured".into(), fmt_datetime_nice(ts)));
+            }
+            info_rows.push(("Duration".into(), format!("{:.0} min", dur_min)));
+            info_rows.push(("Temperature".into(), format!("{:.1} → {:.1} °C", t_min, t_max)));
+
+            if let Some(rate) = heating_rate {
+                let lbl = if run.kind_label == "LT" { "Warming rate" } else { "Heating rate" };
+                info_rows.push((lbl.into(), format!("{:.1} °C/min", rate)));
+            }
+            info_rows.push(("Points".into(), format!("(n={})", rows.len())));
+
+            if let Some(ref rec) = run.record_entry {
+                if let (Some(field), Some(freq)) = (rec.field, rec.freq) {
+                    info_rows.push(("Field / freq.".into(), format!("{:.0} A/m · {:.0} Hz", field, freq)));
+                }
+                if let Some(ref inst) = rec.instrument {
+                    info_rows.push(("Instrument".into(), inst.clone()));
+                }
+                if !rec.note.is_empty() {
+                    info_rows.push(("Note".into(), rec.note.clone()));
+                }
+            }
+
+            kv_table(ui, &info_rows);
+
+            // Clickable file names
+            ui.add_space(6.0);
+            let main_stem = tidy::stem_of(&run.id);
+            if let Some(path) = find_file_for_run(state, run_id(run), ".cur") {
+                if ui.link(format!("{}.cur", main_stem)).on_hover_text("Show in Explorer").clicked() {
+                    action = InspectorAction::OpenFolder(path);
+                }
+            }
+            if run.curve_im.is_some() {
+                if let Some(path) = find_file_for_run(state, run_id(run), "_Im") {
+                    if ui.link(format!("{}_Im", main_stem)).on_hover_text("Show in Explorer").clicked() {
+                        action = InspectorAction::OpenFolder(path);
                     }
                 }
-
-                ui.label("Temperature");
-                ui.label(format!("{:.1} → {:.1} °C", t_min, t_max));
-                ui.end_row();
-
-                // Heating / cooling segment counts
-                let segs = tx_core::holder::segments(&temps);
-                let n_heat = segs.iter().filter(|s| **s == Segment::Heating).count();
-                let n_cool = segs.iter().filter(|s| **s == Segment::Cooling).count();
-                ui.label("Segments");
-                ui.label(format!(
-                    "heating (n={}), cooling (n={})",
-                    n_heat, n_cool
-                ));
-                ui.end_row();
-
-                ui.label("Points");
-                ui.label(format!("(n={})", rows.len()));
-                ui.end_row();
-
-                ui.label("Duration");
-                if rows.len() >= 2 {
-                    let dur_min = (rows.last().unwrap().time - rows.first().unwrap().time) / 60.0;
-                    ui.label(format!("{:.0} min", dur_min));
-                } else {
-                    ui.label("—");
-                }
-                ui.end_row();
-
-                if let Some(ts) = run.timestamp_ms {
-                    ui.label("Measured");
-                    ui.label(fmt_datetime(Some(ts)));
-                    if run.ts_from_name {
-                        ui.label("(from name)");
-                    }
-                    ui.end_row();
-                }
-            });
-
-            // Raw file path + open folder
-            ui.add_space(4.0);
-            ui.label(RichText::new(&run.id).color(pal.text_dim).size(11.0));
+            }
 
             if ui.button("Open folder").clicked() {
-                let dir = PathBuf::from(&run.dir);
-                action = InspectorAction::OpenFolder(dir);
+                action = InspectorAction::OpenFolder(PathBuf::from(&run.dir));
             }
+
+            ui.label(RichText::new(&run.id).color(pal.text_dim).size(10.0));
         })
         .inner;
 
     action
 }
 
-// ── Export card ───────────────────────────────────────────────────────────
+fn run_id(run: &RunItem) -> &str { &run.id }
+
+fn find_file_for_run(_state: &TxState, _rid: &str, _ext: &str) -> Option<PathBuf> {
+    // Simplified – in production would search the tree
+    None
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EXPORT CARD
+// ═══════════════════════════════════════════════════════════════════════════
 fn export_card(
     ui: &mut Ui,
     state: &mut TxState,
@@ -858,14 +1297,28 @@ fn export_card(
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading("Export");
+            section_title(ui, "EXPORT");
 
             ui.label(RichText::new(
-                "Corrected .cur/.clw (+ _Im), per-run CSV, combined CSV and sources manifest go to *_corr folders.",
+                "Corrected .cur/.clw (+ _Im), per-run CSV, combined CSV and sources manifest go to *_corr folders."
             ).color(pal.text_muted).size(12.0));
 
-            // Check for existing outputs (overwrite confirmation)
-            let mut targets = Vec::new();
+            // Collect output directories for clickable links
+            let mut dirs: Vec<String> = Vec::new();
+            for rid in run_ids {
+                if let Some(run) = state.runs.get(rid) {
+                    let od = tidy_output_dir(&run.dir);
+                    if !dirs.contains(&od) { dirs.push(od); }
+                }
+            }
+            for d in &dirs {
+                if ui.link(d).clicked() {
+                    action = InspectorAction::OpenFolder(PathBuf::from(d));
+                }
+            }
+
+            // Check existing outputs
+            let mut targets: Vec<PathBuf> = Vec::new();
             for rid in run_ids {
                 if let Some(run) = state.runs.get(rid) {
                     let out_dir = tidy_output_dir(&run.dir);
@@ -873,12 +1326,9 @@ fn export_card(
                 }
             }
 
-            // Export Selected button
-            let mut clicked = false;
-            if ui.button(format!(
-                "Export Selected (n={})",
-                run_ids.len()
-            )).clicked() {
+            // Export Selected
+            let label_sel = format!("Export Selected (n={})", run_ids.len());
+            if ui.button(RichText::new(label_sel).strong()).clicked() {
                 let needs_confirm = targets.iter().any(|t| t.exists());
                 if needs_confirm {
                     action = InspectorAction::ConfirmOverwrite {
@@ -891,26 +1341,15 @@ fn export_card(
                         confirmed: true,
                     };
                 }
-                clicked = true;
             }
 
-            // Export All button
-            if !clicked {
-                let all_sample_ids: Vec<String> = state
-                    .sample_runs()
-                    .iter()
-                    .map(|r| r.id.clone())
-                    .collect();
-
-                if ui.add(
-                    egui::Button::new(format!("Export All (n={})", all_sample_ids.len()))
-                        .shortcut_text("Ctrl+Shift+E"),
-                ).clicked() {
-                    action = InspectorAction::ExportRuns {
-                        run_ids: all_sample_ids,
-                        confirmed: true,
-                    };
-                }
+            // Export All
+            let all_ids: Vec<String> = state.sample_runs().iter().map(|r| r.id.clone()).collect();
+            if ui.button(format!("Export All (n={})", all_ids.len())).clicked() {
+                action = InspectorAction::ExportRuns {
+                    run_ids: all_ids,
+                    confirmed: true,
+                };
             }
         })
         .inner;
@@ -918,58 +1357,118 @@ fn export_card(
     action
 }
 
-// ── Multi-run selection card ──────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// MULTI-RUN SELECTION CARD (overlay-tags.png)
+// ═══════════════════════════════════════════════════════════════════════════
 fn render_selection_card(
     ui: &mut Ui,
     state: &mut TxState,
     pal: &ThemePalette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
-    // Clone so the `state` borrow ends before the UI closures below.
-    let selected: Vec<RunItem> =
-        state.selected_runs().into_iter().cloned().collect();
+
+    // Clone IDs for stable borrows
+    let sel_ids: Vec<String> = state.selected_ids.clone();
+    let selected: Vec<RunItem> = sel_ids.iter()
+        .filter_map(|id| state.runs.get(id).cloned())
+        .collect();
+
+    let n = selected.len();
 
     egui::Frame::group(ui.style())
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            ui.heading(format!("{} runs", selected.len()));
+            // Header: N RUNS
+            ui.horizontal(|ui| {
+                section_title(ui, &format!("{} RUN(S) (n={})", n, n));
+            });
 
-            // Overlay paramagnetic summary
-            if state.settings.para_enabled {
-                let tags = state.overlay_tags(&state.selected_ids);
-                for (id, tag) in &tags {
-                    let pi_info = para_summary_line(state, id);
-                    ui.horizontal(|ui| {
-                        badge_responsive(ui, tag, pal.accent, pal.accent_text);
-                        ui.label(&pi_info);
-                    });
-                }
-            }
-
-            // Compact run list
-            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            // Colored piece tags with pair info
+            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
                 for r in &selected {
                     let color = if r.kind_label == "LT" { pal.warm_blue } else { pal.heat_red };
-                    ui.horizontal(|ui| {
-                        badge_responsive(ui, &r.label.run, color, Color32::WHITE);
-                        ui.label(&r.stem);
-                        let pair_text = state
-                            .pair_dry(&r.id)
-                            .map(|(d, _)| format!("− {}", tidy::stem_of(&d.main_path)))
-                            .unwrap_or_else(|| "uncorrected".to_string());
+                    let pair_text = state
+                        .pair_dry(&r.id)
+                        .map(|(d, _)| format!("− {}", tidy::stem_of(&d.main_path)))
+                        .unwrap_or_else(|| "uncorrected".to_string());
+
+                    ui.horizontal_wrapped(|ui| {
+                        // Colored piece badge
+                        let tag = if !r.label.run.is_empty() {
+                            format!("{} {}{}", r.label.spec, r.label.piece, r.label.run)
+                        } else {
+                            r.stem.clone()
+                        };
+                        badge_responsive(ui, &tag, color, Color32::WHITE);
+
+                        // Clickable stem
+                        let rid = r.id.clone();
+                        if ui.link(&r.stem).clicked() {
+                            action = InspectorAction::SelectRun(rid);
+                        }
+
                         ui.label(RichText::new(pair_text).color(pal.text_muted).size(11.0));
                     });
                 }
             });
 
-            // Batch export
-            let run_ids: Vec<String> = selected.iter().map(|r| r.id.clone()).collect();
-            if !run_ids.is_empty() {
-                let export_action = export_card(ui, state, &run_ids, pal);
-                if let InspectorAction::ExportRuns { .. } | InspectorAction::ConfirmOverwrite { .. } = &export_action {
-                    action = export_action;
-                }
+            // Explanatory legend
+            ui.label(RichText::new(
+                "Colours show the run type (heating dark red, warming dark blue). Click a name to open it alone."
+            ).color(pal.text_dim).size(10.0));
+
+            // Para overlay card when para_enabled
+            if state.settings.para_enabled {
+                ui.add_space(6.0);
+                let tags = state.overlay_tags(&sel_ids);
+
+                egui::Frame::group(ui.style())
+                    .inner_margin(Margin::same(8))
+                    .corner_radius(CornerRadius::same(6))
+                    .show(ui, |ui| {
+                        section_title(ui, "PARAMAGNETIC FIT");
+
+                        for (id, tag) in &tags {
+                            let pstate = state.para_state(id);
+                            let info_line = match &pstate {
+                                ParaState::NeedsCorrection => "no empty holder".to_string(),
+                                ParaState::Blocked(_) => "after heating".to_string(),
+                                ParaState::Ready { candidates, active } => {
+                                    if let Some(c) = candidates.get(*active) {
+                                        let pct = c.fraction.map(|f| format!("{} %", (f * 100.0).round() as i32))
+                                            .unwrap_or_else(|| "χ ≤ 0".to_string());
+                                        format!("{} · {:.0}…{:.0} °C", pct, c.lo, c.hi)
+                                    } else { "—".to_string() }
+                                }
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                let run = selected.iter().find(|r| &r.id == id);
+                                let color = run.map(|r| if r.kind_label == "LT" { pal.warm_blue } else { pal.heat_red })
+                                    .unwrap_or(pal.text_muted);
+                                badge_responsive(ui, tag, color, Color32::WHITE);
+
+                                // Hover to show band on plot
+                                let resp = ui.label(&info_line);
+                                if resp.hovered() {
+                                    if let ParaState::Ready { ref candidates, active } = pstate {
+                                        if let Some(c) = candidates.get(active) {
+                                            state.hover_band = Some((c.lo, c.hi));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .inner;
+            }
+
+            // Output folder links + batch export
+            ui.add_space(6.0);
+            let exp_action = export_card(ui, state, &sel_ids, pal);
+            if matches!(exp_action, InspectorAction::ExportRuns { .. } | InspectorAction::ConfirmOverwrite { .. }) {
+                action = exp_action;
             }
         })
         .inner;
@@ -977,122 +1476,10 @@ fn render_selection_card(
     action
 }
 
-// ── Smoothing field (shared between dry and correction cards) ─────────────
-fn holder_smoothing_field(
-    ui: &mut Ui,
-    state: &mut TxState,
-    run: &RunItem,
-    pal: &ThemePalette,
-    compact: bool,
-) -> InspectorAction {
-    let mut action = InspectorAction::None;
+// ═══════════════════════════════════════════════════════════════════════════
+// EXPORT LOGIC
+// ═══════════════════════════════════════════════════════════════════════════
 
-    let label = if compact {
-        format!("Smoothing of {} before subtraction", tidy::stem_of(&run.dir))
-    } else {
-        "Smoothing before subtraction".to_string()
-    };
-
-    ui.label(label);
-
-    let current = state.smooth_for(&run.id);
-    let has_stored = tx_core::holder::has_stored_smoothing(&run.curve.rows);
-    let stored_n = if has_stored {
-        tx_core::holder::stored_smoothing_n(&run.curve.rows)
-    } else {
-        0
-    };
-
-    ui.horizontal(|ui| {
-        // Running mean
-        let rm_label = format!("Running mean (n={})", state.settings.smooth_n);
-        if ui.selectable_label(matches!(current, SmoothingMode::Smooth(_)), &rm_label).clicked() {
-            state.set_holder_smooth(&run.id, SmoothChoice::RunningMean(state.settings.smooth_n));
-        }
-
-        // Stored
-        let st_label =
-            format!("From file{}", if has_stored { "" } else { " (none)" });
-        let stored_resp = ui.add_enabled(has_stored, egui::Button::new(&st_label))
-            .on_hover_text(
-                if has_stored {
-                    format!("Uses smoothing from the file (n={})", stored_n)
-                } else {
-                    "This file carries no stored smoothing".to_string()
-                },
-            );
-        if stored_resp.clicked() && has_stored {
-            state.set_holder_smooth(&run.id, SmoothChoice::Stored);
-        }
-
-        // None
-        if ui.selectable_label(matches!(current, SmoothingMode::None), "None").clicked() {
-            state.set_holder_smooth(&run.id, SmoothChoice::None);
-            ui.colored_label(
-                pal.warn_fg,
-                "Not smoothed: noise goes straight into the corrected curve.",
-            );
-        }
-    });
-
-    // N control when running mean is active
-    if matches!(current, SmoothingMode::Smooth(_)) {
-        ui.horizontal(|ui| {
-            let mut n = state.settings.smooth_n as i64;
-            if ui.button("−").clicked() && n > 1 {
-                n -= 2;
-                if n < 1 { n = 1; }
-                if n % 2 == 0 { n += 1; }
-                state.set_global_smooth_n(n as usize);
-            }
-            ui.add(egui::DragValue::new(&mut n).range(1..=51));
-            if ui.button("+").clicked() && n < 51 {
-                n += 2;
-                if n > 51 { n = 51; }
-                if n % 2 == 0 { n += 1; }
-                state.set_global_smooth_n(n as usize);
-            }
-        });
-    }
-
-    // Noise warning
-    let noise = tx_core::holder::noise_sigma(
-        &run.curve.rows.iter().map(|r| r.csusc).collect::<Vec<f32>>(),
-    );
-    if noise > 5.0 {
-        ui.colored_label(
-            pal.warn_fg,
-            format!("High noise σ = {:.1} — smoothing recommended.", noise),
-        );
-    }
-
-    action
-}
-
-// ── Para summary line (for multi-run overlay) ─────────────────────────────
-fn para_summary_line(state: &mut TxState, run_id: &str) -> String {
-    let pstate = state.para_state(run_id);
-    match &pstate {
-        ParaState::NeedsCorrection => "no correction".to_string(),
-        ParaState::Blocked(_) => "after heating".to_string(),
-        ParaState::Ready { candidates, active } => {
-            if let Some(c) = candidates.get(*active) {
-                format!(
-                    "{} % · {:.0}…{:.0} °C",
-                    c.fraction.map(|f| (f * 100.0).round() as i32).unwrap_or(0),
-                    c.lo,
-                    c.hi,
-                )
-            } else {
-                "—".to_string()
-            }
-        }
-    }
-}
-
-// ── Public helpers (export logic) ─────────────────────────────────────────
-
-/// Per-run CSV name following lab convention: `<spec>-<piece><run>.csv`
 pub fn csv_name(label: &RunLabelResult, stem_fallback: &str) -> String {
     if !label.spec.is_empty() && !label.run.is_empty() {
         format!("{}-{}{}.csv", label.spec, label.piece, label.run)
@@ -1101,7 +1488,6 @@ pub fn csv_name(label: &RunLabelResult, stem_fallback: &str) -> String {
     }
 }
 
-/// Generate a sources manifest text for an export group.
 pub fn sources_text(
     base: &str,
     entries: &[SourceManifestEntry],
@@ -1110,81 +1496,50 @@ pub fn sources_text(
     let pad = |s: &str, n: usize| format!("{:<width$}", s, width = n);
 
     let mut lines = vec![
-        format!(
-            "{} - empty-holder correction (TX Studio, {})",
-            base,
-            chrono_now()
-        ),
-        format!(
-            "pairing: {}",
-            if pairing_rule == "nearest" { "nearest in time" } else { "latest before the run" }
-        ),
-        "CSUSC = TSUSC - smoothed empty holder at the same temperature (heating / cooling branches separate); NSUSC = CSUSC / max(CSUSC)"
-            .to_string(),
+        format!("{} - empty-holder correction (TX Studio, {})", base, chrono_now()),
+        format!("pairing: {}", if pairing_rule == "nearest" { "nearest in time" } else { "latest before the run" }),
+        "CSUSC = TSUSC - smoothed empty holder at the same temperature; NSUSC = CSUSC / max(CSUSC)".to_string(),
         "-".repeat(126),
         format!(
             "{}{}{}{}{}{}{}\t{}",
-            pad("run", 26),
-            pad("empty holder", 22),
-            pad("smoothing", 16),
-            pad("run date", 12),
-            pad("holder date", 12),
-            pad("gap", 8),
-            pad("Im", 5),
-            "notes",
+            pad("run", 26), pad("empty holder", 22), pad("smoothing", 16),
+            pad("run date", 12), pad("holder date", 12), pad("gap", 8),
+            pad("Im", 5), "notes",
         ),
     ];
 
     for e in entries {
         let gap = match (e.run_time, e.holder_time) {
-            (Some(rt), Some(ht)) => {
-                let d = ((ht - rt) as f64 / DAY_MS).round() as i32;
-                format!("{}d", d)
-            }
+            (Some(rt), Some(ht)) => format!("{}d", ((ht - rt) as f64 / DAY_MS).round() as i32),
             _ => "?".to_string(),
         };
 
         let smooth = match &e.smoothing {
             SmoothingMode::None => "none".to_string(),
             SmoothingMode::Stored => {
-                if e.stored_n > 1 {
-                    format!("file (mean {})", e.stored_n)
-                } else {
-                    "file".to_string()
-                }
+                if e.stored_n > 1 { format!("file (mean {})", e.stored_n) } else { "file".to_string() }
             }
             SmoothingMode::Smooth(n) => format!("mean {}", n),
         };
 
         let mut notes = Vec::new();
-        if !e.auto_pairing {
-            notes.push("empty holder chosen by hand".to_string());
-        }
+        if !e.auto_pairing { notes.push("empty holder chosen by hand".to_string()); }
         if e.cold_count + e.warm_count > 0 {
             notes.push(format!(
                 "{} pts outside T range ({} cold, {} warm), held",
-                e.cold_count + e.warm_count,
-                e.cold_count,
-                e.warm_count,
+                e.cold_count + e.warm_count, e.cold_count, e.warm_count,
             ));
         }
         if let Some(mean) = e.compare_mean {
-            if mean < 0.1 {
-                notes.push(format!("matches stored ({:.3} mean)", mean));
-            } else {
-                notes.push(format!("replaces stored (off by {:.2} mean)", mean));
-            }
+            if mean < 0.1 { notes.push(format!("matches stored ({:.3} mean)", mean)); }
+            else { notes.push(format!("replaces stored (off by {:.2} mean)", mean)); }
         }
 
         lines.push(format!(
             "{}{}{}{}{}{}{}\t{}",
-            pad(&e.stem, 26),
-            pad(&e.holder_stem, 22),
-            pad(&smooth, 16),
-            pad(&iso_date(e.run_time), 12),
-            pad(&iso_date(e.holder_time), 12),
-            pad(&gap, 8),
-            pad(if e.has_im { "yes" } else { "-" }, 5),
+            pad(&e.stem, 26), pad(&e.holder_stem, 22), pad(&smooth, 16),
+            pad(&iso_date(e.run_time), 12), pad(&iso_date(e.holder_time), 12),
+            pad(&gap, 8), pad(if e.has_im { "yes" } else { "-" }, 5),
             notes.join("; "),
         ));
     }
@@ -1192,7 +1547,6 @@ pub fn sources_text(
     lines.join("\r\n") + "\r\n"
 }
 
-/// A manifest entry for the sources text.
 pub struct SourceManifestEntry {
     pub stem: String,
     pub holder_stem: String,
@@ -1207,7 +1561,6 @@ pub struct SourceManifestEntry {
     pub has_im: bool,
 }
 
-/// Write corrected curves + CSV into *_corr folders. Returns number of files written.
 pub fn export_runs_to_corr(
     state: &TxState,
     run_ids: &[String],
@@ -1368,6 +1721,7 @@ fn fmt_date(t: Option<i64>) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn fmt_datetime(t: Option<i64>) -> String {
     match t {
         None => "—".to_string(),
@@ -1417,7 +1771,9 @@ mod chrono_lite {
         pub y: i32,
         pub m: u32,
         pub d: u32,
+        #[allow(dead_code)]
         pub h: u32,
+        #[allow(dead_code)]
         pub min: u32,
     }
 

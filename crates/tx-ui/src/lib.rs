@@ -107,6 +107,7 @@ impl TxApp {
         tx_state.settings = settings;
         if let Some(root_dir) = root {
             tx_state.settings.last_root = Some(root_dir.clone());
+            state::save_settings(&tx_state.settings);
             tx_state.start_scan(root_dir);
         }
 
@@ -189,7 +190,7 @@ impl TxApp {
             // Ctrl+F – focus search in sidebar
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                 self.tree.inner.search_focus = true;
-                let focus_id = ui.id().with("tree_search");
+                let focus_id = ui.scope_id().with("tree_search");
                 ctx.memory_mut(|m| m.request_focus(focus_id));
             }
             // Ctrl+Shift+E – export all runs
@@ -242,6 +243,9 @@ impl TxApp {
             ThemeMode::Light => false,
             ThemeMode::System => ctx.global_style().visuals.dark_mode,
         };
+        if ctx.global_style().visuals.dark_mode != dark_flag {
+            theme::apply_egui_theme(&ctx, dark_flag);
+        }
         let pal = theme::palette(dark_flag);
 
         // ── 3. Toolbar panel (top) ────────────────────────────────────────
@@ -255,12 +259,29 @@ impl TxApp {
 
                     ui.separator();
 
-                    // Breadcrumb
-                    if let Some(ref root) = self.state.root {
-                        let label = root.display().to_string();
-                        ui.label(&label);
+                    // Breadcrumb (... > parent > leaf)
+                    if let Some(root) = self.state.root.clone() {
+                        let parts: Vec<String> = root
+                            .components()
+                            .filter_map(|c| {
+                                let s = c.as_os_str().to_string_lossy();
+                                if s == "/" || s.is_empty() { None } else { Some(s.into_owned()) }
+                            })
+                            .collect();
+                        let shown = if parts.len() > 2 {
+                            format!("… › {} › {}", parts[parts.len() - 2], parts[parts.len() - 1])
+                        } else {
+                            root.display().to_string()
+                        };
+                        if ui
+                            .button(egui::RichText::new(&shown).color(pal.text_muted))
+                            .on_hover_text(format!("{}\nClick to reveal folder", root.display()))
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(&root).spawn();
+                        }
                     } else {
-                        ui.label("No folder open");
+                        ui.colored_label(pal.text_dim, "No folder open");
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -293,7 +314,7 @@ impl TxApp {
                             {
                                 self.modals.tidy_open = true;
                                 self.modals.tidy_current = 0;
-                                if let Some(ref root) = self.state.root {
+                                if let Some(ref _root) = self.state.root {
                                     // Convert cached proposals into real ones.
                                     self.modals.tidy_queue =
                                         modals::collect_tidy_proposals(&self.state);
@@ -332,19 +353,23 @@ impl TxApp {
         egui::Panel::bottom("tx_statusbar")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&self.state.status_message);
+                    if self.state.loading {
+                        ui.spinner();
+                    }
+                    ui.colored_label(pal.text_muted, &self.state.status_message);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!(
-                            "(n={})",
-                            self.run_count
-                        ));
-                        ui.label(
+                        let dry_n = self.state.dry_runs().len();
+                        let run_n = self.state.runs.values().filter(|r| !r.is_dry_run).count();
+                        ui.colored_label(
+                            pal.text_dim,
+                            format!("runs (n={}) · empty holders (n={})", run_n, dry_n),
+                        );
+                        ui.separator();
+                        ui.colored_label(
+                            pal.text_dim,
                             "Right-drag zoom · drag pan · wheel zoom \
-                             · double-click / Esc full view \
-                             · click Po, Mag … \
-                             · Alt: read values & Alt+click: add mark \
-                             · Q / E: prev / next run \
-                             · W: in / out-of-phase",
+                             · dbl-click / Esc reset · click Po, Mag… \
+                             · Alt crosshair · Alt+click mark · Q/E · W",
                         );
                     });
                 });
@@ -415,7 +440,8 @@ impl TxApp {
                             } else {
                                 p.clone()
                             };
-                            self.state.start_scan(open_path);
+                            self.state.start_scan(open_path.clone());
+                            self.state.update_settings(|s| s.last_root = Some(open_path));
                             break;
                         }
                     }
@@ -460,36 +486,55 @@ impl TxApp {
         let selected_ids = self.state.selected_ids.clone();
 
         // ── Header ────────────────────────────────────────────────────────
-        if let Some(run_id) = selected_ids.first() {
-            if let Some(run) = self.state.runs.get(run_id.as_str()) {
-                ui.horizontal(|ui| {
-                    // Title
-                    ui.strong(format!(
-                        "{}-{} ({} {})",
-                        run.label.spec,
-                        run.label.piece,
-                        run.label.run,
-                        run.kind_label,
-                    ));
+        if selected_ids.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.strong(format!("{} runs overlaid", selected_ids.len()));
+                ui.colored_label(pal.text_dim, format!("(n={})", selected_ids.len()));
+            });
+        } else if let Some(run_id) = selected_ids.first() {
+            if let Some(run) = self.state.runs.get(run_id.as_str()).cloned() {
+                ui.horizontal_wrapped(|ui| {
+                    let spec_title = if !run.label.piece.is_empty() {
+                        format!("{}-{} · {}", run.label.spec, run.label.piece, run.label.run)
+                    } else {
+                        run.stem.clone()
+                    };
+                    ui.strong(egui::RichText::new(spec_title).size(15.0).color(pal.text));
+
+                    if run.is_dry_run {
+                        theme::badge(ui, "empty holder", pal.pill_empty_bg, pal.pill_empty_fg);
+                    } else if run.kind_label == "LT" {
+                        theme::badge(ui, "low-T cryostat", pal.pill_lt_bg, pal.pill_lt_fg);
+                    } else {
+                        theme::badge(ui, "high-T furnace", pal.pill_ht_bg, pal.pill_ht_fg);
+                    }
 
                     if let Some(date_ms) = run.timestamp_ms {
-                        ui.label(format!("  date: {}", tx_core::tidy::ymd(date_ms / 1000, true)));
+                        ui.colored_label(pal.text_muted, crate::state::fmt_datetime_nice(date_ms));
+                    }
+
+                    ui.colored_label(pal.text_dim, format!("(n={} pts)", run.curve.rows.len()));
+
+                    if !run.is_dry_run {
+                        if let Some((dry, _)) = self.state.pair_dry(run_id) {
+                            let hstem = std::path::Path::new(&dry.main_path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("holder");
+                            ui.colored_label(
+                                pal.text_dim,
+                                format!("· corrected with {}", hstem),
+                            );
+                        }
                     }
 
                     if let Some(ref rec) = run.record_entry {
-                        if let Some(ref instr) = rec.instrument {
-                            ui.label(format!(" · {} ", instr));
-                        }
                         if let Some(f) = rec.field {
-                            ui.label(format!("field: {:.1} ", f));
+                            ui.colored_label(pal.text_dim, format!("· {:.0} A/m", f));
                         }
                         if let Some(freq) = rec.freq {
-                            ui.label(format!("freq: {:.0} Hz", freq));
+                            ui.colored_label(pal.text_dim, format!("· {:.0} Hz", freq));
                         }
-                    }
-
-                    if run.is_dry_run {
-                        theme::badge(ui, "DRY", pal.pill_empty_bg, pal.pill_empty_fg);
                     }
                 });
             }
@@ -499,58 +544,135 @@ impl TxApp {
 
         // ── Control bar ───────────────────────────────────────────────────
         let mut plot_needs_redraw = false;
+        let has_any_im = selected_ids
+            .iter()
+            .any(|id| self.state.runs.get(id).and_then(|r| r.curve_im.as_ref()).is_some());
+
         ui.horizontal_wrapped(|ui| {
             let cur_vm = self.state.settings.view_mode;
-            ui.label("View:");
-            for (label, mode) in &[
-                ("Corrected", ViewMode::Corrected),
-                ("Raw vs holder", ViewMode::Raw),
-                ("Normalized", ViewMode::Norm),
-                ("1/χ", ViewMode::Inverse),
-            ] {
-                if ui.selectable_label(cur_vm == *mode, *label).clicked() {
-                    let m = *mode;
-                    self.state.update_settings(|s| s.view_mode = m);
-                    plot_needs_redraw = true;
-                }
-            }
+            ui.colored_label(pal.text_dim, "View");
+            egui::Frame::new()
+                .fill(pal.panel_alt)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(3, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (label, mode) in &[
+                            ("Corrected", ViewMode::Corrected),
+                            ("Raw vs holder", ViewMode::Raw),
+                            ("Normalized", ViewMode::Norm),
+                            ("1/χ", ViewMode::Inverse),
+                        ] {
+                            let active = cur_vm == *mode;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(*label)
+                                    .size(11.5)
+                                    .color(if active { pal.text } else { pal.text_muted }),
+                            )
+                            .fill(if active { pal.panel } else { egui::Color32::TRANSPARENT })
+                            .stroke(if active {
+                                egui::Stroke::new(1.0, pal.border_strong)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(egui::CornerRadius::same(4));
+                            if ui.add(btn).clicked() {
+                                let m = *mode;
+                                self.state.update_settings(|s| s.view_mode = m);
+                                self.plot.y_range = None;
+                                plot_needs_redraw = true;
+                            }
+                        }
+                    });
+                });
 
-            ui.separator();
+            ui.add_space(6.0);
 
             let cur_cm = self.state.settings.comp_mode;
-            ui.label("Component:");
-            for (label, mode) in &[
-                ("In-phase", CompMode::In),
-                ("Out-of-phase", CompMode::Out),
-                ("Both", CompMode::Both),
-            ] {
-                if ui.selectable_label(cur_cm == *mode, *label).clicked() {
-                    let m = *mode;
-                    self.state.update_settings(|s| s.comp_mode = m);
-                    plot_needs_redraw = true;
+            ui.colored_label(pal.text_dim, "Component");
+            egui::Frame::new()
+                .fill(pal.panel_alt)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(3, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (label, mode) in &[
+                            ("In-phase", CompMode::In),
+                            ("Out-of-phase", CompMode::Out),
+                            ("Both", CompMode::Both),
+                        ] {
+                            let active = cur_cm == *mode;
+                            let is_out_btn = *mode != CompMode::In;
+                            let fg = if active && is_out_btn {
+                                pal.out_phase_color
+                            } else if active {
+                                pal.text
+                            } else if is_out_btn && !has_any_im {
+                                pal.text_dim
+                            } else {
+                                pal.text_muted
+                            };
+                            let btn = egui::Button::new(egui::RichText::new(*label).size(11.5).color(fg))
+                                .fill(if active { pal.panel } else { egui::Color32::TRANSPARENT })
+                                .stroke(if active {
+                                    egui::Stroke::new(1.0, if is_out_btn { pal.out_phase_color } else { pal.border_strong })
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .corner_radius(egui::CornerRadius::same(4));
+                            if ui.add(btn).clicked() {
+                                let m = *mode;
+                                self.state.update_settings(|s| s.comp_mode = m);
+                                self.plot.y_range = None;
+                                if m != CompMode::In && !has_any_im && !selected_ids.is_empty() {
+                                    self.state.status_message =
+                                        "No out-of-phase (_Im) file found for selected run.".into();
+                                }
+                                plot_needs_redraw = true;
+                            }
+                        }
+                    });
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("PNG").on_hover_text("Export plot as PNG").clicked() {
+                    self.export_plot_png_dialog();
                 }
-            }
-
-            ui.separator();
-
-            if ui.button("PNG").on_hover_text("Export plot as PNG").clicked() {
-                self.export_plot_png_dialog();
-            }
+            });
         });
 
         ui.horizontal_wrapped(|ui| {
             let s = &self.state.settings;
-            let toggles: [(&str, bool, fn(&mut Settings)); 7] = [
-                ("Heating / warming", s.show_heating, |st| st.show_heating = !st.show_heating),
-                ("Cooling", s.show_cooling, |st| st.show_cooling = !st.show_cooling),
-                ("Points", s.show_markers, |st| st.show_markers = !st.show_markers),
-                ("Paramagnetic", s.para_enabled, |st| st.para_enabled = !st.para_enabled),
-                ("Transitions", s.show_refs, |st| st.show_refs = !st.show_refs),
-                ("Stored correction", s.use_stored_smoothing, |st| st.use_stored_smoothing = !st.use_stored_smoothing),
-                ("Model", s.model_enabled, |st| st.model_enabled = !st.model_enabled),
+            let toggles: [(&str, bool, egui::Color32, fn(&mut Settings)); 7] = [
+                ("Heating / warming", s.show_heating, pal.heat_red, |st| st.show_heating = !st.show_heating),
+                ("Cooling", s.show_cooling, pal.cool_color, |st| st.show_cooling = !st.show_cooling),
+                ("Points", s.show_markers, pal.text_muted, |st| st.show_markers = !st.show_markers),
+                ("Paramagnetic", s.para_enabled, pal.para_purple, |st| st.para_enabled = !st.para_enabled),
+                ("Transitions", s.show_refs, pal.ref_line, |st| st.show_refs = !st.show_refs),
+                ("Stored correction", s.use_stored_smoothing, pal.holder_color, |st| st.use_stored_smoothing = !st.use_stored_smoothing),
+                ("Model", s.model_enabled, pal.model_olive, |st| st.model_enabled = !st.model_enabled),
             ];
-            for (label, active, field_fn) in toggles {
-                if ui.selectable_label(active, label).clicked() {
+            for (label, active, swatch_col, field_fn) in toggles {
+                let chip = egui::Frame::new()
+                    .fill(if active { pal.panel_alt } else { egui::Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::new(1.0, if active { pal.border_strong } else { pal.border }))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2));
+                let r = chip.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (sr, _) = ui.allocate_exact_size(egui::vec2(10.0, 4.0), egui::Sense::hover());
+                        let col = if active { swatch_col } else { pal.text_dim };
+                        ui.painter().line_segment(
+                            [sr.left_center(), sr.right_center()],
+                            egui::Stroke::new(2.0, col),
+                        );
+                        ui.colored_label(if active { pal.text } else { pal.text_dim }, label);
+                    });
+                });
+                if r.response.interact(egui::Sense::click()).clicked() {
                     self.state.update_settings(field_fn);
                     plot_needs_redraw = true;
                 }
@@ -567,7 +689,7 @@ impl TxApp {
             &selected_ids,
         );
         match plot_action {
-            PlotAction::None | PlotAction::Zoomed => {}
+            PlotAction::None | PlotAction::Zoomed | PlotAction::ZoomToTemp(_) => {}
             PlotAction::SelectPoints(lo, hi) => {
                 self.plot.x_range = Some([lo, hi]);
                 self.plot.y_range = None;
@@ -579,9 +701,41 @@ impl TxApp {
                 };
                 self.modals.open_mark_editor(&run_id, comp_str, idx as i32, temp, None, None);
             }
-            PlotAction::MarkMoved { .. } => {}
+            PlotAction::LinkPlaced { run_id, idx, temp } => {
+                if let Some(pending) = self.state.pending_link.take() {
+                    let target_rid = if pending.run_id.is_empty() { run_id } else { pending.run_id };
+                    let comp_str = match self.state.settings.comp_mode {
+                        CompMode::Out => "out",
+                        _ => "in",
+                    };
+                    let link_entry = crate::state::LinkEntry {
+                        stem: pending.item_text.clone(),
+                        i: Some(idx as i32),
+                        comp: Some(comp_str.to_string()),
+                        t: Some(temp),
+                    };
+                    self.state.set_link(&target_rid, &pending.item_text, Some(link_entry));
+                    self.state.status_message = format!("Linked note to {:.1} °C", temp);
+                }
+            }
+            PlotAction::MarkMoved { run_id, mark_id, ax, ay } => {
+                self.state.move_mark(&run_id, &mark_id, ax as f64, ay as f64);
+            }
             PlotAction::DismissHop(id) => {
-                self.plot.dismissed_hops.insert(id);
+                self.plot.dismissed_hops.insert(id.clone());
+                let parts: Vec<&str> = id.split(':').collect();
+                if parts.len() >= 3 {
+                    let rid = parts[0];
+                    let mineral = parts[parts.len() - 1];
+                    let mut cur = self.state.ack_of(rid, "hop").unwrap_or_default();
+                    if !cur.contains(mineral) {
+                        if !cur.is_empty() {
+                            cur.push(',');
+                        }
+                        cur.push_str(mineral);
+                        self.state.set_ack(rid, "hop", Some(&cur));
+                    }
+                }
             }
         }
 
@@ -707,7 +861,12 @@ impl TxApp {
             self.modals.mark_editor = None;
             return;
         }
-        // Otherwise: reset plot zoom (handled by plot module via state flag).
+        if self.state.pending_link.is_some() {
+            self.state.pending_link = None;
+            return;
+        }
+        self.plot.reset_zoom();
+        self.state.marked_temp = None;
     }
 
     // -----------------------------------------------------------------------
@@ -720,6 +879,22 @@ impl TxApp {
             TreeAction::ExportRun(run_id) => {
                 self.export_confirmed(vec![run_id]);
             }
+            TreeAction::OpenRoot(path) => {
+                self.state.start_scan(path.clone());
+                self.state.update_settings(|s| s.last_root = Some(path));
+            }
+            TreeAction::ExportFolder(folder) => {
+                let ids: Vec<String> = self
+                    .state
+                    .runs
+                    .values()
+                    .filter(|r| !r.is_dry_run && PathBuf::from(&r.dir).starts_with(&folder))
+                    .map(|r| r.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    self.export_confirmed(ids);
+                }
+            }
             TreeAction::OpenPath(path) => {
                 if path.is_dir() || is_curve_ext(&path) {
                     let open = if path.is_file() {
@@ -728,7 +903,8 @@ impl TxApp {
                     } else {
                         path
                     };
-                    self.state.start_scan(open);
+                    self.state.start_scan(open.clone());
+                    self.state.update_settings(|s| s.last_root = Some(open));
                 }
             }
         }
@@ -740,16 +916,28 @@ impl TxApp {
     fn dispatch_inspector_action(&mut self, action: InspectorAction) {
         match action {
             InspectorAction::None => {}
+            InspectorAction::SelectRun(id) => {
+                self.state.select_one(&id);
+            }
             InspectorAction::JumpToRange(lo, hi) => {
+                self.state.jump_to_range = Some([lo, hi]);
                 self.plot.x_range = Some([lo, hi]);
                 self.plot.y_range = None;
             }
             InspectorAction::JumpToTemp(t) => {
+                self.state.jump_to_temp = Some(t);
+                self.state.marked_temp = Some(t);
+                self.state.flash_temp = Some((t, std::time::Instant::now()));
                 self.plot.x_range = Some([t - 40.0, t + 40.0]);
                 self.plot.y_range = None;
             }
             InspectorAction::StartLink(stem) => {
-                self.state.status_message = format!("Link started: {}", stem);
+                let rid = self.state.selected_ids.first().cloned().unwrap_or_default();
+                self.state.pending_link = Some(crate::state::PendingLink {
+                    run_id: rid,
+                    item_text: stem.clone(),
+                });
+                self.state.status_message = format!("Click a curve point to link '{}' · Esc cancels", stem);
             }
             InspectorAction::OpenFolder(path) => {
                 if let Some(parent) = path.parent() {
@@ -807,6 +995,7 @@ impl TxApp {
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 fn path_stem(p: &std::path::Path) -> String {
     p.file_stem()
         .map(|s| s.to_string_lossy().to_string())

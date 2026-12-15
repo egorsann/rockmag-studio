@@ -340,7 +340,7 @@ pub fn collect_tidy_proposals(state: &TxState) -> Vec<TidyProposal> {
     let mut out = Vec::new();
     let declined = &state.settings.tidy_declined;
 
-    for (id, run) in &state.runs {
+    for (_id, run) in &state.runs {
         if run.is_dry_run {
             let dir = PathBuf::from(&run.dir);
             let folder_name = dir
@@ -814,7 +814,7 @@ fn delete_mark(state: &mut TxState, run_id: &str, existing_id: &Option<String>) 
 fn draw_toast(ctx: &egui::Context, toast: &ToastMsg, pal: &ThemePalette) {
     let w: f32 = 340.0;
 
-    egui::Area::new(Id::new("toast_notification"))
+    egui::Area::new(Id::unique("toast_notification"))
         .anchor(Align2::RIGHT_BOTTOM, [-16.0, -16.0])
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -829,7 +829,7 @@ fn draw_toast(ctx: &egui::Context, toast: &ToastMsg, pal: &ThemePalette) {
                     ui.colored_label(pal.text, &toast.text);
                     if let Some(ref label) = toast.action_label {
                         ui.add_space(8.0);
-                        ui.small_button(label);
+                        let _ = ui.small_button(label);
                     }
                 });
             });
@@ -841,9 +841,8 @@ fn draw_toast(ctx: &egui::Context, toast: &ToastMsg, pal: &ThemePalette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{TxState, Settings};
+    use crate::state::TxState;
     use tx_core::tidy::TidyAction;
-    use std::collections::HashMap;
     use std::path::PathBuf;
 
     /// `collect_tidy_proposals` filters out proposals already in `tidy_declined`.

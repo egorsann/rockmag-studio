@@ -174,6 +174,12 @@ pub struct MineralPropOverride {
     pub theta: Option<Option<f64>>,
 }
 
+impl Default for MineralPropOverride {
+    fn default() -> Self {
+        Self { k: None, theta: None }
+    }
+}
+
 fn default_model_mix() -> HashMap<String, f64> {
     let mut m = HashMap::new();
     for (name, pct) in physics::DEFAULT_MONZOGRANITE_MIX {
@@ -330,6 +336,7 @@ pub struct RunItem {
     pub curve_im: Option<parser::CurveData>,
 
     // cached correction (lazily filled)
+    #[allow(dead_code)]
     cached_correction: Option<CorrectionCache>,
 
     // dry-run pairing override
@@ -409,6 +416,7 @@ struct CorrectionCache {
     pub cin: holder::CorrectedCurve,
     pub cout: Option<holder::CorrectedCurve>,
     pub dry_id: String,
+    #[allow(dead_code)]
     pub smooth_spec: SmoothingMode,
 }
 
@@ -514,6 +522,7 @@ pub struct DryRunInfo {
     pub main_path: String,
     pub kind_label: &'static str,
     pub curve: parser::CurveData,
+    pub curve_im: Option<parser::CurveData>,
     pub timestamp_ms: Option<i64>,
 }
 
@@ -531,6 +540,32 @@ pub struct NotesFileEntry {
 /// Central application state.  Designed to be held as `Box<TxState>` or
 /// `Rc<RefCell<TxState>>` inside an egui context – **not** `&mut self`
 /// methods borrow internally so callers can split borrows at will.
+pub fn fmt_date_short(ms: i64) -> String {
+    use chrono::{DateTime, Local};
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&Local).format("%b %-d").to_string())
+        .unwrap_or_default()
+}
+
+pub fn fmt_datetime_nice(ms: i64) -> String {
+    use chrono::{DateTime, Local};
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&Local).format("%b %-d, %Y, %-I:%M %p").to_string())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingLink {
+    pub run_id: String,
+    pub item_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoverPeek {
+    pub run_id: String,
+    pub pos: [f32; 2],
+}
+
 pub struct TxState {
     // ── settings ────────────────────────────────────────────────────────
     pub settings: Settings,
@@ -554,7 +589,7 @@ pub struct TxState {
     pub dry_run_list: Vec<DryRunInfo>,
 
     // ── notes ───────────────────────────────────────────────────────────
-    /// Lower-cased path → bundle.
+    /// Lower-cased notes file path → bundle.
     pub notes_map: HashMap<String, NotesFileEntry>,
 
     // ── correction cache (lazy) ─────────────────────────────────────────
@@ -566,8 +601,19 @@ pub struct TxState {
 
     // ── misc UI state ───────────────────────────────────────────────────
     pub model_section_open: ModelSectionState,
+    pub corr_card_open: bool,
     pub loading: bool,
     pub status_message: String,
+
+    // ── cross-module plot/inspector/sidebar coordination ────────────────
+    pub hover_band: Option<(f64, f64)>,
+    pub hover_ref_temp: Option<f64>,
+    pub flash_temp: Option<(f64, std::time::Instant)>,
+    pub marked_temp: Option<f64>,
+    pub jump_to_range: Option<[f64; 2]>,
+    pub jump_to_temp: Option<f64>,
+    pub pending_link: Option<PendingLink>,
+    pub hovered_peek: Option<HoverPeek>,
 }
 
 impl TxState {
@@ -586,9 +632,18 @@ impl TxState {
             correction_cache: HashMap::new(),
             scan_rx: None,
             scan_tx: None,
-            model_section_open: ModelSectionState::default(),
+            model_section_open: ModelSectionState::Collapsed,
+            corr_card_open: false,
             loading: false,
             status_message: String::new(),
+            hover_band: None,
+            hover_ref_temp: None,
+            flash_temp: None,
+            marked_temp: None,
+            jump_to_range: None,
+            jump_to_temp: None,
+            pending_link: None,
+            hovered_peek: None,
         }
     }
 
@@ -805,7 +860,7 @@ impl TxState {
             &run.curve,
             run.curve_im.as_ref(),
             &dry.curve,
-            None,   // dry-run IM not always available
+            dry.curve_im.as_ref(),
             smooth_spec,
         );
 
@@ -1216,6 +1271,140 @@ impl TxState {
             .unwrap_or_default()
     }
 
+    pub fn notes_file_entry(&self, run_id: &str) -> Option<&NotesFileEntry> {
+        let dir = self.runs.get(run_id).map(|r| &r.dir)?;
+        let key = tidy::notes_path(dir).to_lowercase();
+        self.notes_map.get(&key)
+    }
+
+    pub fn notes_file_path_for(&self, run_id: &str) -> Option<PathBuf> {
+        let dir = self.runs.get(run_id).map(|r| &r.dir)?;
+        Some(PathBuf::from(tidy::notes_path(dir)))
+    }
+
+    pub fn ack_of(&self, run_id: &str, ack_key: &str) -> Option<String> {
+        self.acks_for(run_id).get(ack_key).cloned()
+    }
+
+    pub fn set_ack(&mut self, run_id: &str, ack_key: &str, val: Option<&str>) {
+        let (dir, stem) = match self.runs.get(run_id) {
+            Some(r) => (r.dir.clone(), r.stem.clone()),
+            None => return,
+        };
+        let key = tidy::notes_path(&dir).to_lowercase();
+        if !self.notes_map.contains_key(&key) {
+            self.load_notes_for(run_id);
+        }
+        if let Some(nf) = self.notes_map.get_mut(&key) {
+            if nf.foreign { return; }
+            let entry = nf.bundle.acks.entry(stem.clone()).or_default();
+            match val {
+                Some(v) if !v.is_empty() => { entry.insert(ack_key.to_string(), v.to_string()); }
+                _ => {
+                    entry.remove(ack_key);
+                    if entry.is_empty() { nf.bundle.acks.remove(&stem); }
+                }
+            }
+            nf.dirty = true;
+        }
+        self.flush_notes();
+    }
+
+    pub fn set_link(&mut self, run_id: &str, item_text: &str, target: Option<LinkEntry>) {
+        let (dir, stem) = match self.runs.get(run_id) {
+            Some(r) => (r.dir.clone(), r.stem.clone()),
+            None => return,
+        };
+        let key = tidy::notes_path(&dir).to_lowercase();
+        if !self.notes_map.contains_key(&key) {
+            self.load_notes_for(run_id);
+        }
+        if let Some(nf) = self.notes_map.get_mut(&key) {
+            if nf.foreign { return; }
+            let map = nf.bundle.links.entry(stem.clone()).or_default();
+            match target {
+                Some(lnk) => { map.insert(item_text.to_string(), lnk); }
+                None => {
+                    map.remove(item_text);
+                    if map.is_empty() { nf.bundle.links.remove(&stem); }
+                }
+            }
+            nf.dirty = true;
+        }
+        self.flush_notes();
+    }
+
+    pub fn save_mark(&mut self, run_id: &str, mark: MarkEntry) {
+        let (dir, stem) = match self.runs.get(run_id) {
+            Some(r) => (r.dir.clone(), r.stem.clone()),
+            None => return,
+        };
+        let key = tidy::notes_path(&dir).to_lowercase();
+        if !self.notes_map.contains_key(&key) {
+            self.load_notes_for(run_id);
+        }
+        if let Some(nf) = self.notes_map.get_mut(&key) {
+            if nf.foreign { return; }
+            let list = nf.bundle.marks.entry(stem).or_default();
+            if let Some(existing) = list.iter_mut().find(|m| m.id == mark.id) {
+                *existing = mark;
+            } else {
+                list.push(mark);
+            }
+            nf.dirty = true;
+        }
+        self.flush_notes();
+    }
+
+    pub fn move_mark(&mut self, run_id: &str, mark_id: &str, ax: f64, ay: f64) {
+        let (dir, stem) = match self.runs.get(run_id) {
+            Some(r) => (r.dir.clone(), r.stem.clone()),
+            None => return,
+        };
+        let key = tidy::notes_path(&dir).to_lowercase();
+        if let Some(nf) = self.notes_map.get_mut(&key) {
+            if nf.foreign { return; }
+            if let Some(list) = nf.bundle.marks.get_mut(&stem) {
+                if let Some(m) = list.iter_mut().find(|m| m.id == mark_id) {
+                    m.ax = Some(ax);
+                    m.ay = Some(ay);
+                    nf.dirty = true;
+                }
+            }
+        }
+        self.flush_notes();
+    }
+
+    pub fn delete_mark(&mut self, run_id: &str, mark_id: &str) {
+        let (dir, stem) = match self.runs.get(run_id) {
+            Some(r) => (r.dir.clone(), r.stem.clone()),
+            None => return,
+        };
+        let key = tidy::notes_path(&dir).to_lowercase();
+        if let Some(nf) = self.notes_map.get_mut(&key) {
+            if nf.foreign { return; }
+            if let Some(list) = nf.bundle.marks.get_mut(&stem) {
+                list.retain(|m| m.id != mark_id);
+                if list.is_empty() { nf.bundle.marks.remove(&stem); }
+                nf.dirty = true;
+            }
+        }
+        self.flush_notes();
+    }
+
+    pub fn holder_used_by(&self, dry_id: &str) -> Vec<&RunItem> {
+        let mut out: Vec<&RunItem> = self.visible_ids
+            .iter()
+            .filter_map(|id| self.runs.get(id))
+            .filter(|r| {
+                self.pair_dry(&r.id)
+                    .map_or(false, |(d, _)| d.id == dry_id)
+            })
+            .collect();
+        out.sort_by(|a, b| a.stem.cmp(&b.stem));
+        out
+    }
+
     // ── selection helpers ──────────────────────────────────────────────
 
     /// Replace the current selection with a single run.
@@ -1419,7 +1608,7 @@ pub fn build_scan_result(root: &Path) -> ScanResult {
             timestamp_ms,
             ts_from_name,
             curve: curve_data.clone(),
-            curve_im: curve_im_data,
+            curve_im: curve_im_data.clone(),
             cached_correction: None,
             auto_dry,
         };
@@ -1430,6 +1619,7 @@ pub fn build_scan_result(root: &Path) -> ScanResult {
                 main_path: rg_main.clone(),
                 kind_label: item.kind_label,
                 curve: curve_data,
+                curve_im: curve_im_data,
                 timestamp_ms,
             });
         }
@@ -1439,10 +1629,7 @@ pub fn build_scan_result(root: &Path) -> ScanResult {
         let np = tidy::notes_path(&rg.dir);
         if !notes_paths_seen.contains(&np) {
             notes_paths_seen.insert(np.clone());
-            let nf = load_notes_file(Path::new(&np));
-            let key = np.to_lowercase();
-            // (will be merged into the caller's map later)
-            runs.iter_mut().find(|r| r.dir == rg.dir);   // just to suppress lint
+            // (the notes files themselves are loaded into `ScanResult` below)
         }
     }
 
@@ -1702,7 +1889,7 @@ mod tests {
 
     #[test]
     fn toggle_tag_add_remove() {
-        let mut st = TxState::new();
+        let _st = TxState::new();
         // We can't really test this without runs, but we can at least verify
         // split_note_items logic through the helper.
         let items = split_note_items("check");

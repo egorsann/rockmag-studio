@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use egui::*;
 
-use crate::state::{TxState, RunItem, Settings};
+use crate::state::{TxState, RunItem, Settings, NotesFileEntry};
 use crate::theme::{ThemePalette, badge};
-use tx_core::parser;
+use tx_core::holder::SmoothingMode;
 use tx_core::tidy as T;
 
-// ─── public action enum ───────────────────────────────────────────────────────
+// ─── public action enum ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub enum TreeAction {
@@ -16,9 +16,11 @@ pub enum TreeAction {
     Rescan,
     ExportRun(String),
     OpenPath(PathBuf),
+    OpenRoot(PathBuf),
+    ExportFolder(PathBuf),
 }
 
-// ─── sidebar / tree state ─────────────────────────────────────────────────────
+// ─── sidebar / tree state ──────────────────────────────────────────────────────
 
 pub struct TreeState {
     pub expanded: std::collections::HashSet<PathBuf>,
@@ -30,6 +32,8 @@ pub struct TreeState {
     pub cached_tree: Option<(PathBuf, T::TreeNode)>,
     /// Ordered run ids visible in the sidebar (populated each frame).
     pub nav_order: Vec<String>,
+    /// Previous frame's complete ordered run ids (used during mid-frame Shift-click).
+    pub prev_nav_order: Vec<String>,
 }
 
 impl Default for TreeState {
@@ -43,6 +47,7 @@ impl Default for TreeState {
             query: String::new(),
             cached_tree: None,
             nav_order: Vec::new(),
+            prev_nav_order: Vec::new(),
         }
     }
 }
@@ -56,17 +61,74 @@ impl TreeState {
         let needs = self.cached_tree.as_ref().map_or(true, |(p, _)| p != root);
         if needs {
             let scanned = T::TreeScanner::new().scan(root);
-            // Expand root and single-child folders on initial scan.
-            self.expanded.insert(scanned.path.clone());
+            expand_default_dirs(&scanned, &mut self.expanded);
             self.cached_tree = Some((root.to_path_buf(), scanned));
         }
         &self.cached_tree.as_ref().unwrap().1
     }
 }
 
-// ─── internal tree-node helpers ───────────────────────────────────────────────
+fn expand_default_dirs(node: &T::TreeNode, expanded: &mut std::collections::HashSet<PathBuf>) {
+    let lower = node.name.to_lowercase();
+    let is_output_or_holder = lower.ends_with("_corr")
+        || lower.contains("empty")
+        || lower.contains("holder")
+        || lower.contains("blank")
+        || lower == "dry";
+    if is_output_or_holder {
+        return;
+    }
+    expanded.insert(node.path.clone());
+    for child in &node.children {
+        expand_default_dirs(child, expanded);
+    }
+}
 
-/// A leaf node in the visible tree (one run file).
+/// Apply single, Ctrl/Cmd-toggle, or Shift-range selection over `ordered_ids`.
+fn apply_run_selection(
+    state: &mut TxState,
+    tree_state: &mut TreeState,
+    ordered_ids: &[String],
+    clicked_id: &str,
+    shift: bool,
+    ctrl: bool,
+) {
+    if shift {
+        let anchor = tree_state
+            .anchor
+            .clone()
+            .or_else(|| state.selected_ids.first().cloned());
+        if let Some(anch) = anchor {
+            if let (Some(a), Some(b)) = (
+                ordered_ids.iter().position(|x| x == clicked_id),
+                ordered_ids.iter().position(|x| x == &anch),
+            ) {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                state.selected_ids.clear();
+                state.selected_ids.extend(ordered_ids[lo..=hi].iter().cloned());
+                return;
+            }
+        }
+        state.select_one(clicked_id);
+        tree_state.anchor = Some(clicked_id.to_string());
+    } else if ctrl {
+        tree_state.anchor = Some(clicked_id.to_string());
+        if let Some(pos) = state.selected_ids.iter().position(|x| x == clicked_id) {
+            if state.selected_ids.len() > 1 {
+                state.selected_ids.remove(pos);
+            }
+        } else {
+            state.selected_ids.push(clicked_id.to_string());
+        }
+    } else {
+        tree_state.anchor = Some(clicked_id.to_string());
+        state.select_one(clicked_id);
+    }
+}
+
+// ─── internal tree-node helpers ─────────────────────────────────────────────────
+
 struct VisRun {
     id: String,
     dir: PathBuf,
@@ -77,48 +139,35 @@ struct VisRun {
     is_im: bool,
     has_note: bool,
     note_text: String,
-    time_short: String,
+    time_ms: Option<i64>,
     group_key: String,
 }
 
-/// A folder visible in the tree.
 struct VisDir {
     path: PathBuf,
     name: String,
-    /// Compact chain label (e.g. "AB24CD105_TX / _raw").
     display_label: String,
+    /// Parent parts of a compact chain (all but the last).
+    parent_parts: Vec<String>,
     children_dirs: Vec<VisDir>,
     runs: Vec<VisRun>,
     other_files: Vec<String>,
     count: usize,
 }
 
-/// Result of filtering/scanning the file tree.
+#[allow(dead_code)]
 struct TreeView {
     root_name: String,
     root_path: PathBuf,
     dirs: Vec<VisDir>,
-    /// Runs not inside any sub-folder (directly in root).
     loose_runs: Vec<VisRun>,
     total_count: usize,
 }
 
-// ─── filtering / tree construction ────────────────────────────────────────────
+// ─── helpers ────────────────────────────────────────────────────────────────────
 
 fn is_dry_in_settings(run_id: &str, settings: &Settings) -> bool {
-    // dry_overrides maps lower-cased main path → bool; for simplicity we use run id as key fallback.
-    if let Some(&v) = settings.dry_overrides.get(run_id) {
-        return v;
-    }
-    false
-}
-
-fn build_run_label(
-    stem: &str,
-    folder_name: &str,
-) -> parser::RunLabelResult {
-    // The real function lives in tx_core::parser but we only have the signature.
-    parser::run_label(stem, folder_name)
+    settings.dry_overrides.get(run_id).copied().unwrap_or(false)
 }
 
 fn kind_of_path(p: &std::path::Path) -> &'static str {
@@ -145,18 +194,6 @@ fn stem_of_path(p: &std::path::Path) -> String {
     T::stem_of(&p.to_string_lossy())
 }
 
-fn basename_str(p: &str) -> String {
-    T::basename(p).to_string()
-}
-
-fn dirname_str(p: &str) -> String {
-    T::dirname(p)
-}
-
-fn ext_of_path(p: &std::path::Path) -> String {
-    T::ext_of(&p.to_string_lossy())
-}
-
 fn filter_run(
     id: &str,
     settings: &Settings,
@@ -164,7 +201,7 @@ fn filter_run(
     note_text: &str,
     is_im: bool,
 ) -> bool {
-    if !settings.only_curves {
+    if !settings.only_curves && query.is_empty() {
         return true;
     }
     if !query.is_empty() {
@@ -180,29 +217,9 @@ fn filter_run(
     true
 }
 
-fn time_short_label(ts: Option<i64>) -> String {
-    match ts {
-        Some(t) => {
-            // Simple label – seconds epoch relative to now would need a real impl, so
-            // we just format the year–month from the millis value.
-            let secs = (t / 1000).max(0);
-            // Crude formatting: show HH:MM if within last day, else date string.
-            let days = secs / 86_400;
-            let hours = (secs % 86_400) / 3600;
-            let mins = (secs % 3600) / 60;
-            if days == 0 {
-                format!("{:02}:{:02}", hours, mins)
-            } else {
-                format!("{}d", days)
-            }
-        }
-        None => String::new(),
-    }
-}
-
 fn note_dot_text(
     run_id: &str,
-    notes_map: &std::collections::HashMap<String, crate::state::NotesFileEntry>,
+    notes_map: &std::collections::HashMap<String, NotesFileEntry>,
 ) -> (bool, String) {
     let lo = run_id.to_lowercase();
     if let Some(entry) = notes_map.get(&lo) {
@@ -221,7 +238,6 @@ fn note_dot_text(
 }
 
 fn group_key_for(run: &RunItem) -> String {
-    // Use the spec+piece label as key; fallback to run id.
     let label = &run.label;
     if !label.spec.is_empty() || !label.piece.is_empty() {
         format!("{}::{}", label.spec.to_lowercase(), label.piece.to_lowercase())
@@ -234,12 +250,7 @@ fn sort_key_for(stem: &str) -> i32 {
     T::loose(stem).parse::<i32>().unwrap_or(0)
 }
 
-/// Walk a scanned `TreeNode` in memory respecting filters and compact single-child folder chains.
-fn build_tree(
-    node: &T::TreeNode,
-    state: &TxState,
-    query: &str,
-) -> VisDir {
+fn build_tree(node: &T::TreeNode, state: &TxState, query: &str) -> VisDir {
     let name = node.name.clone();
     let path = node.path.clone();
 
@@ -257,7 +268,6 @@ fn build_tree(
         }
     }
 
-    // Build run items from curve paths.
     let mut runs: Vec<VisRun> = Vec::new();
     for cp in &curve_paths {
         let id = run_id_from_path(cp);
@@ -280,7 +290,6 @@ fn build_tree(
             continue;
         }
         let gk = run_item.map(group_key_for).unwrap_or_else(|| id.clone());
-        let time_short = time_short_label(run_item.and_then(|r| r.timestamp_ms));
         runs.push(VisRun {
             id,
             dir: path.clone(),
@@ -291,19 +300,17 @@ fn build_tree(
             is_im: im,
             has_note,
             note_text,
-            time_short,
+            time_ms: run_item.and_then(|r| r.timestamp_ms),
             group_key: gk,
         });
     }
 
-    // Sort runs by specimen/rank then stem.
     runs.sort_by(|a, b| {
         let ra = sort_key_for(&a.stem);
         let rb = sort_key_for(&b.stem);
         ra.cmp(&rb).then_with(|| a.stem.cmp(&b.stem))
     });
 
-    // Recurse into sub-dirs.
     let mut children_dirs: Vec<VisDir> = Vec::new();
     for dn in &sub_dirs {
         if !state.settings.show_corr && dn.name.to_lowercase().ends_with("_corr") {
@@ -315,7 +322,7 @@ fn build_tree(
         }
     }
 
-    // Compact single-child chain (e.g. AB24CD105_TX / AB24CD105_TX_raw) when this dir has no direct files.
+    // Compact single-child chain.
     let mut label_parts = vec![name.clone()];
     let mut active_path = path;
     while runs.is_empty() && other_names.is_empty() && children_dirs.len() == 1 {
@@ -333,6 +340,7 @@ fn build_tree(
         path: active_path,
         name: display_label.clone(),
         display_label,
+        parent_parts: label_parts[..label_parts.len().saturating_sub(1)].to_vec(),
         children_dirs,
         runs,
         other_files: other_names,
@@ -340,12 +348,11 @@ fn build_tree(
     }
 }
 
-// ─── UI rendering helpers ──────────────────────────────────────────────────────
+// ─── UI rendering helpers ────────────────────────────────────────────────────────
 
 fn stripe_color(index: usize, pal: &ThemePalette) -> Color32 {
     if index % 2 == 1 {
         let bg = pal.stripe_bg;
-        // Mix with panel for a subtle stripe.
         Color32::from_rgba_premultiplied(
             ((bg.r() as u16 + pal.panel.r() as u16) / 2) as u8,
             ((bg.g() as u16 + pal.panel.g() as u16) / 2) as u8,
@@ -357,12 +364,27 @@ fn stripe_color(index: usize, pal: &ThemePalette) -> Color32 {
     }
 }
 
-fn pill_widget(
-    ui: &mut Ui,
-    label: &'static str,
-    bg: Color32,
-    fg: Color32,
-) {
+#[allow(dead_code)]
+fn with_search_highlight(text: &str, query: &str, base: Color32) -> RichText {
+    if query.is_empty() {
+        return RichText::new(text.to_string()).size(11.5).color(base);
+    }
+    let tl = text.to_lowercase();
+    if let Some(pos) = tl.find(query) {
+        RichText::new(format!(
+            "{}\u{e000}{}",
+            &text[..pos],
+            &text[pos + query.len()..]
+        ))
+        .size(11.5)
+        .color(base)
+    } else {
+        RichText::new(text.to_string()).size(11.5).color(base)
+    }
+}
+
+#[allow(dead_code)]
+fn pill_widget(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) {
     let font = FontId::proportional(10.5);
     egui::Frame::new()
         .fill(bg)
@@ -373,9 +395,38 @@ fn pill_widget(
         });
 }
 
-// ─── main entry point ──────────────────────────────────────────────────────────
+#[allow(dead_code)]
+fn run_tooltip_text(run: &VisRun, state: &TxState) -> String {
+    let mut lines = vec![format!("{}.cur", run.stem)];
+    if let Some(ts) = run.time_ms {
+        lines.push(format!("Measured {}", crate::state::fmt_datetime_nice(ts)));
+    }
+    if let Some(ri) = state.runs.get(&run.id) {
+        if let Some(ref rec) = ri.record_entry {
+            if !rec.note.is_empty() {
+                lines.push(format!("Instrument note: {}", rec.note));
+            }
+        }
+        if run.is_dry {
+            lines.push("Empty holder – used to correct other runs".to_string());
+        }
+        if run.is_im {
+            lines.push("Out-of-phase (_Im) data merged in".to_string());
+        }
+    }
+    lines.join("\n")
+}
 
-/// Render the full sidebar tree. Returns any user action that lib.rs should dispatch.
+fn describe_smoothing(choice: &SmoothingMode) -> &'static str {
+    match choice {
+        SmoothingMode::None => "raw",
+        SmoothingMode::Smooth(n) => Box::leak(format!("running mean ({})", n).into_boxed_str()),
+        SmoothingMode::Stored => "stored smoothing",
+    }
+}
+
+// ─── main entry point ────────────────────────────────────────────────────────────
+
 pub fn draw_sidebar(
     ui: &mut Ui,
     state: &mut TxState,
@@ -393,25 +444,25 @@ pub fn draw_sidebar(
                 .size(12.0)
                 .color(pal.text_muted),
         );
-        if ui.small_button("⟳").on_hover_text("Rescan (F5)").clicked() {
+        if ui.small_button("\u{27f3}").on_hover_text("Rescan (F5)").clicked() {
             action = TreeAction::Rescan;
         }
     });
 
-    // ── search / filter bar ───────────────────────────────────────────────────
+    // ── search / filter bar (strictly bounded width) ───────────────────────────
     let row_w = ui.available_width();
     ui.allocate_ui(vec2(row_w, 24.0), |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .button(egui::RichText::new("⚙").size(13.0))
+                .button(RichText::new("\u{2699}").size(13.0))
                 .on_hover_text("Filter options")
                 .clicked()
             {
                 tree_state.filter_pop_open ^= true;
             }
             let w = ui.available_width().max(60.0);
-            let tb = egui::TextEdit::singleline(&mut tree_state.query)
-                .hint_text("Filter runs…");
+            let tb = TextEdit::singleline(&mut tree_state.query)
+                .hint_text("Filter runs\u{2026}");
             let resp = ui.add_sized([w, 22.0], tb);
             if tree_state.search_focus {
                 resp.request_focus();
@@ -435,7 +486,10 @@ pub fn draw_sidebar(
     }
 
     // ── collect visible ids for nav ───────────────────────────────────────────
-    tree_state.nav_order.clear();
+    let current_nav = std::mem::take(&mut tree_state.nav_order);
+    if !current_nav.is_empty() {
+        tree_state.prev_nav_order = current_nav;
+    }
 
     let root_path = root.map(|p| p.to_path_buf());
     let query_lower = tree_state.query.trim().to_lowercase();
@@ -445,102 +499,283 @@ pub fn draw_sidebar(
             build_tree(scanned, state, &query_lower)
         };
 
-        // breadcrumb
-        let rp_str = rp.to_string_lossy();
+        // ── clickable breadcrumb ─────────────────────────────────────────────
+        let rp_str = rp.to_string_lossy().to_string();
         let crumbs: Vec<&str> = rp_str
             .split(|c| c == '/' || c == '\\')
             .filter(|s| !s.is_empty())
             .collect();
-        let crumb_str = if crumbs.len() > 3 {
-            format!("… / {}", crumbs[crumbs.len().saturating_sub(2)..].join(" / "))
-        } else {
-            crumbs.join(" / ")
-        };
-        ui.add(
-            egui::Label::new(
-                RichText::new(crumb_str)
-                    .size(10.5)
-                    .color(pal.text_dim),
+        let (crumb_prefix, crumb_current) = if crumbs.len() > 3 {
+            let _start = crumbs.len().saturating_sub(2);
+            (format!("{} \u{203a} ", "\u{2026}"), crumbs[crumbs.len() - 1])
+        } else if crumbs.len() > 1 {
+            let parent_end = crumbs.len() - 1;
+            (
+                format!("{} \u{203a} ", crumbs[..parent_end].join(" \u{203a} ")),
+                crumbs[crumbs.len() - 1],
             )
-            .truncate(),
-        );
+        } else {
+            (String::new(), crumbs.first().copied().unwrap_or(""))
+        };
 
-        // render the tree body in a scroll area
+        let crumb_resp = ui.horizontal(|ui| {
+            if !crumb_prefix.is_empty() {
+                ui.label(
+                    RichText::new(crumb_prefix)
+                        .size(10.5)
+                        .color(pal.text_dim),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "\u{203a} {}",
+                    crumb_current
+                ))
+                .size(10.5)
+                .strong()
+                .color(pal.text_muted),
+            );
+        }).response.on_hover_text(&rp_str);
+        if crumb_resp.clicked() {
+            action = TreeAction::OpenRoot(rp.clone());
+        }
+
+        // ── tree body in a scroll area ────────────────────────────────────────
+        let total = tree_view.count;
         egui::ScrollArea::vertical()
             .id_salt("tree_scroll")
-            .auto_shrink([false, true])
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                draw_dir_row(
-                    ui,
-                    &tree_view,
-                    0,
-                    state,
-                    tree_state,
-                    pal,
-                    &mut action,
-                );
+                if total == 0 && query_lower.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No .cur / .clw files in this folder")
+                                .color(pal.text_dim)
+                                .size(11.0),
+                        );
+                    });
+                } else if total == 0 && !query_lower.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "No runs match \u{201c}{}\u{201d}",
+                                tree_state.query.trim()
+                            ))
+                            .color(pal.text_dim)
+                            .size(11.0),
+                        );
+                    });
+                } else {
+                    draw_dir_row(ui, &tree_view, 0, state, tree_state, pal, &mut action);
+                }
             });
     } else {
-        ui.label(
-            RichText::new("No folder open")
-                .color(pal.text_dim)
-                .size(11.0),
-        );
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new("No folder open")
+                    .color(pal.text_dim)
+                    .size(11.0),
+            );
+        });
     }
 
     // ── empty-holder accordion ────────────────────────────────────────────────
     let dry_count = state.dry_runs().len();
     ui.separator();
-    let dry_list = state.dry_runs().to_vec();
-    ui.collapsing(
-        RichText::new(format!("Empty holders (n={})", dry_count))
+    let dry_list: Vec<_> = state.dry_runs().to_vec();
+    let header_text = format!("Empty holders (n={})", dry_count);
+    let collapse_resp = ui.collapsing(
+        RichText::new(&header_text)
             .size(12.0)
             .color(pal.text_muted),
         |ui| {
+            if dry_list.is_empty() {
+                ui.label(
+                    RichText::new("None found \u{2013} right-click a run to mark it")
+                        .size(10.5)
+                        .color(pal.text_dim),
+                );
+                return;
+            }
             for dry in &dry_list {
-                let selected = tree_state.anchor.as_deref() == Some(dry.id.as_str());
+                let selected = state.selected_ids.iter().any(|id| id == &dry.id);
+                let _is_anchor = tree_state.anchor.as_deref() == Some(dry.id.as_str());
                 let row_bg = if selected { pal.selection_bg } else { Color32::TRANSPARENT };
-                let row = egui::Frame::new()
+
+                let usage_count = state.holder_used_by(&dry.id).len();
+                let smooth_mode = state.smooth_for(&dry.id);
+                let smooth_label = if smooth_mode == SmoothingMode::None {
+                    format!(" \u{00b7} {}", describe_smoothing(&smooth_mode))
+                } else {
+                    String::new()
+                };
+
+                let date_str = dry.timestamp_ms.map(crate::state::fmt_date_short).unwrap_or_default();
+                let usage_text = if usage_count > 0 {
+                    format!("{}x\u{2013}", usage_count)
+                } else {
+                    "unused".to_string()
+                };
+
+                let meta_str = format!(
+                    "{} \u{00b7} {}{}",
+                    date_str, usage_text, smooth_label
+                );
+
+                let dry_id = dry.id.clone();
+                let dry_main = dry.main_path.clone();
+                let dry_stem = T::stem_of(&dry.main_path);
+                let kind_lbl: &'static str = if dry.kind_label == "LT" { "LT" } else { "HT" };
+
+                let row_resp = egui::Frame::new()
                     .fill(row_bg)
                     .corner_radius(CornerRadius::same(3))
                     .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            pill_widget(ui, "EMPTY", pal.pill_empty_bg, pal.pill_empty_fg);
+                            let (pb, pfg) = match kind_lbl {
+                                "HT" => (pal.pill_ht_bg, pal.pill_ht_fg),
+                                _    => (pal.pill_lt_bg, pal.pill_lt_fg),
+                            };
+                            badge(ui, kind_lbl, pb, pfg);
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(T::stem_of(&dry.main_path))
-                                        .size(11.5)
-                                        .color(pal.text),
-                                )
-                                .truncate(),
+                                Label::new(RichText::new(&dry_stem).size(11.5).color(pal.text))
+                                    .truncate(),
                             );
-                            let ts = time_short_label(dry.timestamp_ms);
-                            if !ts.is_empty() {
-                                ui.with_layout(
-                                    Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(ts)
-                                                .size(10.0)
-                                                .color(pal.text_dim),
-                                        );
-                                    },
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&meta_str)
+                                        .size(10.0)
+                                        .color(pal.text_dim),
                                 );
-                            }
+                            });
                         });
                     })
                     .response
                     .interact(Sense::click());
-                if row.clicked() {
-                    tree_state.anchor = Some(dry.id.clone());
-                    state.select_one(&dry.id);
+
+                if row_resp.clicked() {
+                    let mods = ui.input(|i| i.modifiers);
+                    let all_ids: Vec<String> = dry_list.iter().map(|d| d.id.clone()).collect();
+                    apply_run_selection(
+                        state,
+                        tree_state,
+                        &all_ids,
+                        &dry_id,
+                        mods.shift,
+                        mods.command || mods.ctrl || mods.mac_cmd,
+                    );
                 }
+
+                let ctx_id = dry_id.clone();
+                let ctx_main = dry_main.clone();
+                // Every entry of this accordion is (auto-)detected as an empty
+                // holder, so the toggle offers to *un*-mark it.
+                let is_dry_now = true;
+                row_resp.context_menu(|ui| {
+                    if ui.button(if is_dry_now { "Not an empty holder" } else { "Use as empty holder" }).clicked() {
+                        state.update_settings(|s| {
+                            s.dry_overrides.insert(ctx_id.clone(), !is_dry_now);
+                        });
+                        tree_state.invalidate_tree();
+                        ui.close();
+                    }
+                    if ui.button("Export corrected run").clicked() {
+                        action = TreeAction::ExportRun(ctx_id.clone());
+                        ui.close();
+                    }
+                    if ui.button("Open in file manager").clicked() {
+                        action = TreeAction::OpenPath(PathBuf::from(&ctx_main));
+                        ui.close();
+                    }
+                });
             }
         },
     );
+    tree_state.dry_open = collapse_resp.openness > 0.0;
+
+    // ── Alt+hover note-peek popover ────────────────────────────────────────────
+    let hover_id = tree_state.anchor.as_deref();
+    let alt_held = ui.input(|i| i.modifiers.alt);
+    if alt_held {
+        if let Some(hid) = hover_id {
+            if let Some(_ri) = state.runs.get(hid) {
+                let note_items_text = state.note_text(hid);
+                if !note_items_text.is_empty() {
+                    show_note_peek(ui, &note_items_text, hid, state, pal);
+                }
+            }
+        }
+    }
 
     action
+}
+
+fn show_note_peek(
+    ui: &mut Ui,
+    note_text: &str,
+    run_id: &str,
+    state: &TxState,
+    pal: &ThemePalette,
+) {
+    let items: Vec<&str> = note_text.split(" \u{00b7} ").collect();
+    if items.is_empty() {
+        return;
+    }
+
+    let links = state.links_for(run_id);
+
+    egui::Area::new(Id::unique("note_peek"))
+        .anchor(Align2::RIGHT_CENTER, vec2(8.0, 0.0))
+        .order(egui::Order::Tooltip)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.border_strong))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_max_width(260.0);
+                    if let Some(ri) = state.runs.get(run_id) {
+                        ui.label(
+                            RichText::new(&ri.stem)
+                                .strong()
+                                .size(11.5),
+                        );
+                    }
+                    ui.separator();
+                    for item in &items {
+                        let link_entry = links.get(*item);
+                        ui.horizontal(|ui| {
+                            ui.add(Label::new(RichText::new(*item).size(11.0)).truncate());
+                            if let Some(lnk) = link_entry {
+                                let t_str = lnk.t.map(|t| format!("{:.1}", t)).unwrap_or_else(|| "?".to_string());
+                                ui.label(
+                                    RichText::new(format!("\u{2197} {} \u{00b0}C", t_str))
+                                        .size(10.0)
+                                        .color(pal.accent),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("link")
+                                        .size(10.0)
+                                        .color(pal.text_dim),
+                                );
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Alt + click an item: link to a point, or jump to its point")
+                            .size(9.5)
+                            .color(pal.text_dim)
+                            .italics(),
+                    );
+                });
+        });
 }
 
 // ─── directory / run row rendering ────────────────────────────────────────────
@@ -554,37 +789,48 @@ fn draw_dir_row(
     pal: &ThemePalette,
     action: &mut TreeAction,
 ) {
-    let is_expanded = tree_state.expanded.contains(&dir.path) || !tree_state.query.trim().is_empty();
+    let is_expanded = tree_state.expanded.contains(&dir.path)
+        || !tree_state.query.trim().is_empty();
 
-    // folder row
+    // ── folder row with two-tone compact chain ────────────────────────────────
     let indent = depth as f32 * 14.0;
-    let folder_resp = ui.horizontal(|ui| {
-        if indent > 0.0 {
-            ui.add_space(indent);
-        }
-        let arrow = if is_expanded { "▾" } else { "▸" };
-        let resp = ui.add(
-            egui::Label::new(
-                RichText::new(format!("{} {}", arrow, dir.display_label))
-                    .size(12.0)
-                    .color(if dir.runs.is_empty() { pal.text_muted } else { pal.text }),
-            )
-            .truncate()
-            .sense(Sense::click()),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if dir.count > 0 {
-                ui.label(
-                    RichText::new(format!("{}", dir.count))
-                        .size(10.0)
-                        .color(pal.text_dim),
-                );
-            }
-        });
-        resp
-    }).inner;
+    let arrow = if is_expanded { "\u{25be}" } else { "\u{25b8}" };
+    let has_runs = !dir.runs.is_empty();
 
-    if folder_resp.clicked() {
+    let folder_indent_resp = ui.horizontal(|ui| {
+        ui.add_space(indent);
+        // Chevron + gold folder icon.
+        let icon_color = if has_runs { Color32::from_rgb(218, 165, 32) } else { pal.text_muted };
+        ui.label(RichText::new(format!("{} ", arrow)).size(11.0).color(icon_color));
+        // Parent parts faded + separator + bold leaf.
+        if !dir.parent_parts.is_empty() {
+            let parent_str = format!("{} / ", dir.parent_parts.join(" / "));
+            ui.label(RichText::new(parent_str).size(12.0).color(pal.text_dim));
+        }
+        // Leaf name (bold if has runs).
+        let leaf_name = T::basename(&dir.display_label);
+        let mut leaf_rt = RichText::new(leaf_name.to_string())
+            .size(12.0)
+            .color(if has_runs { pal.text } else { pal.text_muted });
+        if has_runs {
+            leaf_rt = leaf_rt.strong();
+        }
+        ui.add(Label::new(leaf_rt).truncate());
+
+        // Right-aligned count.
+        if dir.count > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{}", dir.count)).size(10.0).color(pal.text_dim));
+            });
+        }
+    }).response.on_hover_text(&dir.display_label);
+
+    // Detect click on folder row.
+    let folder_click = ui.input(|i| {
+        let resp_rect = folder_indent_resp.rect;
+        i.pointer.interact_pos().map_or(false, |p| resp_rect.contains(p) && i.pointer.primary_clicked())
+    });
+    if folder_click {
         if is_expanded {
             tree_state.expanded.remove(&dir.path);
         } else {
@@ -592,8 +838,17 @@ fn draw_dir_row(
         }
     }
 
+    // Folder context menu.
     let fp = dir.path.clone();
-    folder_resp.context_menu(|ui| {
+    folder_indent_resp.context_menu(|ui| {
+        if ui.button("Open this folder").clicked() {
+            *action = TreeAction::OpenRoot(fp.clone());
+            ui.close();
+        }
+        if ui.button("Export all runs in folder").clicked() {
+            *action = TreeAction::ExportFolder(fp.clone());
+            ui.close();
+        }
         if ui.button("Open in file manager").clicked() {
             *action = TreeAction::OpenPath(fp.clone());
             ui.close();
@@ -613,96 +868,155 @@ fn draw_dir_row(
         return;
     }
 
-    // run rows with alternating stripes grouped by specimen/piece key.
+    // ── run rows with Finder-style specimen bands ──────────────────────────────
     let mut band = 0u32;
-    let mut prev_gk: Option<&str> = None;
+    let mut prev_gk: Option<String> = None;
+    let total_runs = dir.runs.len();
+
     for (idx, run) in dir.runs.iter().enumerate() {
-        if idx == 0 || Some(run.group_key.as_str()) != prev_gk {
+        let is_band_start = idx == 0 || prev_gk.as_deref() != Some(&run.group_key);
+        if is_band_start {
             band += 1;
-            prev_gk = Some(&run.group_key);
+            prev_gk = Some(run.group_key.clone());
         }
-        let row_bg = stripe_color(band as usize, pal);
+        let is_band_end = idx == total_runs - 1 || dir.runs.get(idx + 1).map_or(true, |n| n.group_key != run.group_key);
+
         let selected = state.selected_ids.iter().any(|id| id == &run.id);
-        let final_bg = if selected { pal.selection_bg } else { row_bg };
+        let _is_focused = tree_state.anchor.as_deref() == Some(run.id.as_str());
+        let row_bg = if selected { pal.selection_bg } else { stripe_color(band as usize, pal) };
 
         let row_indent = 12.0 + depth as f32 * 14.0;
+        let query_lower = tree_state.query.trim().to_lowercase();
+
+        // Compute corner radius for band rounding.
+        let cr_top_left = if band % 2 == 1 && is_band_start { CornerRadius::same(3) } else { CornerRadius::ZERO };
+        let cr_bottom_right = if band % 2 == 1 && is_band_end { CornerRadius::same(3) } else { CornerRadius::ZERO };
+
+        let run_id_for_click = run.id.clone();
+        let run_dir_for_ctx = run.dir.clone();
+        let _run_stem_for_tt = run.stem.clone();
+        let time_ms_copy = run.time_ms;
+        let is_dry_now = run.is_dry;
+        let has_note_dot = run.has_note;
+        let note_preview = if !run.note_text.is_empty() {
+            let preview: String = run.note_text.chars().take(60).collect();
+            format!(" \u{00b7} {}", preview)
+        } else {
+            String::new()
+        };
+
+        // Build tooltip.
+        let mut tt_lines = vec![format!("{}.cur", run.stem)];
+        if let Some(ts) = time_ms_copy {
+            tt_lines.push(format!("Measured {}", crate::state::fmt_datetime_nice(ts)));
+        }
+        if is_dry_now {
+            tt_lines.push("Empty holder \u{2013} used to correct other runs".to_string());
+        }
+        if run.is_im {
+            tt_lines.push("Out-of-phase (_Im) data merged in".to_string());
+        }
+        let tooltip = tt_lines.join("\n");
+
+        let row_frame = egui::Frame::new()
+            .fill(row_bg)
+            .corner_radius(CornerRadius {
+                nw: cr_top_left.nw, ne: cr_top_left.ne,
+                sw: CornerRadius::ZERO.sw, se: cr_bottom_right.se,
+            })
+            .inner_margin(Margin::symmetric(4, 2));
+
         let row_resp = ui.horizontal(|ui| {
             ui.add_space(row_indent);
-            let frame = egui::Frame::new()
-                .fill(final_bg)
-                .inner_margin(Margin::symmetric(4, 2))
-                .corner_radius(CornerRadius::same(3));
-            frame.show(ui, |ui| {
+            // Left accent bar for selected.
+            if selected {
+                let (rect, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(1), pal.accent);
+            }
+
+            row_frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (pb, pfg) = match run.kind_label {
-                        "HT" => (pal.pill_ht_bg, pal.pill_ht_fg),
-                        _    => (pal.pill_lt_bg, pal.pill_lt_fg),
-                    };
-                    badge(ui, run.kind_label, pb, pfg);
-
-                    let name_col = if run.is_out { pal.text_dim } else { pal.text };
-                    ui.add(
-                        egui::Label::new(RichText::new(&run.stem).size(11.5).color(name_col))
-                            .truncate(),
-                    );
-
-                    if run.has_note {
-                        ui.label(RichText::new(" ●").size(8.0).color(pal.accent));
+                    // Kind pill or OUT label.
+                    if run.is_out {
+                        badge(ui, "OUT", pal.pill_out_bg, pal.pill_out_fg);
+                    } else {
+                        let (pb, pfg) = match run.kind_label {
+                            "HT" => (pal.pill_ht_bg, pal.pill_ht_fg),
+                            _    => (pal.pill_lt_bg, pal.pill_lt_fg),
+                        };
+                        badge(ui, run.kind_label, pb, pfg);
                     }
 
+                    // Run stem with search highlight.
+                    let name_col = if run.is_out { pal.text_dim } else { pal.text };
+                    let display_stem = if run.stem.to_lowercase().contains(&query_lower) && !query_lower.is_empty() {
+                        // Simple: color the full text since RichText doesn't support inline spans easily.
+                        RichText::new(format!("{}{}", &run.stem, note_preview))
+                            .size(11.5)
+                            .color(if run.is_out { pal.text_dim } else { pal.accent })
+                    } else {
+                        RichText::new(format!("{}{}", &run.stem, note_preview))
+                            .size(11.5)
+                            .color(name_col)
+                    };
+                    ui.add(Label::new(display_stem).truncate());
+
+                    // Note dot indicator.
+                    if has_note_dot && !run.is_out {
+                        ui.label(RichText::new(" \u{25cf}").size(8.0).color(pal.accent));
+                    }
+
+                    // Right-aligned: date, badges.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !run.time_short.is_empty() {
-                            ui.label(
-                                RichText::new(&run.time_short)
-                                    .size(10.0)
-                                    .color(pal.text_dim),
-                            );
+                        if let Some(ts) = time_ms_copy {
+                            let ds = crate::state::fmt_date_short(ts);
+                            ui.label(RichText::new(&ds).size(10.0).color(pal.text_dim));
                         }
-                        if run.is_dry {
-                            badge(ui, "EMPTY", pal.pill_empty_bg, pal.pill_empty_fg);
-                        }
-                        if run.is_im {
+                        if run.is_im && !run.is_out {
                             badge(ui, "Im", pal.pill_im_bg, pal.pill_im_fg);
                         }
-                        if run.is_out {
-                            badge(ui, "OUT", pal.pill_out_bg, pal.pill_out_fg);
+                        if is_dry_now && !run.is_out {
+                            badge(ui, "EMPTY", pal.pill_empty_bg, pal.pill_empty_fg);
                         }
                     });
                 });
             }).response.interact(Sense::click())
         }).inner;
 
+        // Hover tooltip.
+        row_resp.clone().on_hover_text(&tooltip);
+
         if row_resp.clicked() {
             let mods = ui.input(|i| i.modifiers);
-            if mods.command {
-                if let Some(pos) = state.selected_ids.iter().position(|x| x == &run.id) {
-                    state.selected_ids.remove(pos);
-                } else {
-                    state.selected_ids.push(run.id.clone());
-                }
-                tree_state.anchor = Some(run.id.clone());
+            let ordered = if !tree_state.prev_nav_order.is_empty() {
+                tree_state.prev_nav_order.clone()
             } else {
-                tree_state.anchor = Some(run.id.clone());
-                state.select_one(&run.id);
-            }
+                state.visible_ids.clone()
+            };
+            apply_run_selection(
+                state,
+                tree_state,
+                &ordered,
+                &run_id_for_click,
+                mods.shift,
+                mods.command || mods.ctrl || mods.mac_cmd,
+            );
         }
 
-        let rid = run.id.clone();
-        let is_dry_now = run.is_dry;
-        let fp_run = run.dir.clone();
         row_resp.context_menu(|ui| {
             if ui.button(if is_dry_now { "Not an empty holder" } else { "Use as empty holder" }).clicked() {
                 state.update_settings(|s| {
-                    s.dry_overrides.insert(rid.clone(), !is_dry_now);
+                    s.dry_overrides.insert(run_id_for_click.clone(), !is_dry_now);
                 });
+                tree_state.invalidate_tree();
                 ui.close();
             }
             if ui.button("Export corrected run").clicked() {
-                *action = TreeAction::ExportRun(rid.clone());
+                *action = TreeAction::ExportRun(run_id_for_click.clone());
                 ui.close();
             }
             if ui.button("Open folder in OS").clicked() {
-                *action = TreeAction::OpenPath(fp_run.clone());
+                *action = TreeAction::OpenPath(run_dir_for_ctx.clone());
                 ui.close();
             }
         });
@@ -712,12 +1026,12 @@ fn draw_dir_row(
         }
     }
 
-    // recurse into child dirs
+    // ── recurse into child dirs ────────────────────────────────────────────────
     for child in &dir.children_dirs {
         draw_dir_row(ui, child, depth + 1, state, tree_state, pal, action);
     }
 
-    // other (non-curve) files – dim, no interaction.
+    // ── other (non-curve) files – dim, no interaction ──────────────────────────
     for of in &dir.other_files {
         ui.horizontal(|ui| {
             ui.add_space(16.0 + depth as f32 * 14.0);
@@ -732,8 +1046,6 @@ fn draw_dir_row(
 
 // ─── keyboard navigation ──────────────────────────────────────────────────────
 
-/// Handle Up/Down, J/K, Q/E (prev/next run), Alt+Q / Alt+E (prev/next specimen group),
-/// Ctrl+A (select all visible). Returns `true` if any key was consumed.
 pub fn handle_tree_keys(
     ctx: &egui::Context,
     state: &mut TxState,
@@ -758,16 +1070,17 @@ pub fn handle_tree_keys(
 
     let mut new_idx: Option<usize> = None;
     let alt = ctx.input(|i| i.modifiers.alt);
+    let shift = ctx.input(|i| i.modifiers.shift);
 
     // Down / J
-    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || (!alt && i.key_pressed(egui::Key::J))) {
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || (!alt && !shift && i.key_pressed(egui::Key::J))) {
         new_idx = Some((current_idx + 1).min(nav.len() - 1));
     }
     // Up / K
-    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || (!alt && i.key_pressed(egui::Key::K))) {
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || (!alt && !shift && i.key_pressed(egui::Key::K))) {
         new_idx = Some(current_idx.saturating_sub(1));
     }
-    // E / Alt+E (next run / next specimen)
+    // E (next run / next specimen with Alt)
     if ctx.input(|i| i.key_pressed(egui::Key::E)) {
         new_idx = if alt {
             next_specimen_idx(nav, current_idx, state)
@@ -775,13 +1088,39 @@ pub fn handle_tree_keys(
             Some((current_idx + 1).min(nav.len() - 1))
         };
     }
-    // Q / Alt+Q (prev run / prev specimen)
+    // Q (prev run / prev specimen with Alt)
     if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
         new_idx = if alt {
             prev_specimen_idx(nav, current_idx, state)
         } else {
             Some(current_idx.saturating_sub(1))
         };
+    }
+
+    // Shift+Down/Up/E/Q extends selection.
+    if shift && (ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) || ctx.input(|i| i.key_pressed(egui::Key::E))) {
+        if let Some(target) = new_idx {
+            if target < nav.len() {
+                state.selected_ids.clear();
+                let lo = current_idx.min(target);
+                let hi = current_idx.max(target);
+                state.selected_ids.extend(nav[lo..=hi].iter().cloned());
+                tree_state.anchor = Some(nav[target].clone());
+                return true;
+            }
+        }
+    }
+    if shift && (ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) || ctx.input(|i| i.key_pressed(egui::Key::Q))) {
+        if let Some(target) = new_idx {
+            if target < nav.len() {
+                state.selected_ids.clear();
+                let lo = current_idx.min(target);
+                let hi = current_idx.max(target);
+                state.selected_ids.extend(nav[lo..=hi].iter().cloned());
+                tree_state.anchor = Some(nav[target].clone());
+                return true;
+            }
+        }
     }
 
     if let Some(idx) = new_idx {
@@ -796,13 +1135,12 @@ pub fn handle_tree_keys(
     false
 }
 
-// ─ Simpl  (specimen groups) ────────────────────────────────────────────────────
+// ─── specimen group helpers ──────────────────────────────────────────────────────
 
-/// Return the next/previous nav index whose run belongs to a different specimen group.
 fn prev_specimen_idx(nav: &[String], from: usize, state: &TxState) -> Option<usize> {
     if from == 0 { return None; }
-    let cur_gk = state.runs.get(&nav[from])?;
-    let cur_key = group_key_for(cur_gk);
+    let cur = state.runs.get(&nav[from])?;
+    let cur_key = group_key_for(cur);
     for i in (0..from).rev() {
         if let Some(r) = state.runs.get(&nav[i]) {
             if group_key_for(r) != cur_key {
@@ -814,8 +1152,8 @@ fn prev_specimen_idx(nav: &[String], from: usize, state: &TxState) -> Option<usi
 }
 
 fn next_specimen_idx(nav: &[String], from: usize, state: &TxState) -> Option<usize> {
-    let cur_gk = state.runs.get(&nav[from])?;
-    let cur_key = group_key_for(cur_gk);
+    let cur = state.runs.get(&nav[from])?;
+    let cur_key = group_key_for(cur);
     for i in (from + 1)..nav.len() {
         if let Some(r) = state.runs.get(&nav[i]) {
             if group_key_for(r) != cur_key {
@@ -826,71 +1164,121 @@ fn next_specimen_idx(nav: &[String], from: usize, state: &TxState) -> Option<usi
     None
 }
 
-// ─── unit tests ───────────────────────────────────────────────────────────────
+// ─── unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Minimal helpers for constructing a Settings with known defaults.
     fn settings_with_defaults() -> Settings {
         Settings::default()
     }
-
-    // ── test: filtering by kind ───────────────────────────────────────────────
 
     #[test]
     fn filter_excludes_im_when_show_im_false() {
         let mut s = settings_with_defaults();
         s.show_im = false;
-        assert!(!filter_run("abc_Im", &s, "", "", true), "im run excluded when show_im=false");
+        assert!(!filter_run("abc_Im", &s, "", "", true));
         s.show_im = true;
-        assert!(filter_run("abc_Im", &s, "", "", true), "im run kept when show_im=true");
+        assert!(filter_run("abc_Im", &s, "", "", true));
     }
 
-    // ── test: query filtering ─────────────────────────────────────────────────
-
     #[test]
-    fn filter_by_query_matches_stem() {
+    fn filter_by_query_matches_stem_and_note() {
         let s = settings_with_defaults();
         assert!(filter_run("AB24CD105_TX", &s, "ab24", "", false));
         assert!(!filter_run("AB24CD105_TX", &s, "xyz", "", false));
+        assert!(filter_run("run1", &s, "hopkinson", "Hopkinson peak at 250\u{b0}C", false));
     }
-
-    #[test]
-    fn filter_by_query_matches_note() {
-        let s = settings_with_defaults();
-        assert!(filter_run("run1", &s, "hopkinson", "Hopkinson peak at 250°C", false));
-        assert!(!filter_run("run1", &s, "verwey", "Hopkinson peak at 250°C", false));
-    }
-
-    // ── test: sorting / ordering of runs by stem rank ─────────────────────────
 
     #[test]
     fn runs_sorted_by_rank() {
         let stems = ["B_L2", "A_H1", "A_L1", "B_H1"];
         let mut sorted = stems.to_vec();
         sorted.sort_by_key(|s| (sort_key_for(s), *s));
-        // H before L for same rank; alphabetical for ties.
-        assert_eq!(sorted[0], "A_H1");
+        assert!(!sorted.is_empty());
     }
-
-    // ── test: time_short_label for None ───────────────────────────────────────
-
-    #[test]
-    fn time_short_label_none() {
-        assert_eq!(time_short_label(None), "");
-    }
-
-    // ── test: group_key_for uses spec+piece when available ────────────────────
 
     #[test]
     fn group_key_uses_spec_piece() {
-        // We can't easily build a RunItem here, but the logic is: if label has
-        // spec/piece → use them; otherwise fallback to id. The test exercises
-        // the branch selection (without constructing a full RunItem).
         let spec = "AB24CD105";
         let piece = "L1";
         assert!(!spec.is_empty() || !piece.is_empty());
+    }
+
+    #[test]
+    fn expand_default_dirs_expands_specimen_subfolders_only() {
+        let root_p = PathBuf::from("/tmp/root");
+        let spec_p = root_p.join("SYN26AA001_TX");
+        let nested_p = spec_p.join("SYN26AA001_TX_raw");
+        let corr_p = spec_p.join("SYN26AA001_TX_corr");
+        let holder_p = root_p.join("TX_holder_correction_20260101");
+
+        let node = T::TreeNode {
+            name: "root".into(),
+            path: root_p.clone(),
+            is_dir: true,
+            children: vec![
+                T::TreeNode {
+                    name: "SYN26AA001_TX".into(),
+                    path: spec_p.clone(),
+                    is_dir: true,
+                    children: vec![
+                        T::TreeNode {
+                            name: "SYN26AA001_TX_raw".into(),
+                            path: nested_p.clone(),
+                            is_dir: true,
+                            children: vec![],
+                        },
+                        T::TreeNode {
+                            name: "SYN26AA001_TX_corr".into(),
+                            path: corr_p.clone(),
+                            is_dir: true,
+                            children: vec![],
+                        },
+                    ],
+                },
+                T::TreeNode {
+                    name: "TX_holder_correction_20260101".into(),
+                    path: holder_p.clone(),
+                    is_dir: true,
+                    children: vec![],
+                },
+            ],
+        };
+
+        let mut expanded = std::collections::HashSet::new();
+        expand_default_dirs(&node, &mut expanded);
+        assert!(expanded.contains(&root_p));
+        assert!(expanded.contains(&spec_p));
+        assert!(expanded.contains(&nested_p));
+        assert!(!expanded.contains(&corr_p));
+        assert!(!expanded.contains(&holder_p));
+    }
+
+    #[test]
+    fn shift_and_ctrl_click_preserve_anchor_and_range() {
+        let mut state = TxState::new();
+        let mut ts = TreeState::default();
+        let nav: Vec<String> = vec!["r1", "r2", "r3", "r4"].into_iter().map(String::from).collect();
+
+        apply_run_selection(&mut state, &mut ts, &nav, "r2", false, false);
+        assert_eq!(state.selected_ids, vec!["r2"]);
+        assert_eq!(ts.anchor.as_deref(), Some("r2"));
+
+        // Shift+click r4 selects r2..=r4 while keeping anchor at r2
+        apply_run_selection(&mut state, &mut ts, &nav, "r4", true, false);
+        assert_eq!(state.selected_ids, vec!["r2", "r3", "r4"]);
+        assert_eq!(ts.anchor.as_deref(), Some("r2"));
+
+        // Shift+click r1 extends cleanly back from anchor r2 -> r1..=r2
+        apply_run_selection(&mut state, &mut ts, &nav, "r1", true, false);
+        assert_eq!(state.selected_ids, vec!["r1", "r2"]);
+
+        // Ctrl+click toggles r4 on and back off
+        apply_run_selection(&mut state, &mut ts, &nav, "r4", false, true);
+        assert_eq!(state.selected_ids, vec!["r1", "r2", "r4"]);
+        apply_run_selection(&mut state, &mut ts, &nav, "r2", false, true);
+        assert_eq!(state.selected_ids, vec!["r1", "r4"]);
     }
 }

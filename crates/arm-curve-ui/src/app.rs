@@ -184,6 +184,12 @@ impl ArmCurveApp {
                 return app;
             }
         }
+        if let Some(ref p) = app.prefs.last_file.clone() {
+            if p.is_file() {
+                app.open_file(p);
+                return app;
+            }
+        }
         let default_cand = home_dl.join("ER26PB002.jr6");
         if default_cand.exists() {
             app.open_file(&default_cand);
@@ -219,7 +225,10 @@ impl ArmCurveApp {
             Ok(ds) => {
                 if let Some(parent) = path.parent() {
                     self.last_dir = parent.to_path_buf();
+                    self.prefs.last_dir = Some(self.last_dir.clone());
                 }
+                self.prefs.last_file = Some(path.to_path_buf());
+                self.prefs.save();
                 self.specimen_colors.clear();
                 self.checked_specimens.clear();
                 for (i, name) in ds.specimen_order.iter().enumerate() {
