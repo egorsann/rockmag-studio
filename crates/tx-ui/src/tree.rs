@@ -399,22 +399,25 @@ pub fn draw_sidebar(
     });
 
     // ── search / filter bar ───────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        let tb = egui::TextEdit::singleline(&mut tree_state.query)
-            .hint_text("Filter runs…")
-            .desired_width(ui.available_width() - 32.0);
-        let resp = ui.add(tb);
-        if tree_state.search_focus {
-            resp.request_focus();
-            tree_state.search_focus = false;
-        }
-        if ui
-            .button(egui::RichText::new("⚙").size(13.0))
-            .on_hover_text("Filter options")
-            .clicked()
-        {
-            tree_state.filter_pop_open ^= true;
-        }
+    let row_w = ui.available_width();
+    ui.allocate_ui(vec2(row_w, 24.0), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .button(egui::RichText::new("⚙").size(13.0))
+                .on_hover_text("Filter options")
+                .clicked()
+            {
+                tree_state.filter_pop_open ^= true;
+            }
+            let w = ui.available_width().max(60.0);
+            let tb = egui::TextEdit::singleline(&mut tree_state.query)
+                .hint_text("Filter runs…");
+            let resp = ui.add_sized([w, 22.0], tb);
+            if tree_state.search_focus {
+                resp.request_focus();
+                tree_state.search_focus = false;
+            }
+        });
     });
 
     // filter popover
@@ -453,10 +456,13 @@ pub fn draw_sidebar(
         } else {
             crumbs.join(" / ")
         };
-        ui.label(
-            RichText::new(crumb_str)
-                .size(10.5)
-                .color(pal.text_dim),
+        ui.add(
+            egui::Label::new(
+                RichText::new(crumb_str)
+                    .size(10.5)
+                    .color(pal.text_dim),
+            )
+            .truncate(),
         );
 
         // render the tree body in a scroll area
@@ -501,10 +507,13 @@ pub fn draw_sidebar(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             pill_widget(ui, "EMPTY", pal.pill_empty_bg, pal.pill_empty_fg);
-                            ui.label(
-                                RichText::new(T::stem_of(&dry.main_path))
-                                    .size(11.5)
-                                    .color(pal.text),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(T::stem_of(&dry.main_path))
+                                        .size(11.5)
+                                        .color(pal.text),
+                                )
+                                .truncate(),
                             );
                             let ts = time_short_label(dry.timestamp_ms);
                             if !ts.is_empty() {
@@ -560,6 +569,7 @@ fn draw_dir_row(
                     .size(12.0)
                     .color(if dir.runs.is_empty() { pal.text_muted } else { pal.text }),
             )
+            .truncate()
             .sense(Sense::click()),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -631,7 +641,10 @@ fn draw_dir_row(
                     badge(ui, run.kind_label, pb, pfg);
 
                     let name_col = if run.is_out { pal.text_dim } else { pal.text };
-                    ui.label(RichText::new(&run.stem).size(11.5).color(name_col));
+                    ui.add(
+                        egui::Label::new(RichText::new(&run.stem).size(11.5).color(name_col))
+                            .truncate(),
+                    );
 
                     if run.has_note {
                         ui.label(RichText::new(" ●").size(8.0).color(pal.accent));

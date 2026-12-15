@@ -351,17 +351,14 @@ impl TxApp {
             });
 
         // ── 5. Left sidebar (tree) ────────────────────────────────────────
-        let sw = self.state.settings.sidebar_width;
-        egui::Panel::left("tx_sidebar")
+        let sw = self.state.settings.sidebar_width.clamp(180.0, 420.0);
+        let side_resp = egui::Panel::left("tx_sidebar")
             .resizable(true)
-            .default_size(sw.max(180.0))
+            .default_size(sw)
+            .min_size(180.0)
+            .max_size(480.0)
             .show(ui, |ui| {
-                // Remember the new width for persistence.
-                let desired = ui.available_size_before_wrap().x;
-                if desired.is_finite() && desired > 120.0 {
-                    self.state.update_settings(|s| s.sidebar_width = desired);
-                }
-
+                ui.set_max_width(ui.available_width());
                 let root_ref = self.state.root.clone();
                 let action = tree::draw_sidebar(
                     ui,
@@ -372,6 +369,7 @@ impl TxApp {
                 );
                 self.dispatch_tree_action(action);
             });
+        self.state.settings.sidebar_width = side_resp.response.rect.width().clamp(180.0, 480.0);
 
         // ── 6. Right inspector panel ──────────────────────────────────────
         let selected = self.state.selected_ids.clone();
@@ -381,7 +379,10 @@ impl TxApp {
             egui::Panel::right("tx_inspector")
                 .resizable(true)
                 .default_size(340.0)
+                .min_size(260.0)
+                .max_size(520.0)
                 .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
                     insp_action = inspector::render_inspector(
                         &ctx,
                         ui,

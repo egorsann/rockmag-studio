@@ -475,10 +475,14 @@ fn dirs_base() -> PathBuf {
 /// Load settings from disk; returns `Settings::default()` on any error.
 pub fn load_settings() -> Settings {
     let p = settings_path();
-    std::fs::read_to_string(&p)
+    let mut s = std::fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-        .unwrap_or_default()
+        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+        .unwrap_or_default();
+    if !s.sidebar_width.is_finite() || s.sidebar_width > 480.0 || s.sidebar_width < 180.0 {
+        s.sidebar_width = 300.0;
+    }
+    s
 }
 
 /// Save settings to disk (best-effort, logs nothing).
