@@ -117,13 +117,18 @@ impl PlotState {
     }
 
     fn data_y_range<'a>(&self, series: &[Series], primary: bool) -> Option<[f64; 2]> {
+        self.data_y_range_in_x(series, primary, [f64::NEG_INFINITY, f64::INFINITY])
+    }
+
+    fn data_y_range_in_x<'a>(&self, series: &[Series], primary: bool, x_rng: [f64; 2]) -> Option<[f64; 2]> {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for s in series {
             if s.on_y2 == primary { continue; }
-            for p in &s.pts {
-                lo = lo.min(p.1);
-                hi = hi.max(p.1);
+            for &(x, y) in &s.pts {
+                if x < x_rng[0] || x > x_rng[1] || !y.is_finite() { continue; }
+                lo = lo.min(y);
+                hi = hi.max(y);
             }
         }
         if lo.is_finite() && hi.is_finite() { Some([lo, hi]) } else { None }
@@ -217,36 +222,36 @@ fn nice_tick_lo(rng: [f64; 2], count: usize) -> Vec<f64> {
     ticks
 }
 
-fn dashed_segments(pts: &[Pos2], dash_len: f32, gap_len: f32) -> Vec<(Pos2, Pos2)> {
-    let mut segs = Vec::new();
-    if pts.len() < 2 { return segs; }
-    let mut cum = 0.0f32;
-    for i in 0..pts.len() - 1 {
-        let a = pts[i];
-        let b = pts[i + 1];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let seg = (dx * dx + dy * dy).sqrt();
-        if seg < f32::EPSILON { continue; }
-        let ux = dx / seg;
-        let uy = dy / seg;
-        let mut t = 0.0f32;
-        while t < seg {
-            let phase = (cum + t) % (dash_len + gap_len);
-            if phase < dash_len {
-                let next_t = if phase + dash_len <= seg {
-                    dash_len - phase
-                } else {
-                    seg - t
-                };
-                segs.push((Pos2::new(a.x + ux * t, a.y + uy * t), Pos2::new(a.x + ux * (t + next_t), a.y + uy * (t + next_t))));
-            }
-            let phase_end = if phase < dash_len { dash_len - phase } else { dash_len + gap_len - phase };
-            t += phase_end;
-        }
-        cum += seg;
+fn draw_patterned(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke, pattern: &[f32]) {
+    if pts.len() < 2 || pattern.is_empty() {
+        return;
     }
-    segs
+    let mut pat_i = 0usize;
+    let mut on = true;
+    let mut budget = pattern[0].max(0.5);
+    for i in 1..pts.len() {
+        let a = pts[i - 1];
+        let b = pts[i];
+        let seg = (b - a).length();
+        if seg < 0.25 {
+            continue;
+        }
+        let dir = (b - a) / seg;
+        let mut pos = 0.0f32;
+        while pos < seg {
+            let take = budget.min(seg - pos);
+            if on && take > 0.15 {
+                painter.line_segment([a + dir * pos, a + dir * (pos + take)], stroke);
+            }
+            pos += take;
+            budget -= take;
+            if budget <= 0.01 {
+                pat_i = (pat_i + 1) % pattern.len();
+                on = pat_i % 2 == 0;
+                budget = pattern[pat_i].max(0.5);
+            }
+        }
+    }
 }
 
 fn draw_dashed(
@@ -256,10 +261,7 @@ fn draw_dashed(
     dash_px: f32,
     gap_px: f32,
 ) {
-    let segs = dashed_segments(pts, dash_px, gap_px);
-    for (a, b) in &segs {
-        painter.line_segment([*a, *b], stroke);
-    }
+    draw_patterned(painter, pts, stroke, &[dash_px, gap_px]);
 }
 
 fn draw_dotted(
@@ -268,22 +270,44 @@ fn draw_dotted(
     color: Color32,
     radius: f32,
 ) {
-    for i in 0..pts.len() - 1 {
-        let a = pts[i];
-        let b = pts[i + 1];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let seg = (dx * dx + dy * dy).sqrt();
-        if seg < f32::EPSILON { continue; }
-        let spacing = radius * 4.0;
-        let n_dots = ((seg / spacing) as usize) + 1;
-        for d in 0..=n_dots {
-            let t = (d as f32 * spacing / seg).min(1.0);
-            let px = a.x + dx * t;
-            let py = a.y + dy * t;
-            painter.circle_filled(Pos2::new(px, py), radius, color);
+    if pts.len() < 2 {
+        return;
+    }
+    // Cumulative arc-length spacing + spatial distance guard so close vertices
+    // and sharp peaks never coalesce into a solid line.
+    let spacing = (radius * 6.5).max(10.0);
+    let min_sep = spacing * 0.78;
+    let mut accum = spacing;
+    let mut last_dot: Option<Pos2> = None;
+    for i in 1..pts.len() {
+        let a = pts[i - 1];
+        let b = pts[i];
+        let seg = (b - a).length();
+        if seg < 0.25 {
+            continue;
+        }
+        let dir = (b - a) / seg;
+        let mut pos = 0.0f32;
+        while pos < seg {
+            let need = spacing - accum;
+            if pos + need <= seg {
+                pos += need;
+                let candidate = a + dir * pos;
+                if last_dot.map_or(true, |prev| prev.distance(candidate) >= min_sep) {
+                    painter.circle_filled(candidate, radius.max(1.2), color);
+                    last_dot = Some(candidate);
+                }
+                accum = 0.0;
+            } else {
+                accum += seg - pos;
+                break;
+            }
         }
     }
+}
+
+fn draw_dash_dot(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    draw_patterned(painter, pts, stroke, &[14.0, 8.0, 2.5, 8.0]);
 }
 
 fn view_label(vm: ViewMode) -> &'static str {
@@ -334,39 +358,6 @@ fn linear_interp(pts: &[(f64, f64)], times: &[f64], target: f64) -> Option<(f64,
         .enumerate()
         .min_by(|(_, a), (_, b)| (a.0 - target).abs().total_cmp(&(b.0 - target).abs()))?;
     Some((pts[idx].1, times.get(idx).copied()))
-}
-
-fn draw_dash_dot(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
-    if pts.len() < 2 {
-        return;
-    }
-    let pattern = [10.0_f32, 4.0, 2.5, 4.0];
-    let mut pat_i = 0usize;
-    let mut on = true;
-    let mut budget = pattern[0];
-    for i in 1..pts.len() {
-        let a = pts[i - 1];
-        let b = pts[i];
-        let seg = (b - a).length();
-        if seg < 0.5 {
-            continue;
-        }
-        let dir = (b - a) / seg;
-        let mut pos = 0.0f32;
-        while pos < seg {
-            let take = budget.min(seg - pos);
-            if on && take > 0.2 {
-                painter.line_segment([a + dir * pos, a + dir * (pos + take)], stroke);
-            }
-            pos += take;
-            budget -= take;
-            if budget <= 0.01 {
-                pat_i = (pat_i + 1) % pattern.len();
-                on = pat_i % 2 == 0;
-                budget = pattern[pat_i];
-            }
-        }
-    }
 }
 
 fn draw_pill(
@@ -426,18 +417,6 @@ struct ParaBandOverlay {
 }
 
 #[allow(dead_code)]
-struct HopAnnotation {
-    key: String,
-    run_id: String,
-    t: f64,
-    chi: f64,
-    on_y2: bool,
-    label: String,
-    tooltip: String,
-    color: Color32,
-}
-
-#[allow(dead_code)]
 #[derive(Clone)]
 struct JumpTarget {
     t: f64,
@@ -448,7 +427,6 @@ struct JumpTarget {
 #[derive(Default)]
 struct PlotOverlays {
     para_bands: Vec<ParaBandOverlay>,
-    hop_peaks: Vec<HopAnnotation>,
     jump_targets: Vec<JumpTarget>,
     beyond_holder: Vec<[f64; 2]>,
     model_label: Option<String>,
@@ -540,11 +518,7 @@ fn push_curve_series_rich(
 
     let comp = if is_out { CompMode::Out } else { CompMode::In };
     if !h_pts.is_empty() {
-        let color = if is_out {
-            if is_lt { pal.warm_blue } else { pal.out_phase_color }
-        } else {
-            series_color(&parser::Segment::Heating, &kind, pal)
-        };
+        let color = series_color(&parser::Segment::Heating, &kind, pal);
         let dash_style = if is_out { DashStyle::Dotted } else { DashStyle::Solid };
         let branch_lbl = if is_lt { "warming" } else { "heating" };
         let name = if is_out {
@@ -574,11 +548,7 @@ fn push_curve_series_rich(
         });
     }
     if !c_pts.is_empty() {
-        let color = if is_out {
-            pal.out_inphase_cool
-        } else {
-            series_color(&parser::Segment::Cooling, &kind, pal)
-        };
+        let color = series_color(&parser::Segment::Cooling, &kind, pal);
         let dash_style = if is_out { DashStyle::DashDot } else { DashStyle::Dashed };
         let name = if is_out {
             format!("{} cooling χ″", base_name)
@@ -614,7 +584,7 @@ fn build_series_with_extras(
     comp_mode: CompMode,
     view_mode: ViewMode,
     show_stored: bool,
-    ps: &PlotState,
+    _ps: &PlotState,
     dark: bool,
 ) -> (Vec<Series>, PlotOverlays) {
     let pal = theme::palette(dark);
@@ -655,7 +625,7 @@ fn build_series_with_extras(
 
         let Some(run) = state.runs.get(rid) else { continue };
         let is_lt = run.kind_label == "LT";
-        let kind = if is_lt { physics::CurveKind::Lt } else { physics::CurveKind::Ht };
+        let _kind = if is_lt { physics::CurveKind::Lt } else { physics::CurveKind::Ht };
         let base_name = if !run.label.piece.is_empty() {
             format!("{}-{} {}", run.label.spec, run.label.piece, run.label.run)
         } else {
@@ -700,13 +670,18 @@ fn build_series_with_extras(
         };
 
         let corr = state.cached_correction(rid);
-        let hop_acks = state.ack_of(rid, "hop").unwrap_or_default();
 
         for cm in &comps {
             let is_out = *cm == CompMode::Out;
             let on_y2 = comp_mode == CompMode::Both && is_out;
-            let width = if on_y2 { 1.3 } else { 2.0 };
-            let alpha = if on_y2 { 0.75 } else { 1.0 };
+            let width = if state.settings.show_markers {
+                if on_y2 { 0.85 } else { 1.0 }
+            } else if on_y2 {
+                1.35
+            } else {
+                2.0
+            };
+            let alpha = if on_y2 { 0.78 } else { 1.0 };
 
             let active_corr = corr.as_ref().and_then(|c| {
                 if view_mode == ViewMode::Raw { None }
@@ -899,59 +874,7 @@ fn build_series_with_extras(
                     }
                 }
 
-                if kind == physics::CurveKind::Ht && !is_out {
-                    let temps_h: Vec<f64> = ac.temp.iter().map(|v| *v as f64).collect();
-                    let chis_h: Vec<f64> = ac.csusc.iter().map(|v| *v as f64).collect();
-                    let peaks = physics::hopkinson_peaks(&temps_h, &chis_h, &ac.segment);
-                    let heat_temps: Vec<f64> = peaks.iter()
-                        .filter(|p| matches!(p.branch, parser::Segment::Heating))
-                        .map(|p| p.t).collect();
-                    for pk in &peaks {
-                        let br = if matches!(pk.branch, parser::Segment::Heating) { "H" } else { "C" };
-                        if br == "C" && heat_temps.iter().any(|ht| (ht - pk.t).abs() < 25.0) {
-                            continue;
-                        }
-                        let key = format!("{}:{}:{}", rid, br, pk.mineral);
-                        if ps.dismissed_hops.contains(&key) || hop_acks.contains(pk.mineral) {
-                            continue;
-                        }
-                        overlays.hop_peaks.push(HopAnnotation {
-                            key,
-                            run_id: rid.clone(),
-                            t: pk.t,
-                            chi: transform_y_val(pk.chi, view_mode, smax),
-                            on_y2: false,
-                            label: format!("Hopkinson · {}", pk.mineral),
-                            tooltip: format!("Hopkinson peak below {} Curie point (~{:.0} °C)", pk.mineral, pk.t),
-                            color: if br == "C" { pal.cool_color } else { pal.heat_red },
-                        });
-                    }
-                    if comp_mode == CompMode::In {
-                        if let Some(cout) = corr.as_ref().and_then(|c| c.cout.as_ref()) {
-                            let ot: Vec<f64> = cout.temp.iter().map(|v| *v as f64).collect();
-                            let oc: Vec<f64> = cout.csusc.iter().map(|v| *v as f64).collect();
-                            for pk in physics::hopkinson_peaks(&ot, &oc, &cout.segment) {
-                                if heat_temps.iter().any(|ht| (ht - pk.t).abs() < 25.0) {
-                                    continue;
-                                }
-                                let key = format!("{}:IM:{}", rid, pk.mineral);
-                                if ps.dismissed_hops.contains(&key) || hop_acks.contains(&key) {
-                                    continue;
-                                }
-                                overlays.hop_peaks.push(HopAnnotation {
-                                    key,
-                                    run_id: rid.clone(),
-                                    t: pk.t,
-                                    chi: transform_y_val(pk.chi, view_mode, smax),
-                                    on_y2: false,
-                                    label: format!("χ″ Hopkinson · {}", pk.mineral),
-                                    tooltip: format!("Out-of-phase Hopkinson peak ({} ~{:.0} °C)", pk.mineral, pk.t),
-                                    color: pal.out_phase_color,
-                                });
-                            }
-                        }
-                    }
-                }
+                // Hopkinson labels intentionally omitted.
             } else {
                 let raw_cv = if is_out { run.curve_im.as_ref() } else { Some(&run.curve) };
                 if let Some(cv) = raw_cv {
@@ -1028,7 +951,10 @@ pub fn draw_plot(
 ) -> PlotAction {
     let dark = resolved_dark(state, ui.style().visuals.dark_mode);
     let pal = theme::palette(dark);
-    let avail = ui.available_rect_before_wrap();
+    let mut avail = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    avail.max.x = avail.max.x.min(clip.max.x - 4.0);
+    avail.max.y = avail.max.y.min(clip.max.y - 4.0);
 
     // Update Alt key state cleanly each frame
     ps.alt_held = ui.input(|i| i.modifiers.alt);
@@ -1049,9 +975,9 @@ pub fn draw_plot(
         ps.y_range = None;
     }
 
-    // Allocate the full plot rect
-    let plot_response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
-    let plot_rect = plot_response.rect;
+    // Reserve the full plot area, and keep interactive pan/zoom confined to `inner`
+    // so header reference pills (`Po`, `Mag`, …) stay independently hoverable & clickable.
+    let plot_rect = ui.allocate_rect(avail, egui::Sense::hover()).rect;
     if plot_rect.width() < 10.0 || plot_rect.height() < 10.0 {
         return PlotAction::None;
     }
@@ -1060,6 +986,11 @@ pub fn draw_plot(
     let inner = Rect::from_min_max(
         plot_rect.min + egui::vec2(MARGIN_L, MARGIN_T),
         plot_rect.max - egui::vec2(if has_y2 { MARGIN_R } else { 18.0 }, MARGIN_B),
+    );
+    let plot_response = ui.interact(
+        inner,
+        ui.scope_id().with("plot_canvas"),
+        egui::Sense::click_and_drag(),
     );
 
     let comp_mode = state.settings.comp_mode.clone();
@@ -1081,8 +1012,13 @@ pub fn draw_plot(
 
     let full_x = ps.data_x_range(&series).unwrap_or([0.0, 700.0]);
     let x_rng = ps.resolved_x(&series);
-    let y_pri_raw = ps.data_y_range(&series, true).unwrap_or([0.0, 1.0]);
-    let y_sec_raw = ps.data_y_range(&series, false);
+    let y_pri_raw = ps
+        .data_y_range_in_x(&series, true, x_rng)
+        .or_else(|| ps.data_y_range(&series, true))
+        .unwrap_or([0.0, 1.0]);
+    let y_sec_raw = ps
+        .data_y_range_in_x(&series, false, x_rng)
+        .or_else(|| ps.data_y_range(&series, false));
     let (y_pri, y_sec) = if has_y2 {
         let p = pad_range(y_pri_raw);
         let s = pad_range(y_sec_raw.unwrap_or([0.0, 1.0]));
@@ -1194,16 +1130,16 @@ pub fn draw_plot(
         let temp = rl.temperature;
         if temp >= x_rng[0] && temp <= x_rng[1] {
             let px = t2p_x(temp, &x_rng, &inner);
-            draw_dotted(
-                &painter,
-                &[Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
-                pal.ref_line.gamma_multiply(0.65),
-                1.1,
-            );
             let center = Pos2::new(px, inner.top() - 10.0);
             let pill_r = draw_pill(&painter, center, rl.label, pal.text_muted, pal.panel_alt, pal.border);
-            let resp = ui.allocate_rect(pill_r, egui::Sense::click())
-                .on_hover_text(format!("{} ({:.0} °C) — click to zoom", rl.label, temp));
+            let resp = ui
+                .interact(
+                    pill_r,
+                    ui.scope_id().with(("ref_pill", rl.label)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{} ({:.0} °C) — hover to show marker, click to zoom", rl.label, temp));
             if resp.hovered() {
                 new_hover_ref = Some(temp);
             }
@@ -1219,13 +1155,20 @@ pub fn draw_plot(
     }
     ps.hover_ref = new_hover_ref;
 
-    // Preview bar on hovered ref temperature (either plot pill or inspector badge)
+    // Show orange inversion / transition line ONLY while hovering its label (or inspector ref)
     if let Some(pt) = state.hover_ref_temp.or(ps.hover_ref) {
         if pt >= x_rng[0] && pt <= x_rng[1] {
             let px = t2p_x(pt, &x_rng, &inner);
             painter.line_segment(
                 [Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
-                Stroke::new(3.0, Color32::from_rgba_unmultiplied(250, 204, 21, 95)),
+                Stroke::new(4.0, Color32::from_rgba_unmultiplied(251, 146, 60, 55)),
+            );
+            draw_dashed(
+                &painter,
+                &[Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
+                Stroke::new(1.5, pal.ref_line),
+                6.0,
+                4.0,
             );
         }
     }
@@ -1284,10 +1227,10 @@ pub fn draw_plot(
                     curve_painter.line(pos_pts.clone(), stroke);
                 }
                 DashStyle::Dashed => {
-                    draw_dashed(&curve_painter, &pos_pts, stroke, 8.0, 4.0);
+                    draw_dashed(&curve_painter, &pos_pts, stroke, 12.0, 10.0);
                 }
                 DashStyle::Dotted => {
-                    draw_dotted(&curve_painter, &pos_pts, s.color, (s.width * 0.85).max(1.2));
+                    draw_dotted(&curve_painter, &pos_pts, s.color, (s.width * 0.9).max(1.3));
                 }
                 DashStyle::DashDot => {
                     draw_dash_dot(&curve_painter, &pos_pts, stroke);
@@ -1295,12 +1238,14 @@ pub fn draw_plot(
             }
         }
 
-        if (show_pts || s.markers_only) && (s.is_data || s.markers_only) && pos_pts.len() < 800 {
-            let base = if s.markers_only { 3.2 } else { 4.5 };
-            let sq = base * m_scale;
+        if (show_pts || s.markers_only) && (s.is_data || s.markers_only) {
+            let base = if s.markers_only { 3.0 } else { 4.5 };
+            let sq = (base * m_scale * 20.0).round() / 20.0;
             let half = egui::vec2(sq * 0.5, sq * 0.5);
             for &pt in &pos_pts {
-                curve_painter.rect_filled(Rect::from_min_max(pt - half, pt + half), 0.0, s.color);
+                if inner.expand(sq).contains(pt) {
+                    curve_painter.rect_filled(Rect::from_min_max(pt - half, pt + half), 0.0, s.color);
+                }
             }
         }
     }
@@ -1327,35 +1272,6 @@ pub fn draw_plot(
             pal.panel,
             pal.model_olive.gamma_multiply(0.7),
         );
-    }
-
-    // Hopkinson peaks + Alt× dismiss
-    for hk in &overlays.hop_peaks {
-        if hk.t < x_rng[0] || hk.t > x_rng[1] {
-            continue;
-        }
-        let px = t2p_x(hk.t, &x_rng, &inner);
-        let py = t2p_y(hk.chi, &y_rng, &inner);
-        let anchor = Pos2::new(px, py.clamp(inner.top() + 26.0, inner.bottom() - 12.0));
-        let lbl_center = Pos2::new(
-            (px + 28.0).clamp(inner.left() + 60.0, inner.right() - 60.0),
-            (anchor.y - 24.0).max(inner.top() + 16.0),
-        );
-        curve_painter.line_segment([anchor, lbl_center], Stroke::new(1.0, hk.color.gamma_multiply(0.7)));
-        let pill_r = draw_pill(&painter, lbl_center, &hk.label, hk.color, pal.panel, hk.color.gamma_multiply(0.65));
-        let _ = ui.allocate_rect(pill_r, egui::Sense::hover()).on_hover_text(&hk.tooltip);
-        if ps.alt_held {
-            let x_center = Pos2::new(pill_r.right() + 9.0, pill_r.center().y);
-            let x_rect = Rect::from_center_size(x_center, egui::vec2(14.0, 14.0));
-            let x_resp = ui.allocate_rect(x_rect, egui::Sense::click()).on_hover_text("Dismiss Hopkinson label");
-            painter.circle_filled(x_center, 7.0, if x_resp.hovered() { pal.heat_red } else { pal.panel_alt });
-            painter.circle_stroke(x_center, 7.0, Stroke::new(1.0, pal.border_strong));
-            painter.text(x_center, egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(10.0), pal.text);
-            if x_resp.clicked() {
-                ps.dismissed_hops.insert(hk.key.clone());
-                action = PlotAction::DismissHop(hk.key.clone());
-            }
-        }
     }
 
     // Off-screen jump pills (steep changes / departure outside visible range)
@@ -1597,7 +1513,7 @@ pub fn draw_plot(
                     egui::Align2::LEFT_CENTER,
                     format!("{:.*}", ydec, ty),
                     egui::FontId::proportional(9.5),
-                    pal.out_phase_color,
+                    pal.text_muted,
                 );
             }
         }
@@ -1606,7 +1522,7 @@ pub fn draw_plot(
             egui::Align2::RIGHT_TOP,
             "χ″ · right axis",
             egui::FontId::proportional(9.5),
-            pal.out_phase_color,
+            pal.text_muted,
         );
     }
 
@@ -1737,16 +1653,31 @@ pub fn draw_plot(
         }
     }
 
-    // Scroll wheel zoom around cursor
-    let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-    if scroll_delta.abs() > 0.5 {
-        if let Some(cursor) = plot_response.hover_pos() {
-            if cursor.x >= inner.left() && cursor.x <= inner.right() {
-                let factor = if scroll_delta > 0.0 { 0.85 } else { 1.0 / 0.85 };
+    // Ctrl + scroll wheel (or pinch) zoom about cursor, matching AMS/ARM Studio sensitivity.
+    // Plain scroll pans horizontally when already zoomed.
+    let (zd, scroll_delta, mods) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers));
+    if let Some(cursor) = plot_response.hover_pos() {
+        if inner.contains(cursor) {
+            if (zd - 1.0).abs() > 1e-4 {
+                let scale = (zd as f64).powf(0.7);
                 let pivot_t = p2t_x(cursor.x, &x_rng, &inner);
-                let new_span = (x_rng[1] - x_rng[0]) * factor;
+                let new_span = ((x_rng[1] - x_rng[0]) / scale).max(5.0);
                 let ratio = (pivot_t - x_rng[0]) / (x_rng[1] - x_rng[0]).max(f64::EPSILON);
                 ps.x_range = Some([pivot_t - ratio * new_span, pivot_t + (1.0 - ratio) * new_span]);
+                state.marked_temp = None;
+                action = PlotAction::Zoomed;
+            } else if ps.x_range.is_some()
+                && (scroll_delta.x.abs() > 0.5 || scroll_delta.y.abs() > 0.5)
+                && !(mods.ctrl || mods.command)
+            {
+                let span = x_rng[1] - x_rng[0];
+                let d_px = if scroll_delta.x.abs() > scroll_delta.y.abs() {
+                    scroll_delta.x
+                } else {
+                    scroll_delta.y
+                };
+                let dx = -(d_px as f64) / (inner.width() as f64) * span;
+                ps.x_range = Some([x_rng[0] + dx, x_rng[1] + dx]);
                 state.marked_temp = None;
                 action = PlotAction::Zoomed;
             }
@@ -1785,7 +1716,7 @@ pub fn draw_plot(
                             }
                         }
                     }
-                    if best_dist < (x_rng[1] - x_rng[0]) * 0.04 {
+                    if best_dist < (x_rng[1] - x_rng[0]) * 0.06 {
                         if let Some(rid) = best_run {
                             if has_link {
                                 action = PlotAction::LinkPlaced { run_id: rid, idx: best_idx, temp };
@@ -1860,7 +1791,13 @@ pub fn draw_plot(
             inner.max - egui::vec2(82.0, 22.0),
             inner.max - egui::vec2(6.0, 4.0),
         );
-        let btn_resp = ui.allocate_rect(btn_rect, egui::Sense::click());
+        let btn_resp = ui
+            .interact(
+                btn_rect,
+                ui.scope_id().with("reset_zoom_btn"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if btn_resp.clicked() {
             ps.reset_zoom();
             state.marked_temp = None;
@@ -1872,7 +1809,7 @@ pub fn draw_plot(
             egui::Align2::CENTER_CENTER,
             "Reset Zoom",
             egui::FontId::proportional(10.0),
-            pal.accent_text,
+            pal.text,
         );
     }
 

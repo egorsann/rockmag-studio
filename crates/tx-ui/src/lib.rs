@@ -206,15 +206,14 @@ impl TxApp {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
                 self.rescan_root();
             }
-            // W – toggle In / Out-of-phase
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
-                self.cycle_comp_mode(false);
-            }
-            // Shift+W – Both components
+            // Shift+W – Both components (check Shift before bare W so egui logical matching doesn't swallow Shift+W)
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::SHIFT, egui::Key::W)
             }) {
                 self.state.update_settings(|s| s.comp_mode = CompMode::Both);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+                // W – toggle In / Out-of-phase
+                self.cycle_comp_mode(false);
             }
             // Q / E – prev / next run
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Q)) {
@@ -367,8 +366,8 @@ impl TxApp {
                         ui.separator();
                         ui.colored_label(
                             pal.text_dim,
-                            "Right-drag zoom · drag pan · wheel zoom \
-                             · dbl-click / Esc reset · click Po, Mag… \
+                            "Right-drag zoom · drag pan · Ctrl+wheel zoom \
+                             · dbl-click / Esc reset · hover Po, Mag… \
                              · Alt crosshair · Alt+click mark · Q/E · W",
                         );
                     });
@@ -422,6 +421,7 @@ impl TxApp {
         // ── 7. Central viewer panel ───────────────────────────────────────
         egui::CentralPanel::default()
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 if self.state.root.is_none() {
                     self.render_empty_state(ui);
                 } else {
@@ -636,11 +636,9 @@ impl TxApp {
                     });
                 });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("PNG").on_hover_text("Export plot as PNG").clicked() {
-                    self.export_plot_png_dialog();
-                }
-            });
+            if ui.button("PNG").on_hover_text("Export plot as PNG").clicked() {
+                self.export_plot_png_dialog();
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -669,10 +667,23 @@ impl TxApp {
                             [sr.left_center(), sr.right_center()],
                             egui::Stroke::new(2.0, col),
                         );
-                        ui.colored_label(if active { pal.text } else { pal.text_dim }, label);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .color(if active { pal.text } else { pal.text_dim }),
+                            )
+                            .selectable(false),
+                        );
                     });
                 });
-                if r.response.interact(egui::Sense::click()).clicked() {
+                let chip_resp = ui
+                    .interact(
+                        r.response.rect,
+                        ui.scope_id().with(("tx_chip", label)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if chip_resp.clicked() {
                     self.state.update_settings(field_fn);
                     plot_needs_redraw = true;
                 }

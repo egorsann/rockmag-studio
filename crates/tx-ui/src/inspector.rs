@@ -340,21 +340,19 @@ fn correction_card(
         if cs.cold_count + cs.warm_count > 0 || cs.compare_mean.map(|m| m > 0.5).unwrap_or(false) { "soft" } else { "ok" }
     } else { "soft" };
 
-    // Collapsible header
+    // Collapsible header (entire header card acts as click target)
     let is_open = state.corr_card_open;
-    let mut new_open = is_open;
-    egui::Frame::group(ui.style())
+    let header_resp = egui::Frame::group(ui.style())
         .inner_margin(Margin::same(6))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
-            // Clickable header row
-            let header_resp = ui.horizontal(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
                 let chev = if is_open { "▼" } else { "▶" };
                 let label = RichText::new(format!("{}  EMPTY-HOLDER CORRECTION", chev))
                     .size(11.0).strong().color(pal.text_muted);
                 ui.label(label);
 
-                // Status icon
                 let (icon_color, icon_txt) = match status_kind {
                     "ok" => (Color32::from_rgb(34, 139, 34), "✓"),
                     "warn" => (pal.warn_fg, "⚠"),
@@ -362,20 +360,21 @@ fn correction_card(
                 };
                 ui.colored_label(icon_color, icon_txt);
             });
-            if header_resp.response.clicked()
-                || header_resp.response.hovered() && ui.input(|i| i.pointer.primary_clicked())
-            {
-                new_open = !is_open;
-            }
 
-            // Summary line when collapsed
             if !is_open {
                 ui.label(RichText::new(&summary).color(pal.text_dim).size(11.0));
             }
-        })
-        .inner;
-
-    state.corr_card_open = new_open;
+        });
+    let toggle_resp = ui
+        .interact(
+            header_resp.response.rect,
+            ui.scope_id().with("corr_card_toggle"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if toggle_resp.clicked() {
+        state.corr_card_open = !is_open;
+    }
 
     if !state.corr_card_open { return action; }
 
@@ -838,8 +837,15 @@ fn para_card(
                 ParaState::Blocked(reason) => {
                     notice_card(ui, "info", RichText::new(reason.clone()));
                 }
+                ParaState::Ready { candidates, .. } if candidates.is_empty() => {
+                    notice_card(
+                        ui,
+                        "info",
+                        RichText::new("No valid paramagnetic fit range found in this curve."),
+                    );
+                }
                 ParaState::Ready { candidates, active } => {
-                    let idx = (*active).min(candidates.len().saturating_sub(1));
+                    let idx = (*active).min(candidates.len() - 1);
                     let c = &candidates[idx];
 
                     // Big purple headline
