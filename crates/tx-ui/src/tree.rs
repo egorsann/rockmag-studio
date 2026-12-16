@@ -983,7 +983,7 @@ fn draw_dir_row(
 
                     // Right-aligned badges/date first so comment preview occupies the leftover
                     // middle space without pushing badges out or widening the sidebar.
-                    let rem_sz = vec2(ui.available_width().max(1.0), 16.0);
+                    let rem_sz = vec2((ui.available_width() - 2.0).max(1.0), 16.0);
                     ui.allocate_ui_with_layout(rem_sz, Layout::right_to_left(Align::Center), |ui| {
                         if let Some(ts) = time_ms_copy {
                             let ds = crate::state::fmt_date_short(ts);

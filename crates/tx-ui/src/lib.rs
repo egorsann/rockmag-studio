@@ -576,7 +576,8 @@ impl TxApp {
                             } else {
                                 egui::Stroke::NONE
                             })
-                            .corner_radius(egui::CornerRadius::same(4));
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .min_size(egui::vec2(0.0, 24.0));
                             if ui.add(btn).clicked() {
                                 let m = *mode;
                                 self.state.update_settings(|s| s.view_mode = m);
@@ -621,7 +622,8 @@ impl TxApp {
                                 } else {
                                     egui::Stroke::NONE
                                 })
-                                .corner_radius(egui::CornerRadius::same(4));
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .min_size(egui::vec2(0.0, 24.0));
                             if ui.add(btn).clicked() {
                                 let m = *mode;
                                 self.state.update_settings(|s| s.comp_mode = m);
@@ -656,8 +658,8 @@ impl TxApp {
                 let chip = egui::Frame::new()
                     .fill(if active { pal.panel_alt } else { egui::Color32::TRANSPARENT })
                     .stroke(egui::Stroke::new(1.0, if active { pal.border_strong } else { pal.border }))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(8, 2));
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(9, 4));
                 let r = chip.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, Context, Margin, RichText, Stroke, Ui};
+use egui::{vec2, Color32, CornerRadius, Context, Margin, RichText, Stroke, Ui};
 
 use crate::state::*;
 use crate::theme::*;
@@ -37,17 +37,18 @@ const DAY_MS: f64 = 86_400_000.0;
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 fn section_title(ui: &mut Ui, title: &str) {
+    let pal = palette(ui.style().visuals.dark_mode);
     ui.add_space(4.0);
     ui.label(
         RichText::new(title)
             .size(11.0)
             .strong()
-            .color(crate::theme::palette(false).text_muted),
+            .color(pal.text_muted),
     );
 }
 
 fn notice_card(ui: &mut Ui, kind: &str, text: RichText) {
-    let pal = palette(false);
+    let pal = palette(ui.style().visuals.dark_mode);
     let (fg, bg) = match kind {
         "ok" => (pal.ok_fg, pal.ok_bg),
         "warn" => (pal.warn_fg, pal.warn_bg),
@@ -74,7 +75,7 @@ fn soft_notice_with_ok(
     acked: bool,
 ) -> bool {
     let mut result = acked;
-    let pal = palette(false);
+    let pal = palette(ui.style().visuals.dark_mode);
     egui::Frame::group(ui.style())
         .fill(if acked { pal.panel } else { pal.warn_bg })
         .inner_margin(Margin::same(6))
@@ -97,8 +98,8 @@ fn soft_notice_with_ok(
 fn kv_table<K: AsRef<str>>(ui: &mut Ui, rows: &[(K, String)]) {
     egui::Grid::new(ui.scope_id().with("kv_table"))
         .num_columns(2)
-        .min_col_width(112.0)
-        .spacing([10.0, 3.0])
+        .min_col_width(142.0)
+        .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for (k, v) in rows {
                 ui.add(egui::Label::new(RichText::new(k.as_ref()).color(ui.visuals().weak_text_color()).size(11.5)).extend());
@@ -222,7 +223,7 @@ fn dry_card(
             // Header: "EMPTY HOLDER" + badge
             ui.horizontal(|ui| {
                 section_title(ui, "EMPTY HOLDER");
-                let pal2 = palette(false);
+                let pal2 = _pal;
                 badge_responsive(
                     ui,
                     if run.is_dry_run { "AUTO-DETECTED" } else { "MARKED BY YOU" },
@@ -477,7 +478,7 @@ fn correction_card(
                         if tx_core::holder::has_stored_smoothing(&rows_copy) {
                             let sn = tx_core::holder::stored_smoothing_n(&rows_copy);
                             notice_card(ui, "info", RichText::new(
-                                format!("The file stores smoothing (mean {}) – choose *From file* to use it.", sn.max(1))
+                                format!("The file stores smoothing (mean {}) – choose “From file” to use it.", sn.max(1))
                             ));
                         } else {
                             notice_card(ui, "info", RichText::new(format!(
@@ -614,20 +615,33 @@ fn segmented_smoothing(
     } else {
         "Smoothing before subtraction:".to_string()
     };
-    ui.label(RichText::new(label).color(palette(false).text_muted).size(11.0));
+    let pal = palette(ui.style().visuals.dark_mode);
+    ui.label(RichText::new(label).color(pal.text_muted).size(11.5));
 
     let has_stored = tx_core::holder::has_stored_smoothing(rows);
     let _stored_n = if has_stored { tx_core::holder::stored_smoothing_n(rows) } else { 0 };
     let current = state.smooth_for(holder_id);
 
-    // Three pill-shaped buttons in a row
-    ui.horizontal(|ui| {
+    // Three pill-shaped buttons in a row with explicit contrast & 26 px minimum click target
+    let pill_btn = |text: String, active: bool, enabled: bool| -> egui::Button<'static> {
+        let (fill, fg, stroke) = if active {
+            (pal.accent, pal.accent_text, Stroke::new(1.0, pal.accent))
+        } else if enabled {
+            (pal.surface, pal.text, Stroke::new(1.0, pal.border_strong))
+        } else {
+            (pal.panel, pal.text_dim, Stroke::new(1.0, pal.border))
+        };
+        egui::Button::new(RichText::new(text).size(12.0).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(13))
+            .min_size(vec2(0.0, 26.0))
+    };
+
+    ui.horizontal_wrapped(|ui| {
         // Running mean
         let rm_active = matches!(current, SmoothingMode::Smooth(_));
-        let rm_btn = egui::Button::new(RichText::new("Running mean").size(11.0))
-            .fill(if rm_active { palette(false).accent } else { palette(false).panel_alt })
-            .corner_radius(CornerRadius::same(10));
-        if ui.add(rm_btn).clicked() {
+        if ui.add(pill_btn("Running mean".into(), rm_active, true)).clicked() {
             let n = state.settings.smooth_n;
             state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(n));
         }
@@ -635,19 +649,13 @@ fn segmented_smoothing(
         // From file
         let st_active = matches!(current, SmoothingMode::Stored);
         let st_lbl = format!("From file{}", if has_stored { "" } else { " (none)" });
-        let st_btn = egui::Button::new(RichText::new(st_lbl).size(11.0))
-            .fill(if st_active { palette(false).accent } else { palette(false).panel_alt })
-            .corner_radius(CornerRadius::same(10));
-        if ui.add_enabled(has_stored, st_btn).clicked() {
+        if ui.add_enabled(has_stored, pill_btn(st_lbl, st_active, has_stored)).clicked() {
             state.set_holder_smooth(holder_id, SmoothChoice::Stored);
         }
 
         // None
         let none_active = matches!(current, SmoothingMode::None);
-        let no_btn = egui::Button::new(RichText::new("None").size(11.0))
-            .fill(if none_active { palette(false).accent } else { palette(false).panel_alt })
-            .corner_radius(CornerRadius::same(10));
-        if ui.add(no_btn).clicked() {
+        if ui.add(pill_btn("None".into(), none_active, true)).clicked() {
             state.set_holder_smooth(holder_id, SmoothChoice::None);
         }
     });
@@ -657,20 +665,28 @@ fn segmented_smoothing(
         if n > 0 {
             let mut sn = n as i64;
             ui.horizontal(|ui| {
-                if ui.button("−").clicked() && sn > 1 {
+                let minus_btn = egui::Button::new(RichText::new("−").size(13.0).color(pal.text))
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border_strong))
+                    .min_size(vec2(28.0, 26.0));
+                if ui.add(minus_btn).clicked() && sn > 1 {
                     sn -= 2;
                     if sn < 1 { sn = 1; }
                     if sn % 2 == 0 { sn += 1; }
                     state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(sn.max(1) as usize));
                 }
                 ui.add(egui::DragValue::new(&mut sn).range(1..=51));
-                if ui.button("+").clicked() && sn < 51 {
+                let plus_btn = egui::Button::new(RichText::new("+").size(13.0).color(pal.text))
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border_strong))
+                    .min_size(vec2(28.0, 26.0));
+                if ui.add(plus_btn).clicked() && sn < 51 {
                     sn += 2;
                     if sn > 51 { sn = 51; }
                     if sn % 2 == 0 { sn += 1; }
                     state.set_holder_smooth(holder_id, SmoothChoice::RunningMean(sn.max(1) as usize));
                 }
-                ui.label(RichText::new("points").color(palette(false).text_dim).size(11.0));
+                ui.label(RichText::new("points").color(pal.text_dim).size(11.5));
             });
         }
     }
@@ -679,7 +695,7 @@ fn segmented_smoothing(
     let noise = tx_core::holder::noise_sigma(&rows.iter().map(|r| r.csusc).collect::<Vec<f32>>());
     if noise > 5.0 && !matches!(current, SmoothingMode::Smooth(_)) {
         ui.colored_label(
-            palette(false).warn_fg,
+            pal.warn_fg,
             format!("High noise σ = {:.1} — smoothing recommended.", noise),
         );
     }
@@ -695,10 +711,10 @@ fn notes_card(
     state: &mut TxState,
     run_id: &str,
     run: &RunItem,
-    _pal: &ThemePalette,
+    pal: &ThemePalette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
-    let pal2 = palette(false);
+    let notes_key = tidy::notes_path(&run.dir).to_lowercase();
 
     egui::Frame::group(ui.style())
         .inner_margin(Margin::same(8))
@@ -713,12 +729,12 @@ fn notes_card(
                     run.stem.clone()
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(tag).color(pal2.text_dim).size(11.0));
+                    ui.label(RichText::new(tag).color(pal.text_dim).size(11.0));
                 });
             });
 
             // Foreign-notes amber banner
-            if let Some(entry) = state.notes_map.get(&run_id.to_lowercase()) {
+            if let Some(entry) = state.notes_map.get(&notes_key) {
                 if entry.foreign {
                     notice_card(ui, "warn", RichText::new(format!(
                         "{} already exists and is not a TX Studio notes file — left unchanged.",
@@ -740,19 +756,24 @@ fn notes_card(
             }
 
             // ── Pill-shaped NOTE_TAGS buttons ────────────────────
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let current_tags: Vec<&str> = parse_note_items(&current_text);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                 for tag in NOTE_TAGS {
                     let is_on = current_tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                    let (fill, fg, border) = if is_on {
+                        (pal.accent, pal.accent_text, pal.accent)
+                    } else {
+                        (pal.surface, pal.text, pal.border_strong)
+                    };
                     let btn = egui::Button::new(
-                        RichText::new(*tag)
-                            .color(if is_on { pal2.accent_text } else { pal2.text })
-                            .size(11.0),
+                        RichText::new(*tag).color(fg).size(11.5),
                     )
-                    .fill(if is_on { pal2.accent } else { pal2.panel_alt })
-                    .corner_radius(CornerRadius::same(10))
-                    .small();
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(vec2(0.0, 24.0));
 
                     if ui.add(btn).clicked() {
                         let rid = run_id.to_string();
@@ -765,7 +786,7 @@ fn notes_card(
             let marks = state.marks_for(run_id);
             if !marks.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Linked points").color(pal2.text_muted).size(11.0));
+                ui.label(RichText::new("Linked points").color(pal.text_muted).size(11.0));
                 for m in &marks {
                     ui.horizontal(|ui| {
                         let label = if let Some(t) = m.t {
@@ -784,23 +805,33 @@ fn notes_card(
             }
 
             // ── Link point button ────────────────────────────────
-            if ui.button("Link point").clicked() {
+            ui.add_space(6.0);
+            let link_btn = egui::Button::new(RichText::new("Link point").size(12.0).color(pal.text))
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.border_strong))
+                .min_size(vec2(0.0, 26.0));
+            if ui.add(link_btn).clicked() {
                 action = InspectorAction::StartLink(run_id.to_string());
             }
 
             // Help line + notes file link
             ui.add_space(4.0);
-            let help_text = "Shown after the name in the sidebar (Alt + hover: one item per line) · saved to ";
-            if let Some(entry) = state.notes_map.get(&run_id.to_lowercase()) {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(help_text).color(pal2.text_dim).size(10.0));
+            let help_prefix = "Shown after the name in the sidebar (Alt + hover: one item per line) · ";
+            if let Some(entry) = state.notes_map.get(&notes_key) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{help_prefix}saved to")).color(pal.text_dim).size(10.5));
                     let fname = tidy::basename(&entry.path.display().to_string());
                     if ui.link(fname).clicked() {
                         action = InspectorAction::OpenFolder(entry.path.clone());
                     }
                 });
             } else {
-                ui.label(RichText::new(help_text.trim_end()).color(pal2.text_dim).size(10.0));
+                let target_name = tidy::basename(&tidy::notes_path(&run.dir));
+                ui.label(
+                    RichText::new(format!("{help_prefix}saves to {target_name}"))
+                        .color(pal.text_dim)
+                        .size(10.5),
+                );
             }
         })
         .inner;
@@ -1270,7 +1301,11 @@ fn run_info_card(
                 }
             }
 
-            if ui.button("Open folder").clicked() {
+            let folder_btn = egui::Button::new(RichText::new("Open folder").size(12.0).color(pal.text))
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.border_strong))
+                .min_size(vec2(0.0, 26.0));
+            if ui.add(folder_btn).clicked() {
                 action = InspectorAction::OpenFolder(PathBuf::from(&run.dir));
             }
 
@@ -1334,7 +1369,13 @@ fn export_card(
 
             // Export Selected
             let label_sel = format!("Export Selected (n={})", run_ids.len());
-            if ui.button(RichText::new(label_sel).strong()).clicked() {
+            let sel_btn = egui::Button::new(
+                RichText::new(label_sel).size(12.0).strong().color(pal.accent_text),
+            )
+            .fill(pal.accent)
+            .stroke(Stroke::new(1.0, pal.accent))
+            .min_size(vec2(0.0, 26.0));
+            if ui.add(sel_btn).clicked() {
                 let needs_confirm = targets.iter().any(|t| t.exists());
                 if needs_confirm {
                     action = InspectorAction::ConfirmOverwrite {
@@ -1351,7 +1392,15 @@ fn export_card(
 
             // Export All
             let all_ids: Vec<String> = state.sample_runs().iter().map(|r| r.id.clone()).collect();
-            if ui.button(format!("Export All (n={})", all_ids.len())).clicked() {
+            let all_btn = egui::Button::new(
+                RichText::new(format!("Export All (n={})", all_ids.len()))
+                    .size(12.0)
+                    .color(pal.text),
+            )
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0, pal.border_strong))
+            .min_size(vec2(0.0, 26.0));
+            if ui.add(all_btn).clicked() {
                 action = InspectorAction::ExportRuns {
                     run_ids: all_ids,
                     confirmed: true,

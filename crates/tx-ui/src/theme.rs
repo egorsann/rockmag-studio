@@ -182,25 +182,30 @@ pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
         v.override_text_color  = Some(p.text);
 
         // --- widgets ---------------------------------------------------------
+        v.widgets.noninteractive.weak_bg_fill  = p.surface;
         v.widgets.noninteractive.bg_fill       = p.surface;
         v.widgets.noninteractive.bg_stroke     = Stroke::new(1.0, p.border);
         v.widgets.noninteractive.fg_stroke     = Stroke::new(1.0, p.text_muted);
 
+        v.widgets.inactive.weak_bg_fill        = p.surface;
         v.widgets.inactive.bg_fill             = p.surface;
         v.widgets.inactive.bg_stroke           = Stroke::new(1.0, p.border_strong);
-        v.widgets.inactive.fg_stroke           = Stroke::new(1.0, p.text_muted);
+        v.widgets.inactive.fg_stroke           = Stroke::new(1.0, p.text);
         v.widgets.inactive.corner_radius       = CornerRadius::same(6);
 
+        v.widgets.hovered.weak_bg_fill         = p.panel_alt;
         v.widgets.hovered.bg_fill              = p.panel_alt;
         v.widgets.hovered.bg_stroke            = Stroke::new(1.0, p.accent);
         v.widgets.hovered.fg_stroke            = Stroke::new(1.0, p.text);
         v.widgets.hovered.corner_radius        = CornerRadius::same(6);
 
+        v.widgets.active.weak_bg_fill          = p.accent;
         v.widgets.active.bg_fill               = p.accent;
         v.widgets.active.bg_stroke             = Stroke::new(1.0, p.accent);
         v.widgets.active.fg_stroke             = Stroke::new(1.0, p.accent_text);
         v.widgets.active.corner_radius         = CornerRadius::same(6);
 
+        v.widgets.open.weak_bg_fill            = p.accent;
         v.widgets.open.bg_fill                 = p.accent;
         v.widgets.open.fg_stroke               = Stroke::new(1.0, p.accent_text);
 
@@ -221,10 +226,11 @@ pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
         };
 
         // --- spacing ---------------------------------------------------------
-        s.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        s.spacing.item_spacing = egui::vec2(7.0, 5.0);
         s.spacing.window_margin = Margin::same(16);
         s.spacing.menu_margin   = Margin::same(8);
-        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.button_padding = egui::vec2(9.0, 4.0);
+        s.spacing.interact_size = egui::vec2(32.0, 26.0);
 
         // --- fonts -----------------------------------------------------------
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));

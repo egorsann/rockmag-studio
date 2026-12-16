@@ -411,7 +411,8 @@ fn test_sidebar_expansion_selection_shortcuts_and_holder_card() {
     );
     assert!(
         (rig.app.state.settings.sidebar_width - sw_before).abs() < 1e-3,
-        "sidebar comment preview must not expand sidebar width"
+        "sidebar comment preview must not expand sidebar width: before={sw_before}, after={}",
+        rig.app.state.settings.sidebar_width
     );
 
     let _ = b2h1; // referenced implicitly through the range assertion above
@@ -465,7 +466,7 @@ fn test_plot_zoom_markers_outphase_hover_alt_and_bounds() {
     collect_text_rects_helper(&out_idle, "Mag", &mut mag_hits);
     let mag_rect = mag_hits
         .into_iter()
-        .find(|r| r.center().y < 230.0 && r.center().x > 340.0)
+        .find(|r| r.center().y < 255.0 && r.center().x > 340.0)
         .expect("Mag transition pill rendered above plot");
     let out_mag = rig.frame(vec![Event::PointerMoved(mag_rect.center())]);
     let mut hover_vlines = 0usize;
@@ -587,7 +588,7 @@ fn test_plot_zoom_markers_outphase_hover_alt_and_bounds() {
     collect_text_rects(&out_both.shapes, "Points", &mut pts_hits);
     let pts_lbl = pts_hits
         .into_iter()
-        .find(|r| r.center().y < 165.0)
+        .find(|r| r.center().y < 190.0)
         .expect("Points chip rendered in toolbar");
     rig.click(pts_lbl.center(), Modifiers::NONE);
     assert!(rig.app.state.settings.show_markers, "Points chip toggles show_markers");
@@ -668,4 +669,77 @@ fn test_toolbar_views_chips_and_expanded_holder_controls() {
     assert!(rig.app.state.corr_card_open, "holder card expands");
     let exp = rig.frame(Vec::new());
     assert!(rig.find_text(&exp, "Stored").is_some(), "expanded holder card shows smoothing controls");
+}
+
+#[test]
+fn test_inspector_button_contrast_and_heights() {
+    fn luma(c: egui::Color32) -> f32 {
+        (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+    }
+    let mut rig = Rig::new();
+    let out0 = rig.frame(Vec::new());
+    let mut hits: Vec<Rect> = Vec::new();
+    collect_text_rects_helper(&out0, "SYN26AA001-1H1", &mut hits);
+    let h1_rect = hits.into_iter().find(|r| r.max.x < 480.0).unwrap();
+    rig.click(h1_rect.center(), Modifiers::NONE);
+    let check_buttons = |rig: &mut Rig, theme: tx_ui::ThemeMode, needles: &[&str]| {
+        rig.app.state.settings.theme = theme.clone();
+        let out = rig.frame_at(Vec2::new(1480.0, 1250.0), Vec::new());
+
+        let mut text_samples: Vec<(String, Rect, egui::Color32)> = Vec::new();
+        let mut rect_fills: Vec<(Rect, egui::Color32)> = Vec::new();
+        walk_shapes(&out.shapes, &mut |s| match s {
+            Shape::Rect(r) if r.fill.a() > 200 && r.rect.width() >= 20.0 && r.rect.height() >= 14.0 => {
+                rect_fills.push((r.rect, r.fill));
+            }
+            Shape::Text(t) => {
+                let txt = t.galley.job.text.clone();
+                if t.galley.rows.first().is_some() {
+                    let sec_col = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|sec| sec.format.color)
+                        .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                        .unwrap_or(t.fallback_color);
+                    let fg = t.override_text_color.unwrap_or(sec_col);
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    text_samples.push((txt, r, fg));
+                }
+            }
+            _ => {}
+        });
+
+        for needle in needles {
+            let (txt, tr, fg) = text_samples
+                .iter()
+                .filter(|(_, r, _)| r.min.x > 1000.0)
+                .find(|(t, _, _)| t == needle || t.starts_with(needle))
+                .unwrap_or_else(|| panic!("inspector button '{needle}' missing under {theme:?}"));
+            let (bg_rect, bg_fill) = rect_fills
+                .iter()
+                .filter(|(br, _)| br.contains(tr.center()) && br.height() <= 60.0 && br.width() <= 340.0)
+                .min_by(|(a, _), (b, _)| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+                .unwrap_or_else(|| panic!("no button background rect for '{txt}' under {theme:?}"));
+
+            assert!(
+                bg_rect.height() >= 22.0,
+                "button '{txt}' under {theme:?} too short for comfortable click: {:.1}px",
+                bg_rect.height()
+            );
+            let dl = (luma(*fg) - luma(*bg_fill)).abs();
+            assert!(
+                dl >= 0.22,
+                "button '{txt}' under {theme:?} has illegible contrast: fg={fg:?}, bg={bg_fill:?}, dl={dl:.2}",
+            );
+        }
+    };
+
+    for theme in [tx_ui::ThemeMode::Dark, tx_ui::ThemeMode::Light] {
+        rig.app.state.corr_card_open = false;
+        check_buttons(&mut rig, theme.clone(), &["magnetite", "Link point", "Open folder", "Export Selected", "Export All"]);
+        rig.app.state.corr_card_open = true;
+        check_buttons(&mut rig, theme, &["Running mean", "From file", "None"]);
+    }
 }
