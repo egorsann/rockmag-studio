@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Once;
 
 use arm_curve_ui::ArmCurveApp;
-use egui::{Context, FullOutput, Pos2, RawInput, Rect, Shape, Vec2};
+use egui::{Context, Event, FullOutput, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
 
 static CFG_INIT: Once = Once::new();
 
@@ -129,4 +129,69 @@ S01       AD200    0.900 0.180 0.060  -3   0   0   0  90   0   0   0  90\n";
         "last opened .jr6 should persist and appear in left filetree after restart"
     );
     assert!(texts2.iter().any(|(t, _)| t == "S01"));
+
+    // Scroll-wheel zoom steps gently per notch and Escape resets to full auto-bounds.
+    let init_bounds = reloaded.plot_state.bounds.expect("initial plot bounds computed");
+    let init_x_span = init_bounds.x_max - init_bounds.x_min;
+    let plot_center = Pos2::new(720.0, 340.0);
+    let mut t = 1.0;
+    fn step(ctx: &Context, app: &mut ArmCurveApp, t: &mut f64, events: Vec<Event>) {
+        *t += 0.02;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 900.0))),
+            time: Some(*t),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.apply_tab_style(ui.ctx());
+            egui::CentralPanel::default().show(ui, |ui| app.ui_tab(ui));
+        });
+        out.textures_delta.clear();
+    }
+    step(&ctx2, &mut reloaded, &mut t, vec![Event::PointerMoved(plot_center)]);
+    step(
+        &ctx2,
+        &mut reloaded,
+        &mut t,
+        vec![
+            Event::PointerMoved(plot_center),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..12 {
+        step(&ctx2, &mut reloaded, &mut t, Vec::new());
+    }
+    let after_wheel = reloaded.plot_state.bounds.expect("bounds after scroll zoom");
+    let span_ratio = (after_wheel.x_max - after_wheel.x_min) / init_x_span;
+    assert!(
+        (0.75..0.98).contains(&span_ratio),
+        "scroll zoom per tick should be gentle (span_ratio={span_ratio:.3})"
+    );
+
+    step(
+        &ctx2,
+        &mut reloaded,
+        &mut t,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let after_esc = reloaded.plot_state.bounds.expect("bounds after Esc reset");
+    assert!(
+        ((after_esc.x_max - after_esc.x_min) - init_x_span).abs() < 1e-6
+            && (after_esc.y_max - init_bounds.y_max).abs() < 1e-6,
+        "Esc must reset plot back to full auto-bounds (init={init_bounds:?}, esc={after_esc:?})"
+    );
 }
