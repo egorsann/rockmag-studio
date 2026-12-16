@@ -996,7 +996,12 @@ impl App {
                         Ok(rows) => {
                             let an = arm_core::aniso::anisotropy_specimens(&rows);
                             let non_an: Vec<_> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
-                            if !an.is_empty() && (non_an.is_empty() || self.mode == Mode::Aniso) {
+                            let non_an_specs = arm_core::jr6::make_specimens(&non_an, &self.prefs.sym);
+                            if !an.is_empty()
+                                && (non_an_specs.is_empty()
+                                    || self.mode == Mode::Aniso
+                                    || an.len() >= non_an_specs.len())
+                            {
                                 self.prefs.aniso_files = vec![p.clone()];
                                 let p_snap = self.prefs.clone();
                                 self.aniso.load(vec![p.clone()], &p_snap);
@@ -1005,7 +1010,7 @@ impl App {
                                 self.prefs_saved = self.prefs.clone();
                                 return;
                             }
-                            Ok(arm_core::jr6::make_specimens(&non_an, &self.prefs.sym))
+                            Ok(non_an_specs)
                         }
                     }
                 }

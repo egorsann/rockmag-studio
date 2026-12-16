@@ -168,7 +168,9 @@ impl Aniso {
             errs.push("No remanence anisotropy run was found: a specimen needs at least 6 magnetizing directions named with Rema6 labels (U1..U18, P1..P15, A1..A12, B1..B6, C1..C6, D1..D3), and its remanences have to follow those directions.".into());
         }
         if !skipped.is_empty() {
-            errs.push(format!("Specimens that are not anisotropy runs were left out (open them with File > Open):\n{}", skipped.join("\n")));
+            if tensors.is_empty() {
+                errs.push(format!("Specimens that are not anisotropy runs were left out (open them with File > Open):\n{}", skipped.join("\n")));
+            }
         }
         let labels = tensors
             .iter()
@@ -202,6 +204,9 @@ impl Aniso {
                 aniso::AmsFind::None => format!("{}: no AMS file found; choose one with Open AMS", fname(f)),
             };
             self.notes.push(note);
+        }
+        if !skipped.is_empty() && !tensors.is_empty() {
+            self.notes.push(format!("Skipped non-anisotropy: {}", skipped.join("; ")));
         }
         self.tensors = tensors;
         self.src = src;

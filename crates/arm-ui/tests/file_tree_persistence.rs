@@ -77,7 +77,7 @@ SPEC01    AD10      0.80  0.40  0.15  -3   0   0   0  90   0   0   0  90\n\
 SPEC01    AD20      0.50  0.25  0.10  -3   0   0   0  90   0   0   0  90\n";
     fs::write(&demag_jr6, demag_content).unwrap();
 
-    // Valid 6-position Rema6 AIRM JR6 file (U1..U6 direction labels)
+    // Valid 6-position Rema6 AIRM JR6 file (U1..U6 direction labels) plus one stray specimen line B28
     let aniso_jr6 = sub_aniso.join("sample_airm.jr6");
     let aniso_content = "\
 SPEC_A    U1       1.00  0.10  0.10  -3   0   0   0  90   0   0   0  90\n\
@@ -85,7 +85,8 @@ SPEC_A    U2      -1.00 -0.10 -0.10  -3   0   0   0  90   0   0   0  90\n\
 SPEC_A    U3       0.10  1.20  0.10  -3   0   0   0  90   0   0   0  90\n\
 SPEC_A    U4      -0.10 -1.20 -0.10  -3   0   0   0  90   0   0   0  90\n\
 SPEC_A    U5       0.10  0.10  0.80  -3   0   0   0  90   0   0   0  90\n\
-SPEC_A    U6      -0.10 -0.10 -0.80  -3   0   0   0  90   0   0   0  90\n";
+SPEC_A    U6      -0.10 -0.10 -0.80  -3   0   0   0  90   0   0   0  90\n\
+B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     fs::write(&aniso_jr6, aniso_content).unwrap();
 
     let ctx = Context::default();
@@ -105,9 +106,19 @@ SPEC_A    U6      -0.10 -0.10 -0.80  -3   0   0   0  90   0   0   0  90\n";
         texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 350.0),
         "Open Folder button missing in ARM tree"
     );
+    let dir_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("demag_sub") && r.max.x < 350.0)
+        .expect("demag_sub folder rendered")
+        .1;
+    let file_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0)
+        .expect("nested demag .jr6 rendered")
+        .1;
     assert!(
-        texts.iter().any(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0),
-        "nested demag .jr6 should be auto-expanded and shown when folder is opened"
+        file_rect.min.x > dir_rect.min.x + 8.0,
+        "child file must be left-indented strictly inside parent folder: dir={dir_rect:?}, file={file_rect:?}"
     );
     assert!(
         texts.iter().any(|(t, r)| t.contains("sample_airm.jr6") && r.max.x < 350.0),
@@ -140,9 +151,14 @@ SPEC_A    U6      -0.10 -0.10 -0.80  -3   0   0   0  90   0   0   0  90\n";
         "reloaded file must appear in left filetree"
     );
 
-    // 3. Select anisotropy .jr6 -> tree stays visible in Mode::Aniso & persists across restart.
+    // 3. Select anisotropy .jr6 -> tree stays visible in Mode::Aniso, no modal for stray B28, & persists across restart.
     app_reloaded.select_file_path(aniso_jr6.clone());
     assert_eq!(app_reloaded.mode, Mode::Aniso);
+    assert!(
+        app_reloaded.aniso.msg.is_none(),
+        "skipped stray non-anisotropy specimen must NOT pop up a blocking modal: {:?}",
+        app_reloaded.aniso.msg
+    );
     let out_aniso = render_once(&ctx2, &mut app_reloaded);
     let mut texts_aniso = Vec::new();
     collect_texts(&out_aniso.shapes, &mut texts_aniso);

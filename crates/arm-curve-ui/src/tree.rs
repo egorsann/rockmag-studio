@@ -14,7 +14,14 @@ pub struct TreeNode {
     pub files: Vec<PathBuf>,
 }
 
+/// File extensions listed in the ARM Curve left filetree bar (.jr6 only; companion .txt is loaded automatically).
 pub fn is_curve_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jr6"))
+}
+
+pub fn is_openable_file(p: &Path) -> bool {
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     ext == "jr6" || ext == "txt"
 }
@@ -112,6 +119,42 @@ pub fn collect_first_jr6(node: &TreeNode) -> Option<PathBuf> {
     node.files.first().cloned()
 }
 
+fn draw_row_left(
+    ui: &mut egui::Ui,
+    indent: f32,
+    selected: bool,
+    label: RichText,
+    tooltip: &str,
+) -> egui::Response {
+    let w = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+    let bg = if selected {
+        ui.visuals().selection.bg_fill
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if bg != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 3.0, bg);
+    }
+    let inner = rect.shrink2(Vec2::new(4.0, 2.0));
+    if inner.width() > indent + 8.0 {
+        let row_rect = egui::Rect::from_min_max(
+            egui::pos2(inner.min.x + indent, inner.min.y),
+            inner.max,
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.add(egui::Label::new(label).truncate().selectable(false));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
 fn draw_node(
     node: &TreeNode,
     depth: usize,
@@ -121,30 +164,22 @@ fn draw_node(
     open_file: &mut Option<PathBuf>,
     enter_dir: &mut Option<PathBuf>,
 ) {
-    let indent = depth as f32 * 12.0;
+    let indent = depth as f32 * 14.0;
     for d in &node.dirs {
         let is_open = expanded.contains(&d.path);
         let arrow = if is_open { "▾" } else { "▸" };
-        ui.horizontal(|ui| {
-            if indent > 0.0 {
-                ui.add_space(indent);
+        let lbl = RichText::new(format!("{arrow} \u{1f4c1} {}", d.name)).weak();
+        let tip = d.path.display().to_string();
+        let resp = draw_row_left(ui, indent, false, lbl, &tip);
+        if resp.double_clicked() {
+            *enter_dir = Some(d.path.clone());
+        } else if resp.clicked() {
+            if is_open {
+                expanded.remove(&d.path);
+            } else {
+                expanded.insert(d.path.clone());
             }
-            let lbl = RichText::new(format!("{arrow} \u{1f4c1} {}", d.name)).weak();
-            let resp = ui.add(
-                egui::Button::selectable(false, lbl)
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
-            );
-            if resp.double_clicked() {
-                *enter_dir = Some(d.path.clone());
-            } else if resp.clicked() {
-                if is_open {
-                    expanded.remove(&d.path);
-                } else {
-                    expanded.insert(d.path.clone());
-                }
-            }
-        });
+        }
         if is_open {
             draw_node(d, depth + 1, active_file, expanded, ui, open_file, enter_dir);
         }
@@ -153,22 +188,10 @@ fn draw_node(
         let sel = active_file.map_or(false, |af| af == f);
         let lbl = RichText::new(format!("\u{1f9f2} {}", file_name(f))).monospace();
         let lbl = if sel { lbl.strong() } else { lbl };
-        ui.horizontal(|ui| {
-            if indent > 0.0 {
-                ui.add_space(indent);
-            }
-            if ui
-                .add(
-                    egui::Button::selectable(sel, lbl)
-                        .wrap_mode(egui::TextWrapMode::Truncate)
-                        .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
-                )
-                .on_hover_text(f.display().to_string())
-                .clicked()
-            {
-                *open_file = Some(f.clone());
-            }
-        });
+        let tip = f.display().to_string();
+        if draw_row_left(ui, indent, sel, lbl, &tip).clicked() {
+            *open_file = Some(f.clone());
+        }
     }
 }
 
@@ -267,7 +290,7 @@ pub fn draw_file_tree(app: &mut ArmCurveApp, ui: &mut egui::Ui) {
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 if let Some(ref tree) = tree_opt {
                     if tree.dirs.is_empty() && tree.files.is_empty() {
-                        ui.label(RichText::new("No folders or .jr6 / .txt files here").weak().small());
+                        ui.label(RichText::new("No folders or .jr6 files here").weak().small());
                     } else {
                         draw_node(
                             tree,
@@ -336,15 +359,17 @@ mod tests {
     }
 
     #[test]
-    fn scan_tree_prefers_jr6_before_txt() {
-        let root = temp_root("prio");
+    fn scan_tree_skips_txt_and_lists_only_jr6() {
+        let root = temp_root("only_jr6");
         let f_txt = root.join("alpha.txt");
-        let f_jr6 = root.join("zeta.jr6");
+        let f_jr6_b = root.join("beta.jr6");
+        let f_jr6_a = root.join("alpha.jr6");
         fs::write(&f_txt, "txt").unwrap();
-        fs::write(&f_jr6, "jr6").unwrap();
+        fs::write(&f_jr6_b, "jr6").unwrap();
+        fs::write(&f_jr6_a, "jr6").unwrap();
 
         let mut expanded = HashSet::new();
         let tree = scan_tree(&root, &mut expanded, true);
-        assert_eq!(tree.files, vec![f_jr6, f_txt]);
+        assert_eq!(tree.files, vec![f_jr6_a, f_jr6_b]);
     }
 }

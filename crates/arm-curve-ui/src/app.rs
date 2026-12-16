@@ -698,7 +698,7 @@ impl ArmCurveApp {
         });
         if let Some(dir) = dropped_paths.iter().find(|p| p.is_dir()) {
             self.open_folder(dir.clone());
-        } else if let Some(first) = dropped_paths.into_iter().find(|p| crate::tree::is_curve_file(p)) {
+        } else if let Some(first) = dropped_paths.into_iter().find(|p| crate::tree::is_openable_file(p)) {
             self.open_file(&first);
         }
 

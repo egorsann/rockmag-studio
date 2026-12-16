@@ -94,6 +94,43 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn draw_row_left(
+    ui: &mut egui::Ui,
+    indent: f32,
+    selected: bool,
+    label: RichText,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let w = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+    let bg = if selected {
+        ui.visuals().selection.bg_fill
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if bg != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 3.0, bg);
+    }
+    let inner = rect.shrink2(Vec2::new(4.0, 2.0));
+    if inner.width() > indent + 8.0 {
+        let row_rect = egui::Rect::from_min_max(Pos2::new(inner.min.x + indent, inner.min.y), inner.max);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.add(egui::Label::new(label).truncate().selectable(false));
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
 fn draw_dir_node(
     node: &DirNode,
     depth: usize,
@@ -103,30 +140,21 @@ fn draw_dir_node(
     pick_file: &mut Option<PathBuf>,
     enter_dir: &mut Option<PathBuf>,
 ) {
-    let indent = depth as f32 * 12.0;
+    let indent = depth as f32 * 14.0;
     for d in &node.dirs {
         let is_open = expanded.contains(&d.path);
         let arrow = if is_open { "▾" } else { "▸" };
-        ui.horizontal(|ui| {
-            if indent > 0.0 {
-                ui.add_space(indent);
+        let lbl = RichText::new(format!("{arrow} \u{1f4c1} {}", d.name)).weak();
+        let resp = draw_row_left(ui, indent, false, lbl, Some(&d.path.display().to_string()));
+        if resp.double_clicked() {
+            *enter_dir = Some(d.path.clone());
+        } else if resp.clicked() {
+            if is_open {
+                expanded.remove(&d.path);
+            } else {
+                expanded.insert(d.path.clone());
             }
-            let lbl = RichText::new(format!("{arrow} \u{1f4c1} {}", d.name)).weak();
-            let resp = ui.add(
-                egui::Button::selectable(false, lbl)
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
-            );
-            if resp.double_clicked() {
-                *enter_dir = Some(d.path.clone());
-            } else if resp.clicked() {
-                if is_open {
-                    expanded.remove(&d.path);
-                } else {
-                    expanded.insert(d.path.clone());
-                }
-            }
-        });
+        }
         if is_open {
             draw_dir_node(d, depth + 1, active_file, expanded, ui, pick_file, enter_dir);
         }
@@ -135,22 +163,10 @@ fn draw_dir_node(
         let sel = active_file.map_or(false, |af| af == f);
         let t = RichText::new(format!("\u{1f9f2} {}  (n={})", file_name(f), count)).monospace();
         let t = if sel { t.color(ui.visuals().strong_text_color()) } else { t };
-        ui.horizontal(|ui| {
-            if indent > 0.0 {
-                ui.add_space(indent);
-            }
-            if ui
-                .add(
-                    egui::Button::selectable(sel, t)
-                        .wrap_mode(egui::TextWrapMode::Truncate)
-                        .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
-                )
-                .on_hover_text(f.display().to_string())
-                .clicked()
-            {
-                *pick_file = Some(f.clone());
-            }
-        });
+        let resp = draw_row_left(ui, indent, sel, t, Some(&f.display().to_string()));
+        if resp.clicked() {
+            *pick_file = Some(f.clone());
+        }
     }
 }
 

@@ -67,12 +67,14 @@ fn arm_curve_left_file_tree_opens_folders_and_persists_last_file() {
     let sub = root.join("batch_jr6");
     fs::create_dir_all(&sub).unwrap();
     let jr6 = sub.join("curve_sample.jr6");
+    let companion_txt = sub.join("curve_sample.txt");
     let jr6_content = "\
 S01       NRM      0.010 0.005 0.002  -3   0   0   0  90   0   0   0  90\n\
 S01       AD10     0.200 0.050 0.020  -3   0   0   0  90   0   0   0  90\n\
 S01       AD50     0.600 0.120 0.040  -3   0   0   0  90   0   0   0  90\n\
 S01       AD200    0.900 0.180 0.060  -3   0   0   0  90   0   0   0  90\n";
     fs::write(&jr6, jr6_content).unwrap();
+    fs::write(&companion_txt, "companion txt ignored by file tree\n").unwrap();
 
     // Passing a folder directly to new_embedded opens the folder tree and loads the nested JR6 file.
     let ctx = Context::default();
@@ -91,9 +93,23 @@ S01       AD200    0.900 0.180 0.060  -3   0   0   0  90   0   0   0  90\n";
         texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 300.0),
         "Open Folder button missing in ARM Curve tree"
     );
+    let dir_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("batch_jr6") && r.max.x < 300.0)
+        .expect("batch_jr6 folder rendered in ARM Curve")
+        .1;
+    let file_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("curve_sample.jr6") && r.max.x < 300.0)
+        .expect("nested .jr6 file must appear in left filetree when folder is opened")
+        .1;
     assert!(
-        texts.iter().any(|(t, r)| t.contains("curve_sample.jr6") && r.max.x < 300.0),
-        "nested .jr6 file must appear in left filetree when folder is opened"
+        file_rect.min.x > dir_rect.min.x + 8.0,
+        "child .jr6 must be left-indented strictly inside parent folder: dir={dir_rect:?}, file={file_rect:?}"
+    );
+    assert!(
+        !texts.iter().any(|(t, r)| t.contains("curve_sample.txt") && r.max.x < 300.0),
+        ".txt files must NOT clutter the left filetree bar"
     );
     assert!(
         texts.iter().any(|(t, _)| t == "S01"),
