@@ -375,3 +375,72 @@ pub fn read_file(path: &std::path::Path) -> Result<Specimen, ParseError> {
 pub fn write_file(path: &std::path::Path, sp: &Specimen) -> std::io::Result<()> {
     std::fs::write(path, encode_text(&write(sp)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo;
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("arm_core_rs3_test_{}_{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The demo writer emits a real .rs3 of the first AF specimen; whatever it writes must survive
+    /// parse -> write unchanged, because six UI modules read and rewrite these files over user data.
+    #[test]
+    fn demo_specimen_file_round_trips() {
+        let dir = tmp("round_trip");
+        demo::write_all(&dir).unwrap();
+        let path = dir.join("demo_specimen.rs3");
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        let sp = read_file(&path).unwrap();
+        assert_eq!(sp.header.name, "DEMO1A");
+        assert!(!sp.records.is_empty());
+        assert_eq!(sp.n_demag() + sp.n_analyses(), sp.records.len());
+
+        // the writer is canonical: parsing what it wrote and writing again reproduces the file byte for byte
+        let again = write(&sp);
+        assert_eq!(again, original, "write(parse(file)) must equal the file");
+        assert_eq!(write(&sp), again, "the writer must be deterministic");
+    }
+
+    #[test]
+    fn decode_and_encode_cover_cp1252() {
+        // valid UTF-8 passes through untouched
+        assert_eq!(decode_text("°C".as_bytes()), "°C");
+        // Remasoft writes the degree sign as the single byte 0xB0, which is not valid UTF-8
+        assert_eq!(decode_text(&[0xB0]), "°");
+        // 0x96 in cp1252 is the en dash; decoding must use the table, and encoding must invert it
+        assert_eq!(decode_text(&[0x96]), "–");
+        assert_eq!(encode_text("–"), vec![0x96]);
+        // 0x80 is the euro sign; characters outside cp1252 degrade to '?' instead of failing
+        assert_eq!(decode_text(&[0x80]), "€");
+        assert_eq!(encode_text("€"), vec![0x80]);
+    }
+
+    #[test]
+    fn parse_rejects_foreign_text() {
+        assert!(parse("").is_err());
+        assert!(parse("one\ntwo").is_err(), "fewer than three lines");
+        assert!(parse("nope\nnope\nnope\n").is_err(), "first line must start with Name");
+    }
+
+    #[test]
+    fn guess_demag_from_units() {
+        assert_eq!(guess_demag("mT", &[]), DemagType::Af);
+        assert_eq!(guess_demag("Oe", &[]), DemagType::Af);
+        assert_eq!(guess_demag("°C", &[]), DemagType::Thermal);
+        assert_eq!(guess_demag("", &[]), DemagType::Unknown, "no unit and no steps: unknown");
+    }
+
+    #[test]
+    fn comma_decimals_parse() {
+        assert_eq!(num("3,5"), Some(3.5), "Remasoft files may use a comma as decimal separator");
+        assert_eq!(num(" 12 "), Some(12.0));
+        assert_eq!(num(""), None);
+        assert_eq!(num("abc"), None);
+    }
+}

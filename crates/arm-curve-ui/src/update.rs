@@ -89,6 +89,7 @@ pub fn exe_path() -> Option<PathBuf> {
     EXE.get().cloned()
 }
 
+#[allow(dead_code)] // Used by the standalone binary target
 pub fn clean_leftovers() {
     if let Some(exe) = exe_path() {
         let _ = std::fs::remove_file(old_path(&exe));

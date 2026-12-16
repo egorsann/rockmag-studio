@@ -56,11 +56,36 @@ impl StudioTab {
     }
 }
 
+/// The sheet bar's Theme menu choice. None means "nobody has picked a global theme yet": every tab then
+/// behaves exactly as it did before the Theme menu existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalTheme {
+    Light,
+    Dark,
+}
+
+impl GlobalTheme {
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+    pub fn token(self) -> &'static str {
+        if self.is_dark() { "dark" } else { "light" }
+    }
+    pub fn from_token(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub active_tab: StudioTab,
     pub update_check: bool,
     pub win: Option<[f32; 2]>,
+    pub theme: Option<GlobalTheme>,
 }
 
 impl Default for Prefs {
@@ -69,6 +94,7 @@ impl Default for Prefs {
             active_tab: StudioTab::Ams,
             update_check: true,
             win: None,
+            theme: None,
         }
     }
 }
@@ -109,6 +135,7 @@ impl Prefs {
                     }
                 }
                 "update_check" => p.update_check = v.trim() == "1" || v.trim() == "true",
+                "theme" => p.theme = GlobalTheme::from_token(v),
                 "win" => {
                     let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                     if n.len() == 2 && n[0] > 500.0 && n[1] > 350.0 {
@@ -125,6 +152,9 @@ impl Prefs {
         let mut t = String::new();
         t += &format!("active_tab={}\n", self.active_tab.token());
         t += &format!("update_check={}\n", if self.update_check { "1" } else { "0" });
+        if let Some(th) = self.theme {
+            t += &format!("theme={}\n", th.token());
+        }
         if let Some(w) = self.win {
             t += &format!("win={} {}\n", w[0], w[1]);
         }

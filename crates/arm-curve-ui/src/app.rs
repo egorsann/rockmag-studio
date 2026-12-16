@@ -115,7 +115,25 @@ impl ArmCurveApp {
     }
 
     pub fn apply_tab_style(&self, ctx: &Context) {
-        apply_dark_style(ctx);
+        if self.prefs.dark {
+            apply_dark_style(ctx);
+        } else {
+            apply_light_style(ctx);
+        }
+    }
+
+    /// Global theme from the shell's Theme menu: flip, persist and re-style. This tab had no light mode at
+    /// all before it; `dark=true` is still the default, so nothing changes unless someone asks for Light.
+    pub fn set_global_theme(&mut self, ctx: &Context, dark: bool) {
+        if self.prefs.dark != dark {
+            self.prefs.dark = dark;
+            self.prefs.save();
+        }
+        if dark {
+            apply_dark_style(ctx);
+        } else {
+            apply_light_style(ctx);
+        }
     }
 
     pub fn save_on_exit(&mut self) {
@@ -126,6 +144,15 @@ impl ArmCurveApp {
         self.prefs.save();
     }
 
+    /// A file or folder the shell routed here because it was dropped on another tab.
+    pub fn open_dropped(&mut self, p: PathBuf) {
+        if p.is_dir() {
+            self.open_folder(p);
+        } else if crate::tree::is_openable_file(&p) {
+            self.open_file(&p);
+        }
+    }
+
     fn create(
         ctx: &Context,
         initial_file: Option<PathBuf>,
@@ -133,7 +160,11 @@ impl ArmCurveApp {
         embedded: bool,
     ) -> Self {
         if !embedded {
-            apply_dark_style(ctx);
+            if prefs.dark {
+                apply_dark_style(ctx);
+            } else {
+                apply_light_style(ctx);
+            }
         }
 
         let home_dl = std::env::var_os("HOME")
@@ -737,8 +768,9 @@ impl ArmCurveApp {
 
     fn update_indicator(&mut self, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let green = Color32::from_rgb(54, 160, 90);
-            let amber = Color32::from_rgb(214, 150, 40);
+            let pal = ui_palette(ui);
+            let green = pal.good;
+            let amber = pal.warn;
             match self.up.state.clone() {
                 UpState::Idle => {
                     if ui
@@ -785,7 +817,7 @@ impl ArmCurveApp {
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(Color32::from_rgb(47, 111, 222));
+                    .fill(pal.btn_primary);
                     if ui
                         .add(b)
                         .on_hover_text(format!(
@@ -910,7 +942,7 @@ impl ArmCurveApp {
                                     egui::Button::new(
                                         RichText::new("Install").strong().color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(47, 111, 222)),
+                                    .fill(ui_palette(ui).btn_primary),
                                 )
                                 .clicked();
                             later = ui.button("Later").clicked();
@@ -942,7 +974,7 @@ impl ArmCurveApp {
                                     egui::Button::new(
                                         RichText::new("Restart now").strong().color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(54, 160, 90)),
+                                    .fill(ui_palette(ui).good),
                                 )
                                 .clicked();
                             later = ui.button("Later").clicked();
@@ -952,7 +984,7 @@ impl ArmCurveApp {
                         ui.label(
                             RichText::new("The update was not installed.")
                                 .strong()
-                                .color(Color32::from_rgb(214, 90, 90)),
+                                .color(ui_palette(ui).bad),
                         );
                         ui.label(e);
                         ui.label(RichText::new("This program is unchanged and works as before.").weak());
@@ -984,7 +1016,7 @@ impl ArmCurveApp {
                         ui.label(
                             RichText::new("Could not check for updates.")
                                 .strong()
-                                .color(Color32::from_rgb(214, 150, 40)),
+                                .color(ui_palette(ui).warn),
                         );
                         ui.label(e);
                         ui.horizontal(|ui| {
@@ -1041,7 +1073,7 @@ impl ArmCurveApp {
                         "Important note: Linearity rollover and AC saturation are volume-independent \
                          (normalized shapes & ratios are identical for 15 mm cubes and 10 cm³ standards).",
                     )
-                    .color(Color32::from_rgb(203, 213, 225)),
+                    .color(ui.visuals().weak_text_color()),
                 );
                 ui.add_space(6.0);
                 ui.hyperlink_to(
@@ -1156,9 +1188,28 @@ impl ArmCurveApp {
                         self.about_open = true;
                     }
                 });
-                if let Some(err) = self.error_banner.clone() {
+                ui.menu_button("(i)", |ui| {
+                    ui.label("RockMag Studio \u{2014} ARM Curve tab shortcuts:");
                     ui.separator();
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), format!("⚠ {err}"));
+                    for (key, desc) in &[
+                        ("Ctrl+O", "Open .jr6 / .txt \u{2026}"),
+                        ("Ctrl+R", "Reload current file"),
+                        ("Ctrl+E", "Export CSV \u{2026}"),
+                        ("Q / E", "Previous / next specimen"),
+                        ("Home or Esc", "Fit the plot to all data"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.strong(*key);
+                            ui.label(*desc);
+                        });
+                    }
+                    ui.separator();
+                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
+                });
+                if let Some(err) = self.error_banner.clone() {
+                    let pal = ui_palette(ui);
+                    ui.separator();
+                    ui.colored_label(pal.bad, format!("⚠ {err}"));
                     if ui.small_button("Dismiss").clicked() {
                         self.error_banner = None;
                     }
@@ -1176,8 +1227,9 @@ impl ArmCurveApp {
 
         // ---- Bottom Status Bar ----
         egui::Panel::bottom("curve_status_bar").show(ui, |ui| {
+            let pal = ui_palette(ui);
             ui.horizontal(|ui| {
-                ui.colored_label(Color32::from_rgb(156, 163, 175), &self.status_msg);
+                ui.colored_label(pal.muted, &self.status_msg);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let alt_txt = self
                         .plot_state
@@ -1185,12 +1237,12 @@ impl ArmCurveApp {
                         .as_deref()
                         .unwrap_or("Alt Cursor: hold Alt over plot");
                     ui.colored_label(
-                        Color32::from_rgb(56, 189, 248),
+                        pal.accent,
                         RichText::new(alt_txt).strong(),
                     );
                     ui.separator();
                     ui.colored_label(
-                        Color32::from_rgb(148, 163, 184),
+                        pal.muted,
                         RichText::new("Volume-independent").size(11.0),
                     )
                     .on_hover_text(
@@ -1219,7 +1271,11 @@ impl ArmCurveApp {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("file");
                             ui.colored_label(
-                                Color32::from_rgb(147, 197, 253),
+                                if ui.ctx().global_style().visuals.dark_mode {
+                                    Color32::from_rgb(147, 197, 253)
+                                } else {
+                                    Color32::from_rgb(30, 64, 175)
+                                },
                                 RichText::new(fname).strong(),
                             );
                             let mut meta = format!("{} specimen(s)", ds.specimens.len());
@@ -1229,12 +1285,16 @@ impl ArmCurveApp {
                                 meta.push_str(&format!(" • + {tname} (Prec/Sub-spins)"));
                             }
                             ui.colored_label(
-                                Color32::from_rgb(156, 163, 175),
+                                ui_palette(ui).muted,
                                 RichText::new(meta).size(11.0),
                             );
                         } else {
                             ui.colored_label(
-                                Color32::from_rgb(147, 197, 253),
+                                if ui.ctx().global_style().visuals.dark_mode {
+                                    Color32::from_rgb(147, 197, 253)
+                                } else {
+                                    Color32::from_rgb(30, 64, 175)
+                                },
                                 "No file loaded (drop .jr6 or .txt here)",
                             );
                         }
@@ -1243,7 +1303,7 @@ impl ArmCurveApp {
                             let open_btn = egui::Button::new(
                                 RichText::new("Open...").color(Color32::WHITE).strong(),
                             )
-                            .fill(Color32::from_rgb(29, 78, 216));
+                            .fill(ui_palette(ui).btn_primary);
                             if ui.add(open_btn).clicked() {
                                 self.choose_and_open_file();
                             }
@@ -1592,10 +1652,11 @@ impl ArmCurveApp {
                             }
                         });
 
+                        let pal = ui_palette(ui);
                         let vscale = self.volume_scale();
                         if self.vol_corr_enabled {
                             ui.colored_label(
-                                Color32::from_rgb(52, 211, 153),
+                                pal.good,
                                 RichText::new(format!(
                                     "Factor: ×{vscale:.4} ({:.3} / {:.3} cm³)",
                                     self.vol_assumed, self.vol_actual
@@ -1604,12 +1665,12 @@ impl ArmCurveApp {
                             );
                         } else {
                             ui.colored_label(
-                                Color32::from_rgb(156, 163, 175),
+                                pal.muted,
                                 RichText::new("Factor: ×1.0000 (raw file values)").size(11.0),
                             );
                         }
                         ui.colored_label(
-                            Color32::from_rgb(148, 163, 184),
+                            pal.muted,
                             RichText::new("Curves are volume-independent (only |M| scales).").size(10.5),
                         );
 
@@ -1665,7 +1726,7 @@ impl ArmCurveApp {
                         if let Some(ds) = self.dataset.as_ref() {
                             if !ds.x_source_note.is_empty() {
                                 ui.colored_label(
-                                    Color32::from_rgb(251, 191, 36),
+                                    ui_palette(ui).warn,
                                     RichText::new(&ds.x_source_note).size(11.0),
                                 );
                             }
@@ -1726,7 +1787,7 @@ impl ArmCurveApp {
                                 && self.plot_state.y_metric != YMetric::VectorDeltaM
                             {
                                 ui.colored_label(
-                                    Color32::from_rgb(251, 191, 36),
+                                    ui_palette(ui).warn,
                                     "Tip: Step 0 has noticeable residual M₀; try Target Axis Mz or Vector ΔM / Subtract Step 0.",
                                 );
                             }
@@ -1754,7 +1815,7 @@ impl ArmCurveApp {
                                     .copied()
                                 {
                                     ui.colored_label(
-                                        Color32::from_rgb(147, 197, 253),
+                                        ui_palette(ui).info,
                                         RichText::new(format!(
                                             "Conservative ACmax across {} checked specimen(s): ≥ {} {xunit} (governed by {max_name}).",
                                             sats.len(),
@@ -1784,7 +1845,7 @@ impl ArmCurveApp {
                                     .copied()
                                 {
                                     ui.colored_label(
-                                        Color32::from_rgb(147, 197, 253),
+                                        ui_palette(ui).info,
                                         RichText::new(format!(
                                             "Conservative wipe field across {} checked specimen(s): ≥ {} {xunit} (governed by {max_name}).",
                                             wipes.len(),
@@ -1816,7 +1877,7 @@ impl ArmCurveApp {
                                     .copied()
                                 {
                                     ui.colored_label(
-                                        Color32::from_rgb(147, 197, 253),
+                                        ui_palette(ui).info,
                                         RichText::new(format!(
                                             "Conservative suite limit across {} checked specimen(s): ≤ {} {xunit} (governed by {min_name}).",
                                             limits.len(),
@@ -1981,12 +2042,13 @@ impl ArmCurveApp {
                                             .striped(true)
                                             .spacing([6.0, 4.0])
                                             .show(ui, |ui| {
+                                                let pal = ui_palette(ui);
                                                 for h in [
                                                     "#", "Field", "Tag", "|M|", "Norm", "Mz",
                                                     "dY/dX", "Dev%", "Prec",
                                                 ] {
                                                     ui.colored_label(
-                                                        Color32::from_rgb(156, 163, 175),
+                                                        pal.muted,
                                                         RichText::new(h).strong().size(11.0),
                                                     );
                                                 }
@@ -2083,12 +2145,12 @@ impl ArmCurveApp {
                                                                     .is_none_or(|li| row <= li)
                                                             });
                                                         if in_lin {
-                                                            Color32::from_rgb(52, 211, 153)
+                                                            ui_palette(ui).good
                                                         } else {
-                                                            Color32::from_rgb(248, 113, 113)
+                                                            ui_palette(ui).bad
                                                         }
                                                     } else {
-                                                        Color32::from_rgb(229, 231, 235)
+                                                        ui_palette(ui).text
                                                     };
                                                     ui.colored_label(
                                                         dev_col,
@@ -2153,7 +2215,7 @@ impl ArmCurveApp {
                 }
                 ui.add_space(6.0);
                 ui.colored_label(
-                    Color32::from_rgb(156, 163, 175),
+                    ui_palette(ui).muted,
                     RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click / Esc: Reset • Alt: X Cursor")
                         .size(11.0),
                 );
@@ -2175,16 +2237,59 @@ impl ArmCurveApp {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UiPalette {
+    good: Color32,
+    warn: Color32,
+    bad: Color32,
+    accent: Color32,
+    info: Color32,
+    muted: Color32,
+    text: Color32,
+    btn_primary: Color32,
+}
+
+fn ui_palette(ui: &Ui) -> UiPalette {
+    if ui.ctx().global_style().visuals.dark_mode {
+        UiPalette {
+            good: Color32::from_rgb(52, 211, 153),
+            warn: Color32::from_rgb(251, 191, 36),
+            bad: Color32::from_rgb(248, 113, 113),
+            accent: Color32::from_rgb(56, 189, 248),
+            info: Color32::from_rgb(147, 197, 253),
+            muted: Color32::from_rgb(156, 163, 175),
+            text: Color32::from_rgb(229, 231, 235),
+            btn_primary: Color32::from_rgb(29, 78, 216),
+        }
+    } else {
+        UiPalette {
+            good: Color32::from_rgb(21, 128, 61),
+            warn: Color32::from_rgb(180, 83, 9),
+            bad: Color32::from_rgb(185, 28, 28),
+            accent: Color32::from_rgb(3, 105, 161),
+            info: Color32::from_rgb(30, 64, 175),
+            muted: Color32::from_rgb(71, 85, 105),
+            text: Color32::from_rgb(15, 23, 42),
+            btn_primary: Color32::from_rgb(37, 99, 235),
+        }
+    }
+}
+
 fn group_frame(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
+    // Card chrome follows the active egui theme; dark values unchanged from before light mode existed.
+    let dark = ui.ctx().global_style().visuals.dark_mode;
     egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(25, 29, 36))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(43, 49, 60)))
+        .fill(if dark { Color32::from_rgb(25, 29, 36) } else { Color32::from_rgb(248, 250, 252) })
+        .stroke(Stroke::new(
+            1.0,
+            if dark { Color32::from_rgb(43, 49, 60) } else { Color32::from_rgb(203, 213, 225) },
+        ))
         .corner_radius(6.0)
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.colored_label(
-                Color32::from_rgb(147, 197, 253),
+                if dark { Color32::from_rgb(147, 197, 253) } else { Color32::from_rgb(30, 64, 175) },
                 RichText::new(title).strong().size(12.0),
             );
             ui.add_space(4.0);
@@ -2208,5 +2313,16 @@ fn apply_dark_style(ctx: &Context) {
     visuals.widgets.active.bg_fill = Color32::from_rgb(29, 78, 216);
     visuals.selection.bg_fill = Color32::from_rgb(30, 58, 95);
     visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
+    ctx.set_visuals(visuals);
+}
+
+/// Light counterpart of apply_dark_style: keeps the egui light base and only steers the accents to the
+/// same blue the AMS and TX tabs use in light mode.
+fn apply_light_style(ctx: &Context) {
+    let mut visuals = egui::Visuals::light();
+    visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
+    visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
     ctx.set_visuals(visuals);
 }

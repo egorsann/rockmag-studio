@@ -937,6 +937,16 @@ impl App {
         apply_style(ctx, self.dark);
     }
 
+    /// Global theme from the shell's Theme menu: flip the flag, persist it in state.txt and re-style at once.
+    /// The tab's own View > Light/Dark item keeps working exactly as before.
+    pub fn set_global_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.dark != dark {
+            self.dark = dark;
+            self.save_state();
+        }
+        apply_style(ctx, dark);
+    }
+
     pub fn set_render_info(&mut self, frame: &mut eframe::Frame) {
         if self.wgpu_rs.is_none() {
             self.wgpu_rs = frame.wgpu_render_state().cloned();
@@ -959,6 +969,15 @@ impl App {
 
     pub fn has_unsaved(&self) -> bool {
         self.unsaved_count() > 0
+    }
+
+    /// A file or folder the shell routed here because it was dropped on another tab.
+    pub fn open_dropped(&mut self, ctx: &egui::Context, p: PathBuf) {
+        if p.is_dir() {
+            self.begin_scan(ctx, p);
+        } else {
+            self.open_path(p);
+        }
     }
 
     /// The program without a window (the self-test builds it the same way).
@@ -3078,6 +3097,34 @@ impl App {
                     self.update_indicator(ui);
                 }
             });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("(i)", |ui| {
+                        ui.label("RockMag Studio \u{2014} AMS tab shortcuts:");
+                        ui.separator();
+                        for (key, desc) in &[
+                            ("Ctrl+Shift+P", "Command palette \u{2014} every action, searchable"),
+                            ("Ctrl+O", "Open data file(s)"),
+                            ("Ctrl+Shift+O", "Open folder of specimens"),
+                            ("Ctrl+P / Ctrl+N", "Open previous / next data file"),
+                            ("Ctrl+B", "Show or hide the file browser"),
+                            ("F1 / F2", "Edit data / data table"),
+                            ("F3 / F4", "In-phase / out-of-phase AMS (W switches)"),
+                            ("Q / E", "Previous / next specimen"),
+                            ("Ctrl+S", "Save active records as"),
+                            ("Ctrl+E", "Export data file (CSV)"),
+                            ("Ctrl+C / Ctrl+F", "Copy graphics to clipboard / save graphics to file"),
+                            ("Shift+Ctrl+B", "Show or hide the GIS sidebar"),
+                            ("Shift+Ctrl+Space", "Pop a pane into its own window"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.strong(*key);
+                                ui.label(*desc);
+                            });
+                        }
+                        ui.separator();
+                        ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
+                    });
+                });
         });
 
         // ------------------------------------------------------------- toolbar

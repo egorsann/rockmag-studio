@@ -9,7 +9,7 @@ use ams_ui::AmsApp;
 use arm_curve_ui::ArmCurveApp;
 use arm_ui::ArmApp;
 use eframe::egui;
-use prefs::{Prefs, StudioTab};
+use prefs::{GlobalTheme, Prefs, StudioTab};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tx_ui::TxApp;
@@ -35,6 +35,10 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
         if has_ext(&["rmg", "rsy"]) {
             return StudioTab::ArmCurve;
         }
+        // a folder of specimens (.ams, or an Anisoft 4.2 .ran) belongs to the AMS tab, not to ARM behind it
+        if has_ext(&["ams", "ran"]) {
+            return StudioTab::Ams;
+        }
         return StudioTab::Arm;
     }
     match path
@@ -43,11 +47,75 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("ams") => StudioTab::Ams,
+        Some("ams") | Some("ran") => StudioTab::Ams,
         Some("cur" | "clw") => StudioTab::Tx,
         Some("rmg" | "rsy") => StudioTab::ArmCurve,
         _ => StudioTab::Arm,
     }
+}
+
+/// The tab a single dropped file belongs to when its extension names one unambiguously. Folders are not routed from
+/// here: the tabs in front know more about what a folder may hold (a GIS project, an empty folder, ...).
+fn route_for_file(path: &std::path::Path) -> Option<StudioTab> {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ams") | Some("ran") => Some(StudioTab::Ams),
+        Some("cur") | Some("clw") => Some(StudioTab::Tx),
+        Some("rmg") | Some("rsy") => Some(StudioTab::ArmCurve),
+        Some("jr6") | Some("jra") | Some("rs3") => Some(StudioTab::Arm),
+        _ => None,
+    }
+}
+
+fn is_gis_ext(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|x| x.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("qgs" | "qgz" | "aprx" | "gpkg" | "shp" | "geojson" | "kml" | "kmz")
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StartupArgs {
+    paths: Vec<PathBuf>,
+    tab: Option<StudioTab>,
+    shot: Option<PathBuf>,
+    theme: Option<GlobalTheme>,
+}
+
+fn parse_startup_args(args: &[String]) -> StartupArgs {
+    let mut paths = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(a.as_str(), "--tab" | "--shot" | "--theme") {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            paths.push(PathBuf::from(a));
+        }
+        i += 1;
+    }
+    let tab = args
+        .windows(2)
+        .find(|w| w[0] == "--tab")
+        .and_then(|w| StudioTab::from_token(&w[1]));
+    let shot = args
+        .windows(2)
+        .find(|w| w[0] == "--shot")
+        .map(|w| PathBuf::from(&w[1]));
+    let theme = args
+        .windows(2)
+        .find(|w| w[0] == "--theme")
+        .and_then(|w| GlobalTheme::from_token(&w[1]));
+    StartupArgs { paths, tab, shot, theme }
 }
 
 struct RockMagStudio {
@@ -57,21 +125,41 @@ struct RockMagStudio {
     curve: Option<ArmCurveApp>,
     tx: Option<TxApp>,
     updater: Updater,
-    close_pending: bool,
+    close_prompt: Option<String>,
     close_confirmed: bool,
-    startup_path: Option<PathBuf>,
+    startup_paths: Vec<PathBuf>,
     startup_target: Option<StudioTab>,
     about_open: bool,
+    frames: u32,
+    shot_path: Option<PathBuf>,
     last_crash: Option<String>,
+    drop_notice: Option<(String, std::time::Instant)>,
     ams_render_init: bool,
 }
 
 impl RockMagStudio {
-    fn new(cc: &eframe::CreationContext<'_>, startup_path: Option<PathBuf>, tab_arg: Option<StudioTab>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup_paths: Vec<PathBuf>,
+        tab_arg: Option<StudioTab>,
+        theme_arg: Option<GlobalTheme>,
+        shot_path: Option<PathBuf>,
+    ) -> Self {
         cc.egui_ctx
             .add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+        Self::build(&cc.egui_ctx, startup_paths, tab_arg, theme_arg, shot_path)
+    }
+
+    /// Everything except the font provider, so headless tests can build the window on a plain [`egui::Context`].
+    fn build(
+        ctx: &egui::Context,
+        startup_paths: Vec<PathBuf>,
+        tab_arg: Option<StudioTab>,
+        theme_arg: Option<GlobalTheme>,
+        shot_path: Option<PathBuf>,
+    ) -> Self {
         let prefs = Prefs::load();
-        let startup_target = tab_arg.or_else(|| startup_path.as_deref().map(tab_from_path));
+        let startup_target = tab_arg.or_else(|| startup_paths.first().map(|p| tab_from_path(p)));
         let tab = startup_target.unwrap_or(prefs.active_tab);
 
         let mut s = Self {
@@ -81,23 +169,34 @@ impl RockMagStudio {
             curve: None,
             tx: None,
             updater: Updater::default(),
-            close_pending: false,
+            close_prompt: None,
             close_confirmed: false,
-            startup_path,
+            startup_paths,
             startup_target,
             about_open: false,
-            last_crash: crash::take_last(),
+            last_crash: crash::take_unread(),
+            drop_notice: None,
             ams_render_init: false,
+            frames: 0,
+            shot_path,
         };
 
+        if let Some(th) = theme_arg {
+            s.prefs.theme = Some(th);
+        }
         s.prefs.active_tab = tab;
-        s.init_tab(&cc.egui_ctx, tab);
-        if tab_arg.is_some() || startup_target.is_some() {
+        // The window title names the tab in front, so several RockMag Studio windows stay tellable apart.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "RockMag Studio \u{2014} {}",
+            tab.label()
+        )));
+        s.init_tab(ctx, tab);
+        if tab_arg.is_some() || startup_target.is_some() || theme_arg.is_some() {
             s.prefs.save();
         }
 
         if std::env::var_os("ROCKMAG_STUDIO_NO_UPDATE_CHECK").is_none() && s.prefs.update_check {
-            s.updater.check(&cc.egui_ctx, false);
+            s.updater.check(ctx, false);
         }
 
         s
@@ -105,9 +204,17 @@ impl RockMagStudio {
 
     fn startup_for(&self, tab: StudioTab) -> Option<PathBuf> {
         if self.startup_target == Some(tab) {
-            self.startup_path.clone()
+            self.startup_paths.first().cloned()
         } else {
             None
+        }
+    }
+
+    fn startup_paths_for(&self, tab: StudioTab) -> Vec<PathBuf> {
+        if self.startup_target == Some(tab) {
+            self.startup_paths.clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -117,6 +224,11 @@ impl RockMagStudio {
                 if self.ams.is_none() {
                     let app = AmsApp::new_embedded(ctx, self.startup_for(StudioTab::Ams));
                     self.ams = Some(app);
+                    if let Some(th) = self.prefs.theme {
+                        if let Some(a) = self.ams.as_mut() {
+                            a.set_global_theme(ctx, th.is_dark());
+                        }
+                    }
                 }
                 if let Some(a) = &self.ams {
                     a.apply_tab_style(ctx);
@@ -124,9 +236,14 @@ impl RockMagStudio {
             }
             StudioTab::Arm => {
                 if self.arm.is_none() {
-                    let path = self.startup_for(StudioTab::Arm).into_iter().collect();
-                    let app = ArmApp::new_embedded(ctx, path);
+                    let paths = self.startup_paths_for(StudioTab::Arm);
+                    let app = ArmApp::new_embedded(ctx, paths);
                     self.arm = Some(app);
+                    if let Some(th) = self.prefs.theme {
+                        if let Some(a) = self.arm.as_mut() {
+                            a.set_global_theme(ctx, th.is_dark());
+                        }
+                    }
                 }
                 if let Some(a) = &self.arm {
                     a.apply_tab_style(ctx);
@@ -136,6 +253,11 @@ impl RockMagStudio {
                 if self.curve.is_none() {
                     let app = ArmCurveApp::new_embedded(ctx, self.startup_for(StudioTab::ArmCurve));
                     self.curve = Some(app);
+                    if let Some(th) = self.prefs.theme {
+                        if let Some(c) = self.curve.as_mut() {
+                            c.set_global_theme(ctx, th.is_dark());
+                        }
+                    }
                 }
                 if let Some(a) = &self.curve {
                     a.apply_tab_style(ctx);
@@ -145,6 +267,11 @@ impl RockMagStudio {
                 if self.tx.is_none() {
                     let app = TxApp::new_embedded(ctx, self.startup_for(StudioTab::Tx));
                     self.tx = Some(app);
+                    if let Some(th) = self.prefs.theme {
+                        if let Some(t) = self.tx.as_mut() {
+                            t.set_global_theme(ctx, th.is_dark());
+                        }
+                    }
                 }
                 if let Some(a) = &self.tx {
                     a.apply_tab_style(ctx);
@@ -157,33 +284,179 @@ impl RockMagStudio {
         self.prefs.active_tab = tab;
         self.prefs.save();
         self.init_tab(ctx, tab);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "RockMag Studio \u{2014} {}",
+            tab.label()
+        )));
+    }
+
+    /// A file dropped on the window belongs to one tab; when another tab is in front it is routed there and opened
+    /// instead of being ignored. Everything else (folders, unknown types, drops for the tab already in front) stays
+    /// with that tab, which handles its own drops with all its extra knowledge.
+    fn route_dropped_files(&mut self, ctx: &egui::Context) {
+        let drops: Vec<PathBuf> = ctx
+            .input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+        if drops.is_empty() {
+            return;
+        }
+        let mut routed: Vec<PathBuf> = vec![];
+        let mut unsupported: Option<String> = None;
+        for p in &drops {
+            let Some(target) = route_for_file(p).filter(|_| p.exists()) else {
+                if p.exists()
+                    && !p.is_dir()
+                    && !(self.prefs.active_tab == StudioTab::Ams && is_gis_ext(p))
+                {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    unsupported = Some(format!("Unsupported file type: {name}"));
+                }
+                continue;
+            };
+            if target == self.prefs.active_tab {
+                continue; // the tab in front handles its own drops
+            }
+            routed.push(p.clone());
+            if self.prefs.active_tab != target {
+                self.switch_tab(ctx, target);
+            }
+            match target {
+                StudioTab::Ams => {
+                    if let Some(a) = self.ams.as_mut() {
+                        a.open_dropped(ctx, p.clone());
+                    }
+                }
+                StudioTab::Arm => {
+                    if let Some(a) = self.arm.as_mut() {
+                        a.open_paths(vec![p.clone()]);
+                    }
+                }
+                StudioTab::ArmCurve => {
+                    if let Some(a) = self.curve.as_mut() {
+                        a.open_dropped(p.clone());
+                    }
+                }
+                StudioTab::Tx => {
+                    if let Some(a) = self.tx.as_mut() {
+                        a.open_dropped(p.clone());
+                    }
+                }
+            }
+        }
+        if !routed.is_empty() {
+            self.drop_notice = None;
+            ctx.input_mut(|i| {
+                i.raw
+                    .dropped_files
+                    .retain(|f| !routed.contains(&f.path().to_path_buf()))
+            });
+        } else if let Some(msg) = unsupported {
+            self.drop_notice = Some((msg, std::time::Instant::now() + std::time::Duration::from_secs(4)));
+        }
     }
 }
 
 impl eframe::App for RockMagStudio {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
         if !self.ams_render_init {
             if let Some(ref mut a) = self.ams {
                 a.set_render_info(frame);
                 self.ams_render_init = true;
             }
         }
+        self.frame_body(ui, Some(frame));
+    }
 
-        // Ctrl+1..4 sheet switching shortcuts
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
-            self.switch_tab(&ctx, StudioTab::Ams);
+    fn on_exit(&mut self) {
+        self.prefs.save();
+        if let Some(ref mut a) = self.ams {
+            a.save_on_exit();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
-            self.switch_tab(&ctx, StudioTab::Arm);
+        if let Some(ref mut a) = self.arm {
+            a.save_on_exit();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
-            self.switch_tab(&ctx, StudioTab::ArmCurve);
+        if let Some(ref mut a) = self.curve {
+            a.save_on_exit();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
-            self.switch_tab(&ctx, StudioTab::Tx);
+        if let Some(ref mut a) = self.tx {
+            a.save_on_exit();
         }
+        if self.updater.restart_on_exit {
+            update::spawn_new();
+        }
+    }
+}
+
+impl RockMagStudio {
+    /// One frame of the whole window. `frame` is `None` in headless tests, which then simply get no GPU summary.
+    /// The Theme menu action: remember the choice and push it into every tab that exists now. Tabs created
+    /// later pick it up in init_tab; each tab's own toggle keeps working for single-tab changes.
+    fn apply_global_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        self.prefs.theme = Some(if dark { GlobalTheme::Dark } else { GlobalTheme::Light });
+        self.prefs.save();
+        if let Some(a) = self.ams.as_mut() {
+            a.set_global_theme(ctx, dark);
+        }
+        if let Some(r) = self.arm.as_mut() {
+            r.set_global_theme(ctx, dark);
+        }
+        if let Some(c) = self.curve.as_mut() {
+            c.set_global_theme(ctx, dark);
+        }
+        if let Some(t) = self.tx.as_mut() {
+            t.set_global_theme(ctx, dark);
+        }
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui, frame: Option<&mut eframe::Frame>) {
+        let ctx = ui.ctx().clone();
+
+        // --shot <file.png>: after a few settled frames, write the window picture out and close.
+        if self.shot_path.is_some() {
+            // Keep painting until the shot frame lands; an idle window may not repaint on its own.
+            ctx.request_repaint();
+        }
+        self.frames += 1;
+        if self.frames == 3 {
+            if let Some(p) = self.shot_path.take() {
+                let c = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    match save_shot_png(&p, &img) {
+                        Ok(()) => eprintln!("Wrote shot: {}", p.display()),
+                        Err(e) => eprintln!("Shot failed: {e}"),
+                    }
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+        }
+
+        // Ctrl+1..4 sheet switching shortcuts; held back while a text field has the keyboard so typing never jumps tabs
+        if !ctx.egui_wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
+                self.switch_tab(&ctx, StudioTab::Ams);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
+                self.switch_tab(&ctx, StudioTab::Arm);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
+                self.switch_tab(&ctx, StudioTab::ArmCurve);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
+                self.switch_tab(&ctx, StudioTab::Tx);
+            }
+        }
+
+        // A dropped file that belongs to another tab is routed there instead of being ignored.
+        self.route_dropped_files(&ctx);
 
         self.updater.poll();
 
@@ -195,7 +468,13 @@ impl eframe::App for RockMagStudio {
             egui::Color32::from_rgb(0xeb, 0xee, 0xf2)
         };
         let sheet_bg = visuals.panel_fill;
-        let accent = visuals.selection.stroke.color;
+        // Chrome accent: the suite's own blue in whichever theme the window is in. It used to be the front
+        // tab's selection colour, so the sheet-bar underline jumped between three blues when switching tabs.
+        let accent = if visuals.dark_mode {
+            egui::Color32::from_rgb(106, 160, 255)
+        } else {
+            egui::Color32::from_rgb(59, 130, 246)
+        };
         let muted = visuals.weak_text_color();
 
         egui::Panel::top("rockmag_sheet_bar")
@@ -257,6 +536,27 @@ impl eframe::App for RockMagStudio {
                             }
                         });
 
+                        ui.menu_button("Theme", |ui| {
+                            ui.label("Apply this theme to every tab at once:");
+                            ui.separator();
+                            if ui
+                                .button("Light")
+                                .on_hover_text("Light colours in the AMS, ARM, ARM Curve and TX tabs. The choice is remembered; tabs opened later start in it. Each tab keeps its own light/dark toggle for single-tab changes.")
+                                .clicked()
+                            {
+                                self.apply_global_theme(&ctx, false);
+                                ui.close();
+                            }
+                            if ui
+                                .button("Dark")
+                                .on_hover_text("Dark colours in every tab, remembered the same way as Light.")
+                                .clicked()
+                            {
+                                self.apply_global_theme(&ctx, true);
+                                ui.close();
+                            }
+                        });
+
                         match &self.updater.state {
                             UpdateState::Available(rel) => {
                                 if ui
@@ -275,6 +575,21 @@ impl eframe::App for RockMagStudio {
                                 );
                             }
                             _ => {}
+                        }
+
+                        if let Some((msg, expires)) = self.drop_notice.clone() {
+                            if std::time::Instant::now() >= expires {
+                                self.drop_notice = None;
+                            } else if ui
+                                .colored_label(
+                                    egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                                    msg,
+                                )
+                                .on_hover_text("Supported files: .ams, .ran, .jr6, .jra, .rs3, .rmg, .rsy, .cur, .clw (or folders). Click to dismiss.")
+                                .clicked()
+                            {
+                                self.drop_notice = None;
+                            }
                         }
 
                         if let Some(ref info) = self.last_crash {
@@ -300,8 +615,10 @@ impl eframe::App for RockMagStudio {
                 StudioTab::Ams => {
                     if let Some(ref mut a) = self.ams {
                         if !self.ams_render_init {
-                            a.set_render_info(frame);
-                            self.ams_render_init = true;
+                            if let Some(f) = frame {
+                                a.set_render_info(f);
+                                self.ams_render_init = true;
+                            }
                         }
                         a.ui_tab(ui);
                     }
@@ -417,29 +734,44 @@ impl eframe::App for RockMagStudio {
             self.about_open = open;
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            let has_unsaved = self.ams.as_ref().is_some_and(|a| a.has_unsaved());
-            if has_unsaved && !self.close_confirmed {
-                self.close_pending = true;
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            // every tab that keeps edits in memory until they are saved is asked about, not just AMS
+            let mut tabs: Vec<String> = vec![];
+            if self.ams.as_ref().is_some_and(|a| a.has_unsaved()) {
+                tabs.push("AMS".to_string());
+            }
+            if self.arm.as_ref().is_some_and(|a| a.has_unsaved()) {
+                tabs.push("ARM".to_string());
+            }
+            if !tabs.is_empty() {
+                let names = if tabs.len() == 1 {
+                    tabs[0].clone()
+                } else {
+                    format!("{} and {}", tabs[0], tabs[1])
+                };
+                self.close_prompt = Some(format!(
+                    "The {names} tab{} unsaved changes. Quit anyway?",
+                    if tabs.len() == 1 { " has" } else { "s have" }
+                ));
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
 
-        if self.close_pending {
+        if let Some(prompt) = self.close_prompt.clone() {
             egui::Window::new("Unsaved Changes")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
-                    ui.label("The AMS tab has unsaved changes. Quit anyway?");
+                    ui.label(prompt);
                     ui.horizontal(|ui| {
                         if ui.button("Quit without saving").clicked() {
-                            self.close_pending = false;
+                            self.close_prompt = None;
                             self.close_confirmed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("Cancel").clicked() {
-                            self.close_pending = false;
+                            self.close_prompt = None;
                         }
                     });
                 });
@@ -454,25 +786,22 @@ impl eframe::App for RockMagStudio {
             }
         }
     }
+}
 
-    fn on_exit(&mut self) {
-        self.prefs.save();
-        if let Some(ref mut a) = self.ams {
-            a.save_on_exit();
-        }
-        if let Some(ref mut a) = self.arm {
-            a.save_on_exit();
-        }
-        if let Some(ref mut a) = self.curve {
-            a.save_on_exit();
-        }
-        if let Some(ref mut a) = self.tx {
-            a.save_on_exit();
-        }
-        if self.updater.restart_on_exit {
-            update::spawn_new();
-        }
+/// `--shot <file.png>`: write the current window picture to a PNG file (the image crate is already a dependency).
+fn save_shot_png(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(img.pixels.len() * 4);
+    for c in &img.pixels {
+        buf.extend_from_slice(&c.to_array());
     }
+    let r = image::RgbaImage::from_raw(
+        img.width() as u32,
+        img.height() as u32,
+        buf,
+    )
+    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "image size does not match the pixels"))?;
+    r.save(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
 fn main() -> eframe::Result {
@@ -496,16 +825,12 @@ fn main() -> eframe::Result {
     crash::install();
     update::clean_leftovers();
 
-    let startup_path = args
-        .iter()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .find(|a| args.windows(2).all(|w| w[1] != **a || w[0] != "--tab"))
-        .map(PathBuf::from);
-    let tab_arg = args
-        .windows(2)
-        .find(|w| w[0] == "--tab")
-        .and_then(|w| StudioTab::from_token(&w[1]));
+    let StartupArgs {
+        paths: startup_paths,
+        tab: tab_arg,
+        shot: shot_path,
+        theme: theme_arg,
+    } = parse_startup_args(&args);
 
     let prefs = Prefs::load();
     let win_size = prefs.win.unwrap_or([1480.0, 900.0]);
@@ -515,7 +840,7 @@ fn main() -> eframe::Result {
             .with_title("RockMag Studio")
             .with_app_id("rockmag-studio")
             .with_inner_size(win_size)
-            .with_min_inner_size([900.0, 560.0])
+            .with_min_inner_size([900.0, 600.0])
             .with_icon(Arc::new(egui::IconData {
                 rgba: icon::rgba(256),
                 width: 256,
@@ -527,6 +852,341 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RockMag Studio",
         native_options,
-        Box::new(move |cc| Ok(Box::new(RockMagStudio::new(cc, startup_path.clone(), tab_arg)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RockMagStudio::new(
+                cc,
+                startup_paths.clone(),
+                tab_arg,
+                theme_arg,
+                shot_path.clone(),
+            )))
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rockmag_shell_test_{}_{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The two tests below set process-wide environment variables; this keeps them from racing each other.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Debug)]
+    struct FakeDrop(PathBuf);
+
+    impl egui::DroppedFile for FakeDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn tab_from_path_routes_files() {
+        let t = tmp_dir("files");
+        let mk = |name: &str| {
+            let p = t.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        assert_eq!(tab_from_path(&mk("a.ams")), StudioTab::Ams);
+        assert_eq!(tab_from_path(&mk("a.ran")), StudioTab::Ams);
+        assert_eq!(tab_from_path(&mk("a.cur")), StudioTab::Tx);
+        assert_eq!(tab_from_path(&mk("a.clw")), StudioTab::Tx);
+        assert_eq!(tab_from_path(&mk("a.rmg")), StudioTab::ArmCurve);
+        assert_eq!(tab_from_path(&mk("a.rsy")), StudioTab::ArmCurve);
+        assert_eq!(tab_from_path(&mk("a.jr6")), StudioTab::Arm);
+        assert_eq!(tab_from_path(&mk("notes.txt")), StudioTab::Arm);
+    }
+
+    #[test]
+    fn tab_from_path_routes_folders() {
+        let t = tmp_dir("dirs");
+        let ams = t.join("ams_only");
+        std::fs::create_dir_all(&ams).unwrap();
+        std::fs::write(ams.join("S1_use.ams"), b"x").unwrap();
+        assert_eq!(tab_from_path(&ams), StudioTab::Ams);
+
+        let both = t.join("mixed_tx_ams");
+        std::fs::create_dir_all(&both).unwrap();
+        std::fs::write(both.join("R1.cur"), b"x").unwrap();
+        std::fs::write(both.join("S1_use.ams"), b"x").unwrap();
+        assert_eq!(tab_from_path(&both), StudioTab::Tx); // TX evidence still wins, as before
+
+        let jr = t.join("jr_only");
+        std::fs::create_dir_all(&jr).unwrap();
+        std::fs::write(jr.join("demo.jr6"), b"x").unwrap();
+        assert_eq!(tab_from_path(&jr), StudioTab::Arm);
+
+        let empty = t.join("empty_dir");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(tab_from_path(&empty), StudioTab::Arm);
+    }
+
+    #[test]
+    fn route_for_drop_is_conservative() {
+        assert_eq!(route_for_file(std::path::Path::new("x/one.ams")), Some(StudioTab::Ams));
+        assert_eq!(route_for_file(std::path::Path::new("x/one.CUR")), Some(StudioTab::Tx));
+        assert_eq!(route_for_file(std::path::Path::new("x/one.rmg")), Some(StudioTab::ArmCurve));
+        assert_eq!(route_for_file(std::path::Path::new("x/one.jra")), Some(StudioTab::Arm));
+        assert_eq!(route_for_file(std::path::Path::new("x/map.qgs")), None);
+        assert_eq!(route_for_file(std::path::Path::new("x/readme.txt")), None);
+    }
+
+    #[test]
+    fn crash_marker_round_trip() {
+        let d = tmp_dir("crash");
+        let _ = std::fs::remove_file(d.join("crash.last"));
+        assert_eq!(crate::crash::take_unread_from(&d), None);
+        crate::crash::write_marker(&d, "boom (at src/main.rs:1)");
+        assert_eq!(
+            crate::crash::take_unread_from(&d).as_deref(),
+            Some("boom (at src/main.rs:1)")
+        );
+        // read once, gone after
+        assert_eq!(crate::crash::take_unread_from(&d), None);
+    }
+
+    fn headless_frame(app: &mut RockMagStudio, ctx: &egui::Context, time: f64) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1480.0, 900.0),
+            )),
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+    }
+
+    /// Headless smoke: build the whole window on a plain egui context and render frames on every tab.
+    #[test]
+    fn shell_renders_every_tab_headless() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_render"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        for (i, tab) in StudioTab::ALL.iter().enumerate() {
+            app.switch_tab(&ctx, *tab);
+            for f in 0..3 {
+                headless_frame(&mut app, &ctx, ((i * 3 + f) as f64) * 0.02);
+            }
+        }
+        assert_eq!(app.prefs.active_tab, StudioTab::Tx);
+    }
+
+    /// A dropped file whose tab is not in front is routed there and opened.
+    #[test]
+    fn prefs_round_trip_and_garbage_tolerance() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir("prefs");
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+        // a fresh directory means defaults, and load must not create anything
+        assert_eq!(Prefs::load(), Prefs::default());
+        assert!(!dir.join("rockmag-studio").exists());
+
+        // every field survives a save/load cycle, in the token form the file uses
+        let p = Prefs { active_tab: StudioTab::Tx, update_check: false, win: Some([1280.0, 800.0]), theme: None };
+        p.save();
+        assert_eq!(Prefs::load(), p);
+        let saved = std::fs::read_to_string(dir.join("rockmag-studio").join("settings.txt")).unwrap();
+        assert!(saved.contains("active_tab=tx"), "expected the token form in the file: {saved}");
+
+        // the global theme choice persists too
+        let mut p2 = Prefs::load();
+        p2.theme = Some(GlobalTheme::Dark);
+        p2.save();
+        assert_eq!(Prefs::load().theme, Some(GlobalTheme::Dark), "the remembered theme survives a reload");
+
+        // a hand-edited file with junk keeps the sane defaults instead of panicking or half-applying
+        std::fs::write(
+            dir.join("rockmag-studio").join("settings.txt"),
+            "garbage line\nactive_tab=bogus\nupdate_check=true\nwin=10 10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Prefs::load(),
+            Prefs { active_tab: StudioTab::Ams, update_check: true, win: None, theme: None },
+            "bogus tab, tiny window and junk lines must all fall back to defaults"
+        );
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[test]
+    fn dropped_file_routes_to_its_tab() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_drop"));
+        let jr6 = tmp_dir("drop").join("demo.jr6");
+        std::fs::write(&jr6, b"JR-6 dummy content\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1480.0, 900.0),
+            )),
+            time: Some(0.0),
+            focused: true,
+            dropped_files: vec![std::sync::Arc::new(FakeDrop(jr6.clone())) as egui::DroppedFileHandle],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+
+        assert_eq!(app.prefs.active_tab, StudioTab::Arm);
+        assert!(app.arm.is_some());
+    }
+
+    #[test]
+    fn parse_startup_args_collects_multiple_paths_and_flags() {
+        let args: Vec<String> = [
+            "rockmag-studio",
+            "--tab",
+            "arm",
+            "--theme",
+            "dark",
+            "a.jr6",
+            "--shot",
+            "out.png",
+            "b.rs3",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let parsed = parse_startup_args(&args);
+        assert_eq!(parsed.tab, Some(StudioTab::Arm));
+        assert_eq!(parsed.theme, Some(GlobalTheme::Dark));
+        assert_eq!(parsed.shot, Some(PathBuf::from("out.png")));
+        assert_eq!(
+            parsed.paths,
+            vec![PathBuf::from("a.jr6"), PathBuf::from("b.rs3")]
+        );
+    }
+
+    #[test]
+    fn ctrl_shortcuts_switch_tabs_and_respect_keyboard_focus() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_shortcuts"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
+
+        let key_event = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        fn step(
+            app: &mut RockMagStudio,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+            focus_text: bool,
+        ) {
+            let mut text = String::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1480.0, 900.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if focus_text {
+                    let r = ui.text_edit_singleline(&mut text);
+                    r.request_focus();
+                }
+                app.frame_body(ui, None);
+            });
+            out.textures_delta.clear();
+        }
+
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num4)], false);
+        assert_eq!(app.prefs.active_tab, StudioTab::Tx);
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num3)], false);
+        assert_eq!(app.prefs.active_tab, StudioTab::ArmCurve);
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num2)], false);
+        assert_eq!(app.prefs.active_tab, StudioTab::Arm);
+
+        // Give a text input focus first, then send Ctrl+1: it must NOT switch tabs while editing text.
+        step(&mut app, &ctx, vec![], true);
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num1)], true);
+        assert_eq!(app.prefs.active_tab, StudioTab::Arm);
+    }
+
+    #[test]
+    fn apply_global_theme_updates_all_tabs_and_persists() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        let cfg = tmp_dir("cfg_theme");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        for tab in StudioTab::ALL {
+            app.switch_tab(&ctx, tab);
+        }
+        assert!(app.ams.is_some() && app.arm.is_some() && app.curve.is_some() && app.tx.is_some());
+
+        app.apply_global_theme(&ctx, true);
+        assert_eq!(app.prefs.theme, Some(GlobalTheme::Dark));
+        assert!(ctx.global_style().visuals.dark_mode);
+        assert_eq!(Prefs::load().theme, Some(GlobalTheme::Dark));
+
+        app.apply_global_theme(&ctx, false);
+        assert_eq!(app.prefs.theme, Some(GlobalTheme::Light));
+        assert!(!ctx.global_style().visuals.dark_mode);
+        assert_eq!(Prefs::load().theme, Some(GlobalTheme::Light));
+    }
+
+    #[test]
+    fn unsupported_dropped_file_sets_drop_notice() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_bad_drop"));
+        let bad = tmp_dir("bad_drop").join("notes.pdf");
+        std::fs::write(&bad, b"%PDF-1.4\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1480.0, 900.0),
+            )),
+            time: Some(0.0),
+            focused: true,
+            dropped_files: vec![std::sync::Arc::new(FakeDrop(bad)) as egui::DroppedFileHandle],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
+        assert!(
+            app.drop_notice
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("notes.pdf")),
+            "expected drop notice naming the unsupported file"
+        );
+    }
 }

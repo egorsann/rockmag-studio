@@ -663,15 +663,40 @@ pub fn render_plot(
     state.bounds = Some(bounds);
 
     let painter = ui.painter_at(full_rect);
-    painter.rect_filled(full_rect, 0.0, Color32::from_rgb(20, 23, 28));
-    painter.rect_filled(main_rect, 0.0, Color32::from_rgb(24, 28, 35));
+    // Canvas chrome follows the active egui theme. The dark values are byte-identical to what this file
+    // used before light mode existed; the light values keep the same hues lifted onto white.
+    let dark = painter.ctx().global_style().visuals.dark_mode;
+    painter.rect_filled(
+        full_rect,
+        0.0,
+        if dark { Color32::from_rgb(20, 23, 28) } else { Color32::from_rgb(246, 248, 251) },
+    );
+    painter.rect_filled(
+        main_rect,
+        0.0,
+        if dark { Color32::from_rgb(24, 28, 35) } else { Color32::from_rgb(255, 255, 255) },
+    );
     if let Some(sr) = sub_rect {
-        painter.rect_filled(sr, 0.0, Color32::from_rgb(24, 28, 35));
+        painter.rect_filled(
+            sr,
+            0.0,
+            if dark { Color32::from_rgb(24, 28, 35) } else { Color32::from_rgb(255, 255, 255) },
+        );
     }
 
-    let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(38, 44, 54, 200));
-    let border_stroke = Stroke::new(1.0, Color32::from_rgb(50, 57, 70));
-    let tick_col = Color32::from_rgb(203, 213, 225);
+    let grid_stroke = Stroke::new(
+        1.0,
+        if dark {
+            Color32::from_rgba_unmultiplied(38, 44, 54, 200)
+        } else {
+            Color32::from_rgba_unmultiplied(148, 163, 184, 110)
+        },
+    );
+    let border_stroke = Stroke::new(
+        1.0,
+        if dark { Color32::from_rgb(50, 57, 70) } else { Color32::from_rgb(148, 163, 184) },
+    );
+    let tick_col = if dark { Color32::from_rgb(203, 213, 225) } else { Color32::from_rgb(51, 65, 85) };
     let tick_font = FontId::proportional(11.0);
 
     let raw_xmin = inverse_scale(bounds.x_min, x_mode);
@@ -1220,7 +1245,7 @@ pub fn render_plot(
         Align2::LEFT_TOP,
         state.y_metric.label(),
         FontId::proportional(11.0),
-        Color32::from_rgb(147, 197, 253),
+        if dark { Color32::from_rgb(147, 197, 253) } else { Color32::from_rgb(30, 64, 175) },
     );
     if let Some(sr) = sub_rect {
         let sub_title = match state.sub_mode {
@@ -1233,7 +1258,7 @@ pub fn render_plot(
             Align2::LEFT_TOP,
             sub_title,
             FontId::proportional(10.5),
-            Color32::from_rgb(148, 163, 184),
+            if dark { Color32::from_rgb(148, 163, 184) } else { Color32::from_rgb(71, 85, 105) },
         );
     }
 
@@ -1241,15 +1266,27 @@ pub fn render_plot(
     let (badge_fg, badge_bg) = match state.x_unit {
         XUnit::MicroTesla => (
             Color32::from_rgb(56, 189, 248),
-            Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+            if dark {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+            },
         ),
         XUnit::MilliTesla => (
             Color32::from_rgb(245, 158, 11),
-            Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+            if dark {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+            },
         ),
         XUnit::Step => (
             Color32::from_rgb(167, 139, 250),
-            Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+            if dark {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+            },
         ),
     };
     let badge_font = FontId::proportional(11.5);
@@ -1272,11 +1309,22 @@ pub fn render_plot(
             Pos2::new(main_rect.left() + 10.0, main_rect.top() + 10.0),
             Vec2::new(leg_w, leg_h),
         );
-        painter.rect_filled(leg_rect, 5.0, Color32::from_rgba_unmultiplied(18, 21, 26, 215));
+        painter.rect_filled(
+            leg_rect,
+            5.0,
+            if dark {
+                Color32::from_rgba_unmultiplied(18, 21, 26, 215)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 235)
+            },
+        );
         painter.rect_stroke(
             leg_rect,
             5.0,
-            Stroke::new(1.0, Color32::from_rgb(43, 49, 60)),
+            Stroke::new(
+                1.0,
+                if dark { Color32::from_rgb(43, 49, 60) } else { Color32::from_rgb(203, 213, 225) },
+            ),
             StrokeKind::Inside,
         );
         for (idx, (name, col)) in legend_items.iter().take(max_rows).enumerate() {
@@ -1291,7 +1339,7 @@ pub fn render_plot(
                 Align2::LEFT_CENTER,
                 name,
                 FontId::proportional(11.0),
-                Color32::from_rgb(229, 231, 235),
+                if dark { Color32::from_rgb(229, 231, 235) } else { Color32::from_rgb(31, 41, 55) },
             );
         }
     }
@@ -1380,4 +1428,80 @@ fn interp_y(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_specimen(x: Vec<f64>, y: Vec<f64>, y_pred: Vec<f64>) -> PlottedSpecimen {
+        PlottedSpecimen {
+            name: "test".into(),
+            color: Color32::WHITE,
+            is_active: true,
+            step_indices: (0..x.len()).collect(),
+            x,
+            y,
+            err_y: Vec::new(),
+            is_acquisition: true,
+            mode: EffectiveMode::DcLinearity,
+            y_pred,
+            dev_pct: Vec::new(),
+            res_pct_max: Vec::new(),
+            local_slopes: Vec::new(),
+            slope: 1.0,
+            last_linear_x: None,
+            rollover_xy: None,
+            sat_idx: None,
+            sat_target_y: None,
+        }
+    }
+
+    #[test]
+    fn scale_roundtrip_linear_log10_and_symlog() {
+        assert!(forward_scale(0.0, ScaleMode::Log10).is_none());
+        assert!(forward_scale(-1.0, ScaleMode::Log10).is_none());
+        assert!(forward_scale(f64::NAN, ScaleMode::Linear).is_none());
+        assert!(forward_scale(f64::INFINITY, ScaleMode::Linear).is_none());
+
+        for v in [-250.0, -85.0, 0.0, 3.5, 250.0] {
+            let s = forward_scale(v, ScaleMode::Linear).unwrap();
+            assert!((inverse_scale(s, ScaleMode::Linear) - v).abs() < 1e-9);
+        }
+        for v in [1.0, 10.0, 100.0, 250.0] {
+            let s = forward_scale(v, ScaleMode::Log10).unwrap();
+            assert!((inverse_scale(s, ScaleMode::Log10) - v).abs() < 1e-9);
+        }
+        let symlog = ScaleMode::Symlog { linthresh: 10.0 };
+        for v in [-250.0, -85.0, -9.9, 0.0, 9.9, 250.0] {
+            let s = forward_scale(v, symlog).unwrap();
+            assert!((inverse_scale(s, symlog) - v).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn nice_ticks_covers_range_and_handles_zero_span() {
+        let ticks = nice_ticks(0.0, 100.0, 5);
+        assert!(ticks.len() >= 2);
+        assert!(ticks.windows(2).all(|w| w[1] > w[0]));
+
+        let neg_ticks = nice_ticks(-50.0, 50.0, 4);
+        assert!(neg_ticks.windows(2).all(|w| w[1] > w[0]));
+
+        assert_eq!(nice_ticks(42.0, 42.0, 5), vec![42.0]);
+    }
+
+    #[test]
+    fn compute_auto_bounds_empty_and_active_linear_fit() {
+        let state = PlotState::default();
+        let vb = compute_auto_bounds(&[], &state);
+        assert!(vb.x_max > vb.x_min);
+        assert!(vb.y_max > vb.y_min);
+        assert!(vb.sub_y_min < 0.0 && vb.sub_y_max > 0.0);
+        assert!((vb.sub_y_min + vb.sub_y_max).abs() < 1e-9);
+
+        let spec = make_specimen(vec![0.0, 100.0], vec![0.0, 1.0], vec![0.0, 5.0]);
+        let vb_fit = compute_auto_bounds(&[spec], &state);
+        assert!(vb_fit.y_max > 5.0, "expected linear-fit y_pred=5.0 inside y bounds: {vb_fit:?}");
+    }
 }

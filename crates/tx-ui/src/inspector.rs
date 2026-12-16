@@ -1754,7 +1754,7 @@ pub fn export_runs_to_corr(
         let sources = sources_text(
             &base,
             &manifest_entries,
-            "nearest", // TODO: read from settings
+            &state.settings.pairing_rule,
         );
         let src_path = PathBuf::from(tidy::join_path(out_dir, &format!("{}_sources.txt", base)));
         guarded_write_path(&src_path, &sources, approved)?;

@@ -1,5 +1,6 @@
 //! Embedded application icon decoded from `arm_curve_studio.svg` / procedural vector fallback.
 
+#[allow(dead_code)] // Used by the standalone binary target
 pub fn rgba(size: u32) -> Vec<u8> {
     // Draw a crisp 256x256 (or `size`) dark rounded square with an ARM acquisition curve + linear tangent + rollover dot.
     let s = size as usize;

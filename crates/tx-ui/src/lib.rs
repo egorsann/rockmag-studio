@@ -126,6 +126,14 @@ impl TxApp {
     // -----------------------------------------------------------------------
     // Theme application
     // -----------------------------------------------------------------------
+    /// Global theme from the shell's Theme menu. TX keeps its own System/Light/Dark cycler in the toolbar;
+    /// this sets Light or Dark for every tab at once and persists it with the TX settings.
+    pub fn set_global_theme(&mut self, ctx: &Context, dark: bool) {
+        let mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+        self.state.update_settings(|s| s.theme = mode);
+        theme::apply_egui_theme(ctx, dark);
+    }
+
     pub fn apply_tab_style(&self, ctx: &Context) {
         let dark = match self.state.settings.theme {
             ThemeMode::Dark => true,
@@ -143,10 +151,56 @@ impl TxApp {
         state::save_settings(&self.state.settings);
     }
 
+    /// A file or folder the shell routed here because it was dropped on another tab: scan its folder, and select the
+    /// run of a dropped `.cur`/`.clw` once the scan lands.
+    pub fn open_dropped(&mut self, p: PathBuf) {
+        if p.is_dir() {
+            self.state.start_scan(p.clone());
+            self.state.update_settings(|s| s.last_root = Some(p));
+        } else if is_curve_ext(&p) {
+            self.pending_select = Some(tx_core::parser::run_id(&p.to_string_lossy()));
+            if let Some(d) = p.parent() {
+                let d = d.to_path_buf();
+                self.state.start_scan(d.clone());
+                self.state.update_settings(|s| s.last_root = Some(d));
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Main UI entry point — renders the full TX Studio interface inside `ui`
     // -----------------------------------------------------------------------
     pub fn ui_tab(&mut self, ui: &mut Ui) {
+        self.run_ui_guarded(ui, Self::frame_body);
+    }
+
+    fn run_ui_guarded(&mut self, ui: &mut Ui, render: impl FnOnce(&mut Self, &mut Ui)) {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(self, ui)));
+        if let Err(payload) = res {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("unexpected error");
+            // Reset transient drag/modal/link state so the next frame cannot re-trigger the panic.
+            self.plot.drag_start = None;
+            self.plot.drag_end = None;
+            self.plot.drag_mode = None;
+            self.plot.annotation_trigger = None;
+            self.state.pending_link = None;
+            self.modals.overwrite_confirm = None;
+            self.modals.mark_editor = None;
+            let text = format!("Recovered from rendering error: {msg}");
+            self.state.status_message = text.clone();
+            self.modals.toast = Some(ToastMsg {
+                text,
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(8),
+                action_label: None,
+            });
+        }
+    }
+
+    fn frame_body(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
         // ── 0. Poll background scan results ───────────────────────────────
@@ -277,7 +331,7 @@ impl TxApp {
                             .on_hover_text(format!("{}\nClick to reveal folder", root.display()))
                             .clicked()
                         {
-                            let _ = std::process::Command::new("xdg-open").arg(&root).spawn();
+                            open_in_file_manager(&root);
                         }
                     } else {
                         ui.colored_label(pal.text_dim, "No folder open");
@@ -297,6 +351,7 @@ impl TxApp {
                                 ("Shift+W", "Show Both components"),
                                 ("Q / E", "Previous / next run"),
                                 ("Esc", "Reset zoom or close modal"),
+                                ("Ctrl+1..4", "Switch between tabs"),
                             ] {
                                 ui.horizontal(|ui| {
                                     ui.strong(*key);
@@ -308,7 +363,7 @@ impl TxApp {
                         // Tidy button (only when proposals exist)
                         if !self.tidy_cache.is_empty() {
                             if ui
-                                .button(format!("🧹 Tidy up ({})", self.tidy_cache.len()))
+                                .button(format!("🧹 Tidy up (n={})", self.tidy_cache.len()))
                                 .clicked()
                             {
                                 self.modals.tidy_open = true;
@@ -954,9 +1009,7 @@ impl TxApp {
             }
             InspectorAction::OpenFolder(path) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(parent)
-                        .spawn();
+                    open_in_file_manager(parent);
                 }
             }
             InspectorAction::ExportRuns { run_ids, confirmed } => {
@@ -1015,6 +1068,16 @@ fn path_stem(p: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// Opens `path` in the system file manager: `xdg-open` on Linux and macOS, `explorer` on Windows (where
+/// `xdg-open` does not exist and the old call silently did nothing).
+fn open_in_file_manager(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let prog = "explorer";
+    #[cfg(not(target_os = "windows"))]
+    let prog = "xdg-open";
+    let _ = std::process::Command::new(prog).arg(path).spawn();
+}
+
 fn is_curve_ext(p: &std::path::Path) -> bool {
     matches!(
         p.extension().and_then(|e| e.to_str()),
@@ -1069,5 +1132,29 @@ mod tests {
         app.apply_tab_style(&ctx);
 
         // All three should complete without panic – that is the assertion.
+    }
+
+    #[test]
+    fn ui_tab_recovers_from_panic_and_resets_transient_state() {
+        let ctx = egui::Context::default();
+        let mut app = TxApp::new_embedded_with_settings(&ctx, None, Settings::default());
+        app.plot.drag_start = Some(egui::pos2(10.0, 20.0));
+        app.plot.drag_mode = Some(crate::plot::DragMode::Pan);
+        app.state.pending_link = Some(crate::state::PendingLink {
+            run_id: "r1".into(),
+            item_text: "magnetite".into(),
+        });
+
+        let input = egui::RawInput::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            app.run_ui_guarded(ui, |_, _| panic!("synthetic malformed curve panic"));
+        });
+        out.textures_delta.clear();
+
+        assert!(app.plot.drag_start.is_none());
+        assert!(app.plot.drag_mode.is_none());
+        assert!(app.state.pending_link.is_none());
+        assert!(app.state.status_message.contains("synthetic malformed curve panic"));
+        assert!(app.modals.toast.as_ref().is_some_and(|t| t.text.contains("synthetic malformed curve panic")));
     }
 }

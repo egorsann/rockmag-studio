@@ -507,8 +507,23 @@ impl App {
         apply_style(ctx, self.prefs.dark);
     }
 
+    /// Global theme from the shell's Theme menu: flip, persist and re-style. The Settings > Dark/Light
+    /// item keeps working exactly as before.
+    pub fn set_global_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.prefs.dark != dark {
+            self.prefs.dark = dark;
+            self.prefs.save();
+        }
+        apply_style(ctx, dark);
+    }
+
     pub fn save_on_exit(&mut self) {
         self.prefs.save();
+    }
+
+    /// True while imported geological / susceptibility edits wait in memory for `Edit data > Save`.
+    pub fn has_unsaved(&self) -> bool {
+        self.edit_dirty
     }
 
     pub fn create(prefs: Prefs) -> App {
@@ -1564,6 +1579,31 @@ impl App {
                         self.prefs.save();
                     }
                 }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("(i)", |ui| {
+                    ui.label("RockMag Studio \u{2014} ARM tab shortcuts:");
+                    ui.separator();
+                    for (key, desc) in &[
+                        ("Ctrl+O", "Open \u{2026}"),
+                        ("Ctrl+B", "Browser page"),
+                        ("Ctrl+G", "Group view"),
+                        ("Ctrl+N", "New geological file"),
+                        ("Ctrl+I", "Convert specimen file(s)"),
+                        ("Ctrl+E", "Export graphics \u{2026} (PNG)"),
+                        ("Q / E", "Previous / next specimen"),
+                        ("Shift+Q / Shift+E", "Back / forward ten specimens"),
+                        ("W", "Toggle out-of-phase AMS (aniso page)"),
+                        ("Ctrl+S", "Save group as \u{2026} (group view)"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.strong(*key);
+                            ui.label(*desc);
+                        });
+                    }
+                    ui.separator();
+                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
+                });
             });
             if !self.embedded {
                 self.update_indicator(ui);

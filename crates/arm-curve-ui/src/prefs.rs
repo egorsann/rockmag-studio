@@ -5,6 +5,9 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub update_check: bool,
+    /// Light/dark colours; the shell's Theme menu writes this too. True by default so the tab keeps its
+    /// look from before light mode existed.
+    pub dark: bool,
     pub last_dir: Option<PathBuf>,
     pub last_file: Option<PathBuf>,
     pub file_tree_open: bool,
@@ -19,6 +22,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             update_check: true,
+            dark: true,
             last_dir: None,
             last_file: None,
             file_tree_open: true,
@@ -71,6 +75,7 @@ impl Prefs {
             };
             match k.trim() {
                 "update_check" => p.update_check = b(),
+                "dark" => p.dark = b(),
                 "last_dir" => p.last_dir = pb(),
                 "last_file" => p.last_file = pb(),
                 "file_tree_open" => p.file_tree_open = b(),
@@ -95,6 +100,7 @@ impl Prefs {
         let ps = |p: &Option<PathBuf>| p.as_ref().map(|x| x.display().to_string()).unwrap_or_default();
         let mut t = String::new();
         t += &format!("update_check={}\n", b(self.update_check));
+        t += &format!("dark={}\n", b(self.dark));
         t += &format!("last_dir={}\n", ps(&self.last_dir));
         t += &format!("last_file={}\n", ps(&self.last_file));
         t += &format!("file_tree_open={}\n", b(self.file_tree_open));

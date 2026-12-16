@@ -416,3 +416,62 @@ pub fn sub_specimen_tree(app: &mut App, ui: &mut egui::Ui) {
         app.mode = crate::app::Mode::Preview;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_tree(base: &Path) {
+        for d in [".hidden", "target", "node_modules", "empty_dir", "Beta", "alpha"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        fs::write(base.join(".hidden").join("a.jr6"), "data").unwrap();
+        fs::write(base.join("target").join("b.jr6"), "data").unwrap();
+        fs::write(base.join("node_modules").join("c.jr6"), "data").unwrap();
+        fs::write(base.join("Beta").join("z.jr6"), "data").unwrap();
+        fs::write(base.join("alpha").join("a.rs3"), "data").unwrap();
+        fs::write(base.join("readme.txt"), "text").unwrap();
+        fs::write(base.join("top.jra"), "data").unwrap();
+    }
+
+    #[test]
+    fn scan_dir_tree_filters_sorts_and_skips_ignored_dirs() {
+        let base = std::env::temp_dir().join(format!("arm_trees_test_{}_filters", std::process::id()));
+        make_tree(&base);
+
+        let count_fn = |p: &Path| fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+        let mut expanded = HashSet::new();
+        let root = scan_dir_tree(&base, &mut expanded, false, &count_fn);
+
+        let dir_names: Vec<&str> = root.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dir_names, vec!["alpha", "Beta"]);
+        assert!(expanded.is_empty(), "auto_expand=false must keep expanded empty");
+
+        let root_file_names: Vec<String> = root
+            .files
+            .iter()
+            .map(|(p, _)| file_name(p))
+            .collect();
+        assert_eq!(root_file_names, vec!["top.jra"]);
+        assert_eq!(root.files[0].1, 4);
+
+        let mut all = Vec::new();
+        collect_all_files(&root, &mut all);
+        let collected: Vec<String> = all.iter().map(|p| file_name(p)).collect();
+        assert_eq!(collected, vec!["top.jra", "a.rs3", "z.jr6"]);
+    }
+
+    #[test]
+    fn scan_dir_tree_respects_auto_expand_flag() {
+        let base = std::env::temp_dir().join(format!("arm_trees_test_{}_expand", std::process::id()));
+        make_tree(&base);
+
+        let mut expanded = HashSet::new();
+        let _ = scan_dir_tree(&base, &mut expanded, true, &|_| 1);
+        assert!(expanded.contains(&base));
+        assert!(expanded.contains(&base.join("alpha")));
+        assert!(expanded.contains(&base.join("Beta")));
+        assert!(!expanded.contains(&base.join("empty_dir")));
+    }
+}

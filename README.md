@@ -24,9 +24,22 @@ cargo build --release --locked -p rockmag-studio
 ```
 
 CLI options:
-- Pass a file or folder path to open directly into the matching tab.
+- Pass a file or folder path to open directly into the matching tab. A folder is routed by what it holds:
+  `.cur`/`.clw` → TX, `.rmg`/`.rsy` → ARM Curve, `.ams`/`.ran` → AMS, anything else → ARM.
 - `--tab <ams|arm|arm-curve|tx>` opens the specified tab at startup.
 - `--write-icons` regenerates `crates/rockmag-studio/assets/icon.ico`.
+- `--theme <light|dark>` starts with a global theme and remembers it; the **Theme** menu in the sheet bar
+  applies the same choice to every tab at once (each tab keeps its own light/dark toggle as well). Tabs created
+  later start in the remembered theme.
+- `--shot <file.png>` renders the window to a PNG file after three settled frames, prints the path and exits —
+  useful for quick looks and bug reports without taking a screenshot by hand.
+
+Dropping a file on the window opens it in its own tab even when another tab is in front; `Ctrl+1`..`Ctrl+4`
+switch tabs at any time (except while typing in a text field).
+
+Every tab carries an `(i)` menu in its top bar listing that tab's keyboard shortcuts (the TX tab had one all
+along; AMS, ARM and ARM Curve now have one too), so the chords are discoverable without opening each menu.
+The sheet bar's **Theme** menu applies Light/Dark to every tab at once and remembers the choice.
 
 ## License
 
