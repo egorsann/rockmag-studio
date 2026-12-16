@@ -218,23 +218,44 @@ fn filter_run(
 }
 
 fn note_dot_text(
-    run_id: &str,
+    dir: &std::path::Path,
+    stem: &str,
     notes_map: &std::collections::HashMap<String, NotesFileEntry>,
 ) -> (bool, String) {
-    let lo = run_id.to_lowercase();
-    if let Some(entry) = notes_map.get(&lo) {
-        let has_notes = !entry.bundle.notes.is_empty();
-        let has_marks = entry.bundle.marks.values().any(|v| !v.is_empty());
-        let mut texts: Vec<&str> = Vec::new();
-        for v in entry.bundle.notes.values() {
-            if !v.is_empty() {
-                texts.push(v.as_str());
-            }
-        }
-        (has_notes || has_marks, texts.join(" · "))
-    } else {
-        (false, String::new())
-    }
+    let key = tx_core::tidy::notes_path(&dir.to_string_lossy()).to_lowercase();
+    let Some(entry) = notes_map.get(&key) else {
+        return (false, String::new());
+    };
+    let note_raw = entry
+        .bundle
+        .notes
+        .get(stem)
+        .or_else(|| {
+            entry
+                .bundle
+                .notes
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(stem))
+                .map(|(_, v)| v)
+        })
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let items = crate::state::split_note_items(note_raw);
+    let joined = items.join(" \u{00b7} ");
+    let has_marks = entry
+        .bundle
+        .marks
+        .get(stem)
+        .or_else(|| {
+            entry
+                .bundle
+                .marks
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(stem))
+                .map(|(_, v)| v)
+        })
+        .map_or(false, |v| !v.is_empty());
+    (!joined.is_empty() || has_marks, joined)
 }
 
 fn group_key_for(run: &RunItem) -> String {
@@ -285,15 +306,16 @@ fn build_tree(node: &T::TreeNode, state: &TxState, query: &str) -> VisDir {
         if is_out && !state.settings.show_corr {
             continue;
         }
-        let (has_note, note_text) = note_dot_text(&id, &state.notes_map);
-        if !filter_run(&stem_of_path(cp), &state.settings, query, &note_text, im) {
+        let stem = stem_of_path(cp);
+        let (has_note, note_text) = note_dot_text(path.as_path(), &stem, &state.notes_map);
+        if !filter_run(&stem, &state.settings, query, &note_text, im) {
             continue;
         }
         let gk = run_item.map(group_key_for).unwrap_or_else(|| id.clone());
         runs.push(VisRun {
             id,
             dir: path.clone(),
-            stem: stem_of_path(cp),
+            stem,
             kind_label,
             is_dry,
             is_out,
@@ -949,34 +971,61 @@ fn draw_dir_row(
 
                     // Run stem with search highlight.
                     let name_col = if run.is_out { pal.text_dim } else { pal.text };
-                    let display_stem = if run.stem.to_lowercase().contains(&query_lower) && !query_lower.is_empty() {
-                        // Simple: color the full text since RichText doesn't support inline spans easily.
-                        RichText::new(format!("{}{}", &run.stem, note_preview))
-                            .size(11.5)
-                            .color(if run.is_out { pal.text_dim } else { pal.accent })
+                    let stem_col = if run.stem.to_lowercase().contains(&query_lower) && !query_lower.is_empty() {
+                        if run.is_out { pal.text_dim } else { pal.accent }
                     } else {
-                        RichText::new(format!("{}{}", &run.stem, note_preview))
-                            .size(11.5)
-                            .color(name_col)
+                        name_col
                     };
-                    ui.add(Label::new(display_stem).truncate());
+                    ui.add(
+                        Label::new(RichText::new(&run.stem).size(11.5).color(stem_col))
+                            .selectable(false),
+                    );
 
-                    // Note dot indicator.
-                    if has_note_dot && !run.is_out {
-                        ui.label(RichText::new(" \u{25cf}").size(8.0).color(pal.accent));
-                    }
-
-                    // Right-aligned: date, badges.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Right-aligned badges/date first so comment preview occupies the leftover
+                    // middle space without pushing badges out or widening the sidebar.
+                    let rem_sz = vec2(ui.available_width().max(1.0), 16.0);
+                    ui.allocate_ui_with_layout(rem_sz, Layout::right_to_left(Align::Center), |ui| {
                         if let Some(ts) = time_ms_copy {
                             let ds = crate::state::fmt_date_short(ts);
-                            ui.label(RichText::new(&ds).size(10.0).color(pal.text_dim));
+                            ui.add(
+                                Label::new(RichText::new(&ds).size(10.0).color(pal.text_dim))
+                                    .selectable(false),
+                            );
                         }
                         if run.is_im && !run.is_out {
                             badge(ui, "Im", pal.pill_im_bg, pal.pill_im_fg);
                         }
                         if is_dry_now && !run.is_out {
                             badge(ui, "EMPTY", pal.pill_empty_bg, pal.pill_empty_fg);
+                        }
+                        if has_note_dot && run.note_text.is_empty() && !run.is_out {
+                            ui.add(
+                                Label::new(RichText::new("\u{25cf}").size(8.0).color(pal.accent))
+                                    .selectable(false),
+                            );
+                        }
+                        if !note_preview.is_empty() {
+                            let note_col = if !query_lower.is_empty()
+                                && run.note_text.to_lowercase().contains(&query_lower)
+                            {
+                                pal.accent
+                            } else {
+                                pal.text_dim
+                            };
+                            let note_sz = vec2(ui.available_width().max(1.0), 16.0);
+                            ui.allocate_ui_with_layout(
+                                note_sz,
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&note_preview).size(11.0).color(note_col),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
                         }
                     });
                 });
@@ -1280,5 +1329,64 @@ mod tests {
         assert_eq!(state.selected_ids, vec!["r1", "r2", "r4"]);
         apply_run_selection(&mut state, &mut ts, &nav, "r2", false, true);
         assert_eq!(state.selected_ids, vec!["r1", "r4"]);
+    }
+
+    #[test]
+    fn note_dot_text_resolves_folder_notes_and_per_stem_items() {
+        let dir = PathBuf::from("/tmp/tx_sample_raw");
+        let notes_file = tx_core::tidy::notes_path(&dir.to_string_lossy());
+        let notes_key = notes_file.to_lowercase();
+        let mut notes = std::collections::BTreeMap::new();
+        notes.insert(
+            "SYN26AA001-1H1".to_string(),
+            "magnetite ~580; paramagnetic matrix".to_string(),
+        );
+        notes.insert(
+            "SYN26AA001-1L1".to_string(),
+            "Verwey transition".to_string(),
+        );
+        let mut marks = std::collections::BTreeMap::new();
+        marks.insert(
+            "SYN26AA001-1H2".to_string(),
+            vec![crate::state::MarkEntry {
+                id: "m1".into(),
+                i: 12,
+                t: Some(580.0),
+                comp: Some("in".into()),
+                text: "Curie".into(),
+                ax: None,
+                ay: None,
+            }],
+        );
+        let mut notes_map = std::collections::HashMap::new();
+        notes_map.insert(
+            notes_key,
+            NotesFileEntry {
+                path: PathBuf::from(notes_file),
+                bundle: crate::state::NotesBundle {
+                    notes,
+                    marks,
+                    ..Default::default()
+                },
+                foreign: false,
+                dirty: false,
+            },
+        );
+
+        let (has_h1, txt_h1) = note_dot_text(&dir, "SYN26AA001-1H1", &notes_map);
+        assert!(has_h1);
+        assert_eq!(txt_h1, "magnetite ~580 \u{00b7} paramagnetic matrix");
+
+        let (has_l1, txt_l1) = note_dot_text(&dir, "SYN26AA001-1L1", &notes_map);
+        assert!(has_l1);
+        assert_eq!(txt_l1, "Verwey transition");
+
+        let (has_h2, txt_h2) = note_dot_text(&dir, "SYN26AA001-1H2", &notes_map);
+        assert!(has_h2, "marks-only run should still report has_note");
+        assert!(txt_h2.is_empty());
+
+        let (has_missing, txt_missing) = note_dot_text(&dir, "OTHER-1H1", &notes_map);
+        assert!(!has_missing);
+        assert!(txt_missing.is_empty());
     }
 }

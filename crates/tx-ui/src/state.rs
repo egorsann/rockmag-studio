@@ -1719,7 +1719,7 @@ fn collect_dry_run_files(root: &Path) -> Vec<String> {
 
 // ====================================================================== note helpers
 
-fn split_note_items(text: &str) -> Vec<String> {
+pub(crate) fn split_note_items(text: &str) -> Vec<String> {
     text.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 

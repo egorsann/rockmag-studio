@@ -385,6 +385,35 @@ fn test_sidebar_expansion_selection_shortcuts_and_holder_card() {
     rig.key(Key::Escape, Modifiers::NONE);
     assert!(rig.app.state.marked_temp.is_none(), "Escape resets marked temp");
 
+    // 5. Comment preview next to run name in sidebar renders faded & truncated without expanding sidebar.
+    rig.app
+        .state
+        .set_note_text(&h1, "magnetite ~580; paramagnetic matrix");
+    let sw_before = rig.app.state.settings.sidebar_width;
+    let out_note = rig.frame(Vec::new());
+    let mut row_hits: Vec<Rect> = Vec::new();
+    collect_text_rects_helper(&out_note, "SYN26AA001-1H1", &mut row_hits);
+    let h1_row_rect = row_hits
+        .into_iter()
+        .find(|r| r.max.x < 330.0)
+        .expect("SYN26AA001-1H1 rendered inside sidebar");
+    let mut note_hits: Vec<Rect> = Vec::new();
+    collect_text_rects_helper(&out_note, "magnetite", &mut note_hits);
+    let preview_rect = note_hits
+        .into_iter()
+        .find(|r| r.max.x <= 340.0 && (r.center().y - h1_row_rect.center().y).abs() < 8.0)
+        .unwrap_or_else(|| {
+            panic!("sidebar comment preview for SYN26AA001-1H1 missing next to run name (row={h1_row_rect:?})")
+        });
+    assert!(
+        preview_rect.min.x >= h1_row_rect.min.x,
+        "comment preview must sit next to run name: preview={preview_rect:?}, row={h1_row_rect:?}"
+    );
+    assert!(
+        (rig.app.state.settings.sidebar_width - sw_before).abs() < 1e-3,
+        "sidebar comment preview must not expand sidebar width"
+    );
+
     let _ = b2h1; // referenced implicitly through the range assertion above
 }
 
