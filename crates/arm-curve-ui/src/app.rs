@@ -1182,6 +1182,15 @@ impl ArmCurveApp {
                         Color32::from_rgb(56, 189, 248),
                         RichText::new(alt_txt).strong(),
                     );
+                    ui.separator();
+                    ui.colored_label(
+                        Color32::from_rgb(148, 163, 184),
+                        RichText::new("Volume-independent").size(11.0),
+                    )
+                    .on_hover_text(
+                        "Linearity rollover and AC saturation are volume-independent \
+                         (normalized shapes & ratios are identical for 15 mm cubes and 10 cm³ standards).",
+                    );
                 });
             });
         });
@@ -1593,6 +1602,10 @@ impl ArmCurveApp {
                                 RichText::new("Factor: ×1.0000 (raw file values)").size(11.0),
                             );
                         }
+                        ui.colored_label(
+                            Color32::from_rgb(148, 163, 184),
+                            RichText::new("Curves are volume-independent (only |M| scales).").size(10.5),
+                        );
 
                         if vol_changed {
                             self.recompute_analyses(true);
