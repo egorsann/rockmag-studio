@@ -26,6 +26,8 @@ pub struct Prefs {
     pub win: Option<[f32; 2]>,
     /// the specimen file that was open when the program last closed (restored with its folder)
     pub file: Option<PathBuf>,
+    /// JR6 file(s) loaded on the Anisotropy page across sessions
+    pub aniso_files: Vec<PathBuf>,
     /// the page the program was showing when it last closed, as `mode:tab:coord` tokens
     pub page: Option<String>,
     /// fat red outline around the Out-of-phase AMS button while the out-of-phase AMS is shown
@@ -53,6 +55,7 @@ impl Default for Prefs {
             tree2_open: true,
             win: None,
             file: None,
+            aniso_files: vec![],
             page: None,
             oop_highlight: true,
             update_check: true,
@@ -122,6 +125,7 @@ impl Prefs {
                 "tree2_w" => p.tree2_w = f().unwrap_or(200.0) as f32,
                 "tree2_open" => p.tree2_open = b(),
                 "file" => p.file = pb(),
+                "aniso_file" => if let Some(ap) = pb() { p.aniso_files.push(ap); },
                 "page" => p.page = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) },
                 "win" => {
                     let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
@@ -152,6 +156,9 @@ impl Prefs {
         }
         if let Some(f) = &self.file {
             t += &format!("file={}\n", f.display());
+        }
+        for af in &self.aniso_files {
+            t += &format!("aniso_file={}\n", af.display());
         }
         if let Some(pg) = &self.page {
             t += &format!("page={pg}\n");

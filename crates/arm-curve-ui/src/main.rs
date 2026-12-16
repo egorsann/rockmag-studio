@@ -4,6 +4,7 @@ mod app;
 mod icon;
 mod plot;
 mod prefs;
+mod tree;
 mod update;
 
 use std::path::PathBuf;

@@ -184,11 +184,15 @@ pub struct App {
 
     // Browser: specimen files of a folder
     pub br_dir: Option<PathBuf>,
+    pub br_history: Vec<PathBuf>,
     pub br_subdirs: Vec<PathBuf>,
     pub br_files: Vec<PathBuf>,
     pub br_cur: Option<usize>,
     /// Cube count per file of the collection tree, parallel to `br_files`.
     pub br_counts: Vec<usize>,
+    pub br_tree: Option<crate::trees::DirNode>,
+    pub br_expanded: std::collections::HashSet<PathBuf>,
+    pub br_active_file: Option<PathBuf>,
     pub br_error: Option<String>,
     pub edit_dirty: bool,
 
@@ -336,11 +340,11 @@ pub fn info_icon(ui: &mut Ui, text: &str) {
 }
 
 /// Files the Browser lists: specimen files and JR6 data (demagnetization or remanence anisotropy).
-fn is_listed(p: &Path) -> bool {
+pub(crate) fn is_listed(p: &Path) -> bool {
     p.extension().map_or(false, |e| ["rs3", "jr6", "jra"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-fn count_cubes(p: &Path) -> usize {
+pub(crate) fn count_cubes(p: &Path) -> usize {
     if is_rs3(p) {
         return 1;
     }
@@ -524,10 +528,14 @@ impl App {
             cube_drag: None,
             cube_anchor: None,
             br_dir: None,
+            br_history: vec![],
             br_subdirs: vec![],
             br_files: vec![],
             br_cur: None,
             br_counts: vec![],
+            br_tree: None,
+            br_expanded: Default::default(),
+            br_active_file: None,
             br_error: None,
             edit_dirty: false,
             sel: vec![],
@@ -578,10 +586,33 @@ impl App {
             update_started: false,
             embedded: false,
         };
-        if let Some(d) = app.prefs.browser_dir.clone() {
-            if d.is_dir() {
-                app.set_browser_dir(d);
-            }
+        let init_dir = app
+            .prefs
+            .browser_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .or_else(|| {
+                app.prefs
+                    .file
+                    .as_ref()
+                    .and_then(|f| f.parent())
+                    .filter(|d| d.is_dir())
+                    .map(|d| d.to_path_buf())
+            });
+        if let Some(d) = init_dir {
+            app.set_browser_dir(d);
+        }
+        // Restore multi-file anisotropy session if saved.
+        let saved_aniso: Vec<PathBuf> = app
+            .prefs
+            .aniso_files
+            .iter()
+            .filter(|p| p.is_file())
+            .cloned()
+            .collect();
+        if !saved_aniso.is_empty() {
+            let p_snap = app.prefs.clone();
+            app.aniso.load(saved_aniso, &p_snap);
         }
         // the file of the last session goes through the same entry point as any open, so a JR6 lands on Preview or
         // the Anisotropy page with its tensors loaded and an .rs3 gets selected in the browser; it only counts when
@@ -589,6 +620,7 @@ impl App {
         if let Some(f) = app.prefs.file.clone() {
             if f.is_file() {
                 app.open_paths(vec![f.clone()]);
+                app.br_active_file = Some(f.clone());
                 // whatever entry point took it, the browser shows where it lives again
                 if let Some(i) = app.br_files.iter().position(|p| *p == f) {
                     app.br_cur = Some(i);
@@ -596,10 +628,18 @@ impl App {
             }
         }
         if let Some((m, t, c)) = app.prefs.page.as_deref().and_then(page_parse) {
-            app.mode = m;
+            let keep_mode = match m {
+                Mode::Aniso => !app.aniso.tensors.is_empty() || app.pv_specs.is_empty(),
+                Mode::Preview | Mode::Browser => !app.pv_specs.is_empty() || app.aniso.tensors.is_empty(),
+                Mode::Group => true,
+            };
+            if keep_mode {
+                app.mode = m;
+            }
             app.tab = t;
             app.coord = c;
         }
+        app.prefs_saved = app.prefs.clone();
         app
     }
 
@@ -673,10 +713,26 @@ impl App {
     // ------------------------------------------------------------ Preview
 
     pub fn open_preview(&mut self, files: Vec<PathBuf>) {
-        // File > Open of a JR6 (and anything that arrives here) remembers the file as much as a browser click does:
-        // without this the AIRM runs - most of what gets opened - were forgotten at exit and reopened by hand
+        // File > Open of a JR6 (and anything that arrives here) remembers both the file and its folder:
+        // without this the AIRM runs and JR6 demag files were forgotten at exit or missing from the tree
         if let Some(f) = files.first() {
             self.prefs.file = Some(f.clone());
+            self.br_active_file = Some(f.clone());
+            if let Some(parent) = f.parent() {
+                self.prefs.open_dir = Some(parent.to_path_buf());
+                let keep_root = self
+                    .br_dir
+                    .as_ref()
+                    .is_some_and(|d| d.is_dir() && f.starts_with(d));
+                if !keep_root {
+                    self.sync_browser_dir(parent.to_path_buf(), true);
+                } else if self.br_tree.is_none() {
+                    if let Some(cur) = self.br_dir.clone() {
+                        self.sync_browser_dir(cur, false);
+                    }
+                }
+                self.br_cur = self.br_files.iter().position(|p| p == f);
+            }
         }
         let mut specs: Vec<Specimen> = vec![];
         let mut errs = vec![];
@@ -760,6 +816,7 @@ impl App {
             return;
         }
         if !aniso_files.is_empty() {
+            self.prefs.aniso_files = aniso_files.clone();
             let prefs = self.prefs.clone();
             self.aniso.load(aniso_files, &prefs);
             if specs.is_empty() {
@@ -767,6 +824,8 @@ impl App {
                 if !errs.is_empty() {
                     self.err(errs.join("\n"));
                 }
+                self.prefs.save();
+                self.prefs_saved = self.prefs.clone();
                 return;
             }
             self.note(format!("Remanence anisotropy runs (n={n_aniso}) were opened on the Anisotropy page."));
@@ -783,6 +842,8 @@ impl App {
         self.mode = Mode::Preview;
         self.sel.clear();
         self.specimen_changed();
+        self.prefs.save();
+        self.prefs_saved = self.prefs.clone();
     }
 
     pub fn make_specimen_files(&mut self) {
@@ -827,7 +888,18 @@ impl App {
 
     // ------------------------------------------------------------ Browser
 
-    pub fn set_browser_dir(&mut self, d: PathBuf) {
+    /// Scan `d` into the recursive file tree without clearing loaded preview/anisotropy data.
+    pub fn sync_browser_dir(&mut self, d: PathBuf, push_history: bool) {
+        if push_history {
+            if let Some(prev) = self.br_dir.clone() {
+                if prev != d {
+                    self.br_history.push(prev);
+                    if self.br_history.len() > 64 {
+                        self.br_history.remove(0);
+                    }
+                }
+            }
+        }
         self.br_subdirs.clear();
         self.br_files.clear();
         if let Ok(rd) = std::fs::read_dir(&d) {
@@ -848,43 +920,70 @@ impl App {
         self.br_subdirs.sort_by_key(key);
         self.br_files.sort_by_key(key);
         self.br_counts = self.br_files.iter().map(|p| count_cubes(p)).collect();
+        let tree = crate::trees::scan_dir_tree(&d, &mut self.br_expanded, true, &count_cubes);
+        self.br_tree = Some(tree);
+        self.br_dir = Some(d.clone());
+        self.prefs.browser_dir = Some(d);
+    }
+
+    pub fn browser_back(&mut self) {
+        if let Some(prev) = self.br_history.pop() {
+            self.sync_browser_dir(prev, false);
+            self.prefs.save();
+            self.prefs_saved = self.prefs.clone();
+        }
+    }
+
+    pub fn set_browser_dir(&mut self, d: PathBuf) {
+        self.sync_browser_dir(d, true);
+        let mut all_files = Vec::new();
+        if let Some(ref tree) = self.br_tree {
+            crate::trees::collect_all_files(tree, &mut all_files);
+        } else {
+            all_files = self.br_files.clone();
+        }
         // AIRM runs in the folder go to the Anisotropy page by themselves, exactly as opening those
         // files one by one does; without this a browsed folder left that page empty until a file was picked.
-        let an = aniso_candidates(&self.br_files);
+        let an = aniso_candidates(&all_files);
         if !an.is_empty() && an != self.aniso.files {
             let prefs = self.prefs.clone();
             let n = an.len();
             self.aniso.load(an, &prefs);
             self.note(format!("Remanence anisotropy runs detected in the folder (n={n}); they are on the Anisotropy page."));
         }
-        self.br_dir = Some(d.clone());
-        self.prefs.browser_dir = Some(d);
         // the selection is not kept here: refresh_file_list re-finds the old file by path and re-selects it
         self.br_cur = None;
+        self.br_active_file = None;
         self.pv_specs = vec![];
         self.pv_cur = 0;
         self.sel_cubes = vec![];
+        self.prefs.save();
+        self.prefs_saved = self.prefs.clone();
     }
 
     pub fn refresh_file_list(&mut self) {
-        let cur = self.br_cur.and_then(|i| self.br_files.get(i).cloned());
+        let cur = self
+            .br_active_file
+            .clone()
+            .or_else(|| self.br_cur.and_then(|i| self.br_files.get(i).cloned()));
         if let Some(d) = self.br_dir.clone() {
-            self.set_browser_dir(d);
+            self.sync_browser_dir(d, false);
         }
         if let Some(c) = cur {
-            if let Some(i) = self.br_files.iter().position(|f| *f == c) {
-                self.select_file(i);
-            }
+            self.br_active_file = Some(c.clone());
+            self.br_cur = self.br_files.iter().position(|f| *f == c);
         }
     }
 
-    /// Selects a file of the collection tree: its specimens become the cube list (tree 2) and the current cube, on
-    /// whichever page is open. A parse error is reported and leaves the cube list empty; nothing else is cleared.
-    pub fn select_file(&mut self, i: usize) {
-        let Some(p) = self.br_files.get(i).cloned() else { return };
-        self.br_cur = Some(i);
-        // the last session's file is remembered here; the frame-end block in `update` writes it to settings.txt
+    /// Selects a file from the left collection tree (at root or any nested subfolder) and persists it.
+    pub fn select_file_path(&mut self, p: PathBuf) {
+        self.br_active_file = Some(p.clone());
+        self.br_cur = self.br_files.iter().position(|f| *f == p);
+        // the last session's file is remembered here and immediately flushed
         self.prefs.file = Some(p.clone());
+        if let Some(parent) = p.parent() {
+            self.prefs.open_dir = Some(parent.to_path_buf());
+        }
         let parsed: Result<Vec<Specimen>, String> = if is_rs3(&p) {
             arm_core::rs3::read_file(&p).map(|s| vec![s]).map_err(|e| e.to_string())
         } else {
@@ -894,13 +993,27 @@ impl App {
                     let text = arm_core::rs3::decode_text(&bytes);
                     match arm_core::jr6::parse_rows(&text) {
                         Err(e) => Err(e),
-                        Ok(rows) => Ok(arm_core::jr6::make_specimens(&rows, &self.prefs.sym)),
+                        Ok(rows) => {
+                            let an = arm_core::aniso::anisotropy_specimens(&rows);
+                            let non_an: Vec<_> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
+                            if !an.is_empty() && (non_an.is_empty() || self.mode == Mode::Aniso) {
+                                self.prefs.aniso_files = vec![p.clone()];
+                                let p_snap = self.prefs.clone();
+                                self.aniso.load(vec![p.clone()], &p_snap);
+                                self.mode = Mode::Aniso;
+                                self.prefs.save();
+                                self.prefs_saved = self.prefs.clone();
+                                return;
+                            }
+                            Ok(arm_core::jr6::make_specimens(&non_an, &self.prefs.sym))
+                        }
                     }
                 }
             }
         };
         match parsed {
             Ok(specs) => {
+                self.pv_files = vec![p];
                 self.pv_specs = specs;
                 self.br_error = None;
             }
@@ -912,6 +1025,14 @@ impl App {
         self.pv_cur = 0;
         self.sel_cubes.retain(|k| *k < self.pv_specs.len());
         self.specimen_changed();
+        self.prefs.save();
+        self.prefs_saved = self.prefs.clone();
+    }
+
+    /// Selects a top-level file index of the collection tree and persists it.
+    pub fn select_file(&mut self, i: usize) {
+        let Some(p) = self.br_files.get(i).cloned() else { return };
+        self.select_file_path(p);
     }
 
     /// The cubes of the current file that tree 2 shows: ordered (A-Z or Z-A) and filtered by the filter box.
@@ -1229,23 +1350,46 @@ impl App {
 
     pub fn menu_open(&mut self) {
         match self.mode {
-            Mode::Group => self.group.open_dialog(&mut self.prefs),
-            Mode::Aniso => self.aniso.open_dialog(&mut self.prefs),
+            Mode::Group => {
+                self.group.open_dialog(&mut self.prefs);
+                if let Some(d) = self.prefs.browser_dir.clone() {
+                    self.sync_browser_dir(d, true);
+                }
+                self.br_active_file = self.prefs.file.clone();
+            }
+            Mode::Aniso => {
+                self.aniso.open_dialog(&mut self.prefs);
+                if let Some(d) = self.prefs.browser_dir.clone() {
+                    self.sync_browser_dir(d, true);
+                }
+                self.br_active_file = self.prefs.file.clone();
+            }
             _ => {
                 let mut dlg = crate::fdialog::FileDialog::new()
                     .set_title("Open")
                     .add_filter("JR6 file(s) (*.jr6)", &["jr6", "JR6"])
                     .add_filter("JRA file(s) (*.jra)", &["jra", "JRA"])
+                    .add_filter("RS3 specimen(s) (*.rs3)", &["rs3", "RS3"])
                     .add_filter("Geological file(s) (*.ged)", &["ged", "GED"])
                     .add_filter("GSC-Pacific PMD file(s) (*.pmd)", &["pmd", "PMD"])
                     .add_filter("All files", &["*"]);
-                if let Some(d) = self.prefs.open_dir.clone() {
+                if let Some(d) = self.prefs.open_dir.clone().or_else(|| self.prefs.browser_dir.clone()) {
                     dlg = dlg.set_directory(d);
                 }
                 if let Some(f) = dlg.pick_files() {
-                    self.open_preview(f);
+                    self.open_paths(f);
                 }
             }
+        }
+    }
+
+    pub fn menu_open_folder(&mut self) {
+        let mut dlg = crate::fdialog::FileDialog::new().set_title("Open folder of specimen / JR6 files");
+        if let Some(d) = self.br_dir.clone().or_else(|| self.prefs.browser_dir.clone()) {
+            dlg = dlg.set_directory(d);
+        }
+        if let Some(dir) = dlg.pick_folder() {
+            self.set_browser_dir(dir);
         }
     }
 
@@ -1273,6 +1417,9 @@ impl App {
                 });
                 if item(ui, "Open ...", "Ctrl+O", true) {
                     self.menu_open();
+                }
+                if item(ui, "Open Folder ...", "", true) {
+                    self.menu_open_folder();
                 }
                 if item(ui, "Browser", "Ctrl+B", true) {
                     self.mode = Mode::Browser;
@@ -1571,22 +1718,24 @@ impl App {
                 self.prefs.browser_w = w;
             }
         }
-        if !self.prefs.tree2_open {
-            egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
-                if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
-                    self.prefs.tree2_open = true;
+        if !matches!(self.mode, Mode::Aniso) {
+            if !self.prefs.tree2_open {
+                egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
+                    if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
+                        self.prefs.tree2_open = true;
+                    }
+                });
+            } else {
+                let r = egui::Panel::left("arm_tree_cubes")
+                    .resizable(true)
+                    .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
+                    .min_size(140.0)
+                    .max_size(400.0)
+                    .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
+                let w = r.response.rect.width().round();
+                if (w - self.prefs.tree2_w).abs() > 1.0 {
+                    self.prefs.tree2_w = w;
                 }
-            });
-        } else {
-            let r = egui::Panel::left("arm_tree_cubes")
-                .resizable(true)
-                .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
-                .min_size(140.0)
-                .max_size(400.0)
-                .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
-            let w = r.response.rect.width().round();
-            if (w - self.prefs.tree2_w).abs() > 1.0 {
-                self.prefs.tree2_w = w;
             }
         }
     }
@@ -1626,10 +1775,19 @@ impl App {
             egui::Panel::bottom("arm_chips").show_separator_line(false).show(ui, |ui| self.chip_row(ui));
             egui::Panel::bottom("arm_infobar").show(ui, |ui| self.info_bar(ui));
         }
-        // the collection and sub-specimen trees flank the data pages; the Anisotropy page keeps its own tensor list
-        if !matches!(self.mode, Mode::Aniso) {
-            self.trees(ui);
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| p.exists())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.open_paths(dropped);
         }
+        // Keep the leftmost filetree visible on every ARM page (including Anisotropy).
+        self.trees(ui);
         match self.mode {
             Mode::Preview => self.preview_page(ui),
             Mode::Browser => self.browser_page(ui),

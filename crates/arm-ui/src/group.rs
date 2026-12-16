@@ -89,7 +89,12 @@ impl Group {
         if let Some(f) = dlg.pick_files() {
             if let Some(d) = f.first().and_then(|x| x.parent()) {
                 prefs.group_dir = Some(d.to_path_buf());
+                prefs.browser_dir = Some(d.to_path_buf());
             }
+            if let Some(first) = f.first() {
+                prefs.file = Some(first.clone());
+            }
+            prefs.save();
             self.load(f);
         }
     }

@@ -1,80 +1,251 @@
 //! The two left trees of every data page (the AMS Studio pairing): tree 1 is the collection - the folder and its
-//! specimen files with their counts; tree 2 is the sub-specimens (cubes) of the selected file, ordered and filtered
-//! like AMS's sub-specimen list, with single click selecting and ctrl/shift clicking adding to the selection.
+//! expandable subfolder/JR6/RS3 tree (like TX Studio) with AMS-style navigation; tree 2 is the sub-specimens (cubes)
+//! of the selected file, ordered and filtered like AMS's sub-specimen list, with single click selecting and
+//! ctrl/shift clicking adding to the selection.
 
 use crate::app::App;
 use egui::{Align, Layout, Pos2, RichText, Vec2};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
-fn file_name(p: &std::path::Path) -> String {
+#[derive(Clone, Debug, Default)]
+pub struct DirNode {
+    pub path: PathBuf,
+    pub name: String,
+    pub dirs: Vec<DirNode>,
+    pub files: Vec<(PathBuf, usize)>,
+}
+
+fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// Tree 1: the folder of specimen files and one row per file with its cube count.
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "target" || name == "node_modules"
+}
+
+fn scan_dir_rec(
+    dir: &Path,
+    depth: usize,
+    expanded: &mut HashSet<PathBuf>,
+    auto_expand: bool,
+    count_fn: &dyn Fn(&Path) -> usize,
+) -> DirNode {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    if depth <= 8 {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let nm = file_name(&p);
+                if nm.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    if is_skipped_dir(&nm) {
+                        continue;
+                    }
+                    let child = scan_dir_rec(&p, depth + 1, expanded, auto_expand, count_fn);
+                    if !child.dirs.is_empty() || !child.files.is_empty() {
+                        dirs.push(child);
+                    }
+                } else if crate::app::is_listed(&p) {
+                    files.push((p.clone(), count_fn(&p)));
+                }
+            }
+        }
+    }
+    dirs.sort_by_key(|d| d.name.to_lowercase());
+    files.sort_by_key(|(p, _)| file_name(p).to_lowercase());
+    if auto_expand && (!dirs.is_empty() || !files.is_empty() || depth == 0) {
+        expanded.insert(dir.to_path_buf());
+    }
+    DirNode {
+        path: dir.to_path_buf(),
+        name: file_name(dir),
+        dirs,
+        files,
+    }
+}
+
+/// Recursively scans `root` up to depth 8 for `.jr6`, `.jra`, and `.rs3` files, auto-expanding folders with data.
+pub fn scan_dir_tree(
+    root: &Path,
+    expanded: &mut HashSet<PathBuf>,
+    auto_expand: bool,
+    count_fn: &dyn Fn(&Path) -> usize,
+) -> DirNode {
+    scan_dir_rec(root, 0, expanded, auto_expand, count_fn)
+}
+
+pub fn collect_all_files(node: &DirNode, out: &mut Vec<PathBuf>) {
+    for (f, _) in &node.files {
+        out.push(f.clone());
+    }
+    for d in &node.dirs {
+        collect_all_files(d, out);
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn draw_dir_node(
+    node: &DirNode,
+    depth: usize,
+    active_file: Option<&PathBuf>,
+    expanded: &mut HashSet<PathBuf>,
+    ui: &mut egui::Ui,
+    pick_file: &mut Option<PathBuf>,
+    enter_dir: &mut Option<PathBuf>,
+) {
+    let indent = depth as f32 * 12.0;
+    for d in &node.dirs {
+        let is_open = expanded.contains(&d.path);
+        let arrow = if is_open { "▾" } else { "▸" };
+        ui.horizontal(|ui| {
+            if indent > 0.0 {
+                ui.add_space(indent);
+            }
+            let lbl = RichText::new(format!("{arrow} \u{1f4c1} {}", d.name)).weak();
+            let resp = ui.add(
+                egui::Button::selectable(false, lbl)
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
+            );
+            if resp.double_clicked() {
+                *enter_dir = Some(d.path.clone());
+            } else if resp.clicked() {
+                if is_open {
+                    expanded.remove(&d.path);
+                } else {
+                    expanded.insert(d.path.clone());
+                }
+            }
+        });
+        if is_open {
+            draw_dir_node(d, depth + 1, active_file, expanded, ui, pick_file, enter_dir);
+        }
+    }
+    for (f, count) in &node.files {
+        let sel = active_file.map_or(false, |af| af == f);
+        let t = RichText::new(format!("\u{1f9f2} {}  (n={})", file_name(f), count)).monospace();
+        let t = if sel { t.color(ui.visuals().strong_text_color()) } else { t };
+        ui.horizontal(|ui| {
+            if indent > 0.0 {
+                ui.add_space(indent);
+            }
+            if ui
+                .add(
+                    egui::Button::selectable(sel, t)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .min_size(Vec2::new(ui.available_width().max(20.0), 0.0)),
+                )
+                .on_hover_text(f.display().to_string())
+                .clicked()
+            {
+                *pick_file = Some(f.clone());
+            }
+        });
+    }
+}
+
+/// Tree 1: AMS-style left filetree bar with Back/Up/Home navigation and TX-style expandable JR6/.rs3 tree.
 pub fn collection_tree(app: &mut App, ui: &mut egui::Ui) {
+    let parent = app.br_dir.as_ref().and_then(|d| d.parent().map(|p| p.to_path_buf()));
+    let mut go_dir: Option<PathBuf> = None;
+    let mut go_back = false;
+
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Folder").strong());
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if ui
+            .add_enabled(!app.br_history.is_empty(), egui::Button::new("←").small())
+            .on_hover_text("Back to previous folder")
+            .clicked()
+        {
+            go_back = true;
+        }
+        if ui
+            .add_enabled(parent.is_some(), egui::Button::new("↑").small())
+            .on_hover_text("Parent folder")
+            .clicked()
+        {
+            go_dir = parent.clone();
+        }
+        if ui.small_button("⌂").on_hover_text("Home folder").clicked() {
+            go_dir = Some(home_dir());
+        }
+        if ui.small_button("↻").on_hover_text("Refresh folder").clicked() {
+            app.refresh_file_list();
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("«").on_hover_text("Hide the collection tree").clicked() {
+            if ui.small_button("«").on_hover_text("Hide file browser").clicked() {
                 app.prefs.browser_open = false;
             }
         });
     });
+
+    ui.strong("Files");
     ui.horizontal(|ui| {
-        if ui.small_button("Choose ...").on_hover_text("Folder of specimen files").clicked() {
-            let mut d = crate::fdialog::FileDialog::new().set_title("Folder of specimen files");
+        if ui
+            .button("Open Folder...")
+            .on_hover_text("Open a folder and list all .jr6 / .jra / .rs3 files inside")
+            .clicked()
+        {
+            let mut d = crate::fdialog::FileDialog::new().set_title("Open folder of specimen / JR6 files");
             if let Some(x) = app.br_dir.clone() {
                 d = d.set_directory(x);
             }
             if let Some(dir) = d.pick_folder() {
-                app.set_browser_dir(dir);
+                go_dir = Some(dir);
             }
         }
-        let parent = app.br_dir.as_ref().and_then(|d| d.parent().map(|p| p.to_path_buf()));
-        if ui.add_enabled(parent.is_some(), egui::Button::new("Up").small()).on_hover_text("Parent folder").clicked() {
-            if let Some(p) = parent {
-                app.set_browser_dir(p);
-            }
-        }
-        if ui.small_button("Refresh").on_hover_text("Read the folder again from disk").clicked() {
-            app.refresh_file_list();
+        if ui
+            .button("Open File...")
+            .on_hover_text("Open JR6, JRA, RS3, GED, or PMD file(s)")
+            .clicked()
+        {
+            app.menu_open();
         }
     });
+
     if let Some(d) = app.br_dir.clone() {
         ui.add(egui::Label::new(RichText::new(d.display().to_string()).weak().small().monospace()).truncate())
             .on_hover_text(d.display().to_string());
+    } else {
+        ui.label(RichText::new("No folder open").weak().small());
     }
     ui.separator();
-    let subdirs = app.br_subdirs.clone();
-    let files: Vec<std::path::PathBuf> = app.br_files.clone();
-    let mut go_dir: Option<std::path::PathBuf> = None;
-    let mut pick_file: Option<usize> = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for d in &subdirs {
-            let t = RichText::new(format!("\u{1f4c1} {}", file_name(d))).weak();
-            if ui.add(egui::Button::selectable(false, t).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).clicked() {
-                go_dir = Some(d.clone());
+
+    let tree_opt = app.br_tree.clone();
+    let active_file = app.br_active_file.clone().or_else(|| app.br_cur.and_then(|i| app.br_files.get(i).cloned()));
+    let mut expanded = std::mem::take(&mut app.br_expanded);
+    let mut pick_file: Option<PathBuf> = None;
+    let mut enter_dir: Option<PathBuf> = None;
+
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        if let Some(ref tree) = tree_opt {
+            if tree.dirs.is_empty() && tree.files.is_empty() {
+                ui.label(RichText::new("No folders or .jr6 / .rs3 files here").weak().small());
+            } else {
+                draw_dir_node(tree, 0, active_file.as_ref(), &mut expanded, ui, &mut pick_file, &mut enter_dir);
             }
-        }
-        if !subdirs.is_empty() && !files.is_empty() {
-            ui.separator();
-        }
-        for (i, f) in files.iter().enumerate() {
-            let n = app.br_counts.get(i).copied().unwrap_or(0);
-            let sel = app.br_cur == Some(i);
-            let t = RichText::new(format!("{}  (n={})", file_name(f), n)).monospace();
-            let t = if sel { t.color(ui.visuals().strong_text_color()) } else { t };
-            if ui.add(egui::Button::selectable(sel, t).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).clicked() {
-                pick_file = Some(i);
-            }
-        }
-        if subdirs.is_empty() && files.is_empty() {
-            ui.label(RichText::new("No folders or specimen files here").weak().small());
+        } else {
+            ui.label(RichText::new("Open a folder or file to browse").weak().small());
         }
     });
-    if let Some(d) = go_dir {
+    app.br_expanded = expanded;
+
+    if go_back {
+        app.browser_back();
+    } else if let Some(d) = go_dir.or(enter_dir) {
         app.set_browser_dir(d);
-    } else if let Some(i) = pick_file {
-        app.select_file(i);
+    } else if let Some(f) = pick_file {
+        app.select_file_path(f);
     }
 }
 

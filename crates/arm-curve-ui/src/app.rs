@@ -53,7 +53,7 @@ fn fmt_sci(val: f64) -> String {
 }
 
 pub struct ArmCurveApp {
-    dataset: Option<Dataset>,
+    pub(crate) dataset: Option<Dataset>,
     checked_specimens: HashSet<String>,
     active_specimen: Option<String>,
     selected_step_idx: Option<usize>,
@@ -79,7 +79,10 @@ pub struct ArmCurveApp {
     preset_idx: usize,
     x_steps_text: String,
     sync_x_all: bool,
-    last_dir: PathBuf,
+    pub(crate) last_dir: PathBuf,
+    pub(crate) file_tree: Option<crate::tree::TreeNode>,
+    pub(crate) file_expanded: HashSet<PathBuf>,
+    pub(crate) dir_history: Vec<PathBuf>,
 
     // Live-editable Field cell drafts keyed by step.index
     field_drafts: HashMap<usize, String>,
@@ -88,7 +91,7 @@ pub struct ArmCurveApp {
     status_msg: String,
     error_banner: Option<String>,
 
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
     up: Updater,
     update_started: bool,
     about_open: bool,
@@ -167,9 +170,12 @@ impl ArmCurveApp {
             x_steps_text: String::new(),
             sync_x_all: true,
             last_dir,
+            file_tree: None,
+            file_expanded: HashSet::new(),
+            dir_history: Vec::new(),
             field_drafts: HashMap::new(),
             plot_state: PlotState::default(),
-            status_msg: "Ready — drop a .jr6 or .txt file, or click Open...".to_string(),
+            status_msg: "Ready — drop a folder, .jr6 or .txt file, or click Open...".to_string(),
             error_banner: None,
             prefs,
             up: Updater::default(),
@@ -179,7 +185,10 @@ impl ArmCurveApp {
         };
 
         if let Some(p) = initial_file {
-            if p.exists() {
+            if p.is_dir() {
+                app.open_folder(p);
+                return app;
+            } else if p.exists() {
                 app.open_file(&p);
                 return app;
             }
@@ -193,6 +202,9 @@ impl ArmCurveApp {
         let default_cand = home_dl.join("ER26PB002.jr6");
         if default_cand.exists() {
             app.open_file(&default_cand);
+        } else if app.last_dir.is_dir() {
+            let d = app.last_dir.clone();
+            app.sync_tree_dir(d, false);
         }
         app
     }
@@ -220,12 +232,60 @@ impl ArmCurveApp {
         self.prefs.save();
     }
 
-    fn open_file(&mut self, path: &Path) {
+    pub(crate) fn sync_tree_dir(&mut self, dir: PathBuf, push_hist: bool) {
+        if push_hist && self.last_dir != dir && self.last_dir.is_dir() {
+            self.dir_history.push(self.last_dir.clone());
+            if self.dir_history.len() > 64 {
+                self.dir_history.remove(0);
+            }
+        }
+        let tree = crate::tree::scan_tree(&dir, &mut self.file_expanded, true);
+        self.file_tree = Some(tree);
+        self.last_dir = dir.clone();
+        self.prefs.last_dir = Some(dir);
+    }
+
+    pub(crate) fn tree_back(&mut self) {
+        if let Some(prev) = self.dir_history.pop() {
+            self.sync_tree_dir(prev, false);
+            self.prefs.save();
+        }
+    }
+
+    pub fn open_folder(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        self.sync_tree_dir(dir.clone(), true);
+        self.prefs.save();
+        let cur_in_dir = self
+            .dataset
+            .as_ref()
+            .is_some_and(|ds| ds.source_path.starts_with(&dir));
+        if !cur_in_dir {
+            if let Some(first) = self
+                .file_tree
+                .as_ref()
+                .and_then(crate::tree::collect_first_jr6)
+            {
+                self.open_file(&first);
+            } else {
+                self.status_msg = format!("Opened folder {}", dir.display());
+            }
+        }
+    }
+
+    pub(crate) fn open_file(&mut self, path: &Path) {
         match load_dataset(path) {
             Ok(ds) => {
                 if let Some(parent) = path.parent() {
-                    self.last_dir = parent.to_path_buf();
-                    self.prefs.last_dir = Some(self.last_dir.clone());
+                    let keep_root = self.last_dir.is_dir() && path.starts_with(&self.last_dir);
+                    if !keep_root {
+                        self.sync_tree_dir(parent.to_path_buf(), false);
+                    } else if self.file_tree.is_none() {
+                        let cur = self.last_dir.clone();
+                        self.sync_tree_dir(cur, false);
+                    }
                 }
                 self.prefs.last_file = Some(path.to_path_buf());
                 self.prefs.save();
@@ -261,7 +321,7 @@ impl ArmCurveApp {
         }
     }
 
-    fn choose_and_open_file(&mut self) {
+    pub(crate) fn choose_and_open_file(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open REMA6W File")
             .set_directory(&self.last_dir)
@@ -270,6 +330,16 @@ impl ArmCurveApp {
             .pick_file()
         {
             self.open_file(&p);
+        }
+    }
+
+    pub(crate) fn choose_and_open_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Open Folder of JR6 / TXT Files")
+            .set_directory(&self.last_dir)
+            .pick_folder()
+        {
+            self.open_folder(dir);
         }
     }
 
@@ -618,20 +688,18 @@ impl ArmCurveApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .map(|f| f.path().to_path_buf())
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("jr6") || e.eq_ignore_ascii_case("txt"))
-                })
+                .filter(|p| p.exists())
                 .collect()
         });
-        if let Some(first) = dropped.first() {
-            self.open_file(first);
+        if let Some(dir) = dropped_paths.iter().find(|p| p.is_dir()) {
+            self.open_folder(dir.clone());
+        } else if let Some(first) = dropped_paths.into_iter().find(|p| crate::tree::is_curve_file(p)) {
+            self.open_file(&first);
         }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
@@ -1022,6 +1090,10 @@ impl ArmCurveApp {
                         ui.close();
                         self.choose_and_open_file();
                     }
+                    if ui.button("Open Folder...").clicked() {
+                        ui.close();
+                        self.choose_and_open_folder();
+                    }
                     if ui.button("Reload Current File   (Ctrl+R)").clicked() {
                         ui.close();
                         self.reload_file();
@@ -1114,10 +1186,13 @@ impl ArmCurveApp {
             });
         });
 
+        // ---- Leftmost File Tree Bar (like AMS/TX) ----
+        crate::tree::draw_file_tree(self, ui);
+
         // ---- Left Sidebar ----
         egui::Panel::left("curve_left_sidebar")
-            .default_size(305.0)
-            .size_range(255.0..=400.0)
+            .default_size(255.0)
+            .size_range(220.0..=360.0)
             .show(ui, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
                     // 1. Data File
@@ -2044,7 +2119,7 @@ impl ArmCurveApp {
         egui::CentralPanel::default().show(ui, |ui| {
             let plotted = self.build_plotted_specimens();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Reset Zoom").clicked() {
                     self.plot_state.bounds =
                         Some(compute_auto_bounds(&plotted, &self.plot_state));
@@ -2057,15 +2132,12 @@ impl ArmCurveApp {
                 if ui.button("Next (E) ▶").clicked() {
                     self.select_specimen_by_offset(1);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.colored_label(
-                        Color32::from_rgb(156, 163, 175),
-                        RichText::new(
-                            "Drag: Pan • Scroll: Zoom • Dbl-Click: Reset • Alt: X Cursor",
-                        )
+                ui.add_space(6.0);
+                ui.colored_label(
+                    Color32::from_rgb(156, 163, 175),
+                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click: Reset • Alt: X Cursor")
                         .size(11.0),
-                    );
-                });
+                );
             });
 
             ui.add_space(4.0);

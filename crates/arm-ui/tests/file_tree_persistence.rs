@@ -1,0 +1,160 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Once;
+
+use arm_ui::app::{App, Mode};
+use egui::{Context, FullOutput, Pos2, RawInput, Rect, Shape, Vec2};
+
+static CFG_INIT: Once = Once::new();
+
+fn init_isolated_xdg() {
+    CFG_INIT.call_once(|| {
+        let cfg = std::env::temp_dir().join(format!("arm_ui_ix_cfg_{}", std::process::id()));
+        let _ = fs::create_dir_all(&cfg);
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &cfg);
+            std::env::set_var("ARM_STUDIO_NO_UPDATE_CHECK", "1");
+        }
+    });
+}
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("arm_ui_ix_data_{tag}_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect)>) {
+    fn walk(s: &Shape, out: &mut Vec<(String, Rect)>) {
+        match s {
+            Shape::Text(t) => {
+                out.push((
+                    t.galley.job.text.clone(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+            Shape::Vec(v) => {
+                for c in v {
+                    walk(c, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        walk(&cs.shape, out);
+    }
+}
+
+fn render_once(ctx: &Context, app: &mut App) -> FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| {
+        app.apply_tab_style(ui.ctx());
+        egui::CentralPanel::default().show(ui, |ui| app.ui_tab(ui));
+    });
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn arm_file_tree_nested_jr6_persists_last_file_and_stays_visible_in_aniso() {
+    init_isolated_xdg();
+    let root = temp_data_dir("nested");
+    let sub_demag = root.join("demag_sub");
+    let sub_aniso = root.join("aniso_sub");
+    fs::create_dir_all(&sub_demag).unwrap();
+    fs::create_dir_all(&sub_aniso).unwrap();
+
+    // Valid JR6 demagnetization lines (free format / fixed): NRM, AD10, AD20
+    let demag_jr6 = sub_demag.join("sample_demag.jr6");
+    let demag_content = "\
+SPEC01    NRM       1.00  0.50  0.20  -3   0   0   0  90   0   0   0  90\n\
+SPEC01    AD10      0.80  0.40  0.15  -3   0   0   0  90   0   0   0  90\n\
+SPEC01    AD20      0.50  0.25  0.10  -3   0   0   0  90   0   0   0  90\n";
+    fs::write(&demag_jr6, demag_content).unwrap();
+
+    // Valid 6-position Rema6 AIRM JR6 file (U1..U6 direction labels)
+    let aniso_jr6 = sub_aniso.join("sample_airm.jr6");
+    let aniso_content = "\
+SPEC_A    U1       1.00  0.10  0.10  -3   0   0   0  90   0   0   0  90\n\
+SPEC_A    U2      -1.00 -0.10 -0.10  -3   0   0   0  90   0   0   0  90\n\
+SPEC_A    U3       0.10  1.20  0.10  -3   0   0   0  90   0   0   0  90\n\
+SPEC_A    U4      -0.10 -1.20 -0.10  -3   0   0   0  90   0   0   0  90\n\
+SPEC_A    U5       0.10  0.10  0.80  -3   0   0   0  90   0   0   0  90\n\
+SPEC_A    U6      -0.10 -0.10 -0.80  -3   0   0   0  90   0   0   0  90\n";
+    fs::write(&aniso_jr6, aniso_content).unwrap();
+
+    let ctx = Context::default();
+    ctx.begin_pass(RawInput::default());
+    let mut app = App::new_embedded(&ctx, vec![]);
+
+    // 1. Open root folder -> nested .jr6 files are scanned & visible in left tree.
+    app.set_browser_dir(root.clone());
+    let out_folder = render_once(&ctx, &mut app);
+    let mut texts = Vec::new();
+    collect_texts(&out_folder.shapes, &mut texts);
+    assert!(
+        texts.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
+        "left Files header missing in ARM"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 350.0),
+        "Open Folder button missing in ARM tree"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0),
+        "nested demag .jr6 should be auto-expanded and shown when folder is opened"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t.contains("sample_airm.jr6") && r.max.x < 350.0),
+        "nested airm .jr6 should be auto-expanded and shown when folder is opened"
+    );
+
+    // 2. Open demag .jr6 via open_preview -> keeps ancestor root folder & persists last file across restart.
+    app.open_preview(vec![demag_jr6.clone()]);
+    assert_eq!(app.prefs.file.as_ref(), Some(&demag_jr6));
+    assert_eq!(app.prefs.browser_dir.as_ref(), Some(&root));
+    app.save_on_exit();
+
+    let ctx2 = Context::default();
+    ctx2.begin_pass(RawInput::default());
+    let mut app_reloaded = App::new_embedded(&ctx2, vec![]);
+    assert_eq!(
+        app_reloaded.prefs.file.as_ref(),
+        Some(&demag_jr6),
+        "ARM must persist last opened demag .jr6 file"
+    );
+    assert!(
+        !app_reloaded.pv_specs.is_empty(),
+        "reloaded ARM must load specimens of last opened file"
+    );
+    let out_rel = render_once(&ctx2, &mut app_reloaded);
+    let mut texts_rel = Vec::new();
+    collect_texts(&out_rel.shapes, &mut texts_rel);
+    assert!(
+        texts_rel.iter().any(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0),
+        "reloaded file must appear in left filetree"
+    );
+
+    // 3. Select anisotropy .jr6 -> tree stays visible in Mode::Aniso & persists across restart.
+    app_reloaded.select_file_path(aniso_jr6.clone());
+    assert_eq!(app_reloaded.mode, Mode::Aniso);
+    let out_aniso = render_once(&ctx2, &mut app_reloaded);
+    let mut texts_aniso = Vec::new();
+    collect_texts(&out_aniso.shapes, &mut texts_aniso);
+    assert!(
+        texts_aniso.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
+        "leftmost Files tree must stay visible on Mode::Aniso page"
+    );
+    app_reloaded.save_on_exit();
+
+    let ctx3 = Context::default();
+    ctx3.begin_pass(RawInput::default());
+    let app_reloaded_aniso = App::new_embedded(&ctx3, vec![]);
+    assert_eq!(app_reloaded_aniso.prefs.file.as_ref(), Some(&aniso_jr6));
+    assert_eq!(app_reloaded_aniso.prefs.aniso_files, vec![aniso_jr6]);
+}

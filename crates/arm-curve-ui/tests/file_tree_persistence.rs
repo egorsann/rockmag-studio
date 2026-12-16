@@ -1,0 +1,116 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Once;
+
+use arm_curve_ui::ArmCurveApp;
+use egui::{Context, FullOutput, Pos2, RawInput, Rect, Shape, Vec2};
+
+static CFG_INIT: Once = Once::new();
+
+fn init_isolated_xdg() {
+    CFG_INIT.call_once(|| {
+        let cfg = std::env::temp_dir().join(format!("arm_curve_ix_cfg_{}", std::process::id()));
+        let _ = fs::create_dir_all(&cfg);
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &cfg);
+            std::env::set_var("ARM_CURVE_STUDIO_NO_UPDATE_CHECK", "1");
+        }
+    });
+}
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("arm_curve_ix_data_{tag}_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect)>) {
+    fn walk(s: &Shape, out: &mut Vec<(String, Rect)>) {
+        match s {
+            Shape::Text(t) => {
+                out.push((
+                    t.galley.job.text.clone(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+            Shape::Vec(v) => {
+                for c in v {
+                    walk(c, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        walk(&cs.shape, out);
+    }
+}
+
+fn render_once(ctx: &Context, app: &mut ArmCurveApp) -> FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| {
+        app.apply_tab_style(ui.ctx());
+        egui::CentralPanel::default().show(ui, |ui| app.ui_tab(ui));
+    });
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn arm_curve_left_file_tree_opens_folders_and_persists_last_file() {
+    init_isolated_xdg();
+    let root = temp_data_dir("nested");
+    let sub = root.join("batch_jr6");
+    fs::create_dir_all(&sub).unwrap();
+    let jr6 = sub.join("curve_sample.jr6");
+    let jr6_content = "\
+S01       NRM      0.010 0.005 0.002  -3   0   0   0  90   0   0   0  90\n\
+S01       AD10     0.200 0.050 0.020  -3   0   0   0  90   0   0   0  90\n\
+S01       AD50     0.600 0.120 0.040  -3   0   0   0  90   0   0   0  90\n\
+S01       AD200    0.900 0.180 0.060  -3   0   0   0  90   0   0   0  90\n";
+    fs::write(&jr6, jr6_content).unwrap();
+
+    // Passing a folder directly to new_embedded opens the folder tree and loads the nested JR6 file.
+    let ctx = Context::default();
+    ctx.begin_pass(RawInput::default());
+    let mut app = ArmCurveApp::new_embedded(&ctx, Some(root.clone()));
+
+    let out = render_once(&ctx, &mut app);
+    let mut texts = Vec::new();
+    collect_texts(&out.shapes, &mut texts);
+
+    assert!(
+        texts.iter().any(|(t, r)| t == "Files" && r.max.x < 300.0),
+        "leftmost Files tree bar missing in ARM Curve"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 300.0),
+        "Open Folder button missing in ARM Curve tree"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t.contains("curve_sample.jr6") && r.max.x < 300.0),
+        "nested .jr6 file must appear in left filetree when folder is opened"
+    );
+    assert!(
+        texts.iter().any(|(t, _)| t == "S01"),
+        "nested .jr6 specimen S01 should load automatically from opened folder"
+    );
+    app.save_on_exit();
+
+    // Restart with None -> restores last opened file & its parent folder tree.
+    let ctx2 = Context::default();
+    ctx2.begin_pass(RawInput::default());
+    let mut reloaded = ArmCurveApp::new_embedded(&ctx2, None);
+    let out2 = render_once(&ctx2, &mut reloaded);
+    let mut texts2 = Vec::new();
+    collect_texts(&out2.shapes, &mut texts2);
+    assert!(
+        texts2.iter().any(|(t, r)| t.contains("curve_sample.jr6") && r.max.x < 300.0),
+        "last opened .jr6 should persist and appear in left filetree after restart"
+    );
+    assert!(texts2.iter().any(|(t, _)| t == "S01"));
+}
