@@ -1829,6 +1829,7 @@ impl App {
                         v.reset();
                     }
                     self.aniso_zoom.reset();
+                    self.zoom = None;
                 }
             }
         }

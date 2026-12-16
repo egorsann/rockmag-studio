@@ -87,7 +87,7 @@ pub struct ArmCurveApp {
     // Live-editable Field cell drafts keyed by step.index
     field_drafts: HashMap<usize, String>,
 
-    plot_state: PlotState,
+    pub plot_state: PlotState,
     status_msg: String,
     error_banner: Option<String>,
 
@@ -714,8 +714,14 @@ impl ArmCurveApp {
         if !self.embedded && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home))
+            || (!self.about_open
+                && !egui::Popup::is_any_open(ctx)
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+        {
             let plotted = self.build_plotted_specimens();
+            self.plot_state.box_drag_start = None;
             self.plot_state.bounds = Some(compute_auto_bounds(&plotted, &self.plot_state));
         }
 
@@ -1111,7 +1117,7 @@ impl ArmCurveApp {
                     }
                 });
                 ui.menu_button("View", |ui| {
-                    if ui.button("Reset Plot Zoom   (Home)").clicked() {
+                    if ui.button("Reset Plot Zoom   (Esc / Home)").clicked() {
                         ui.close();
                         let plotted = self.build_plotted_specimens();
                         self.plot_state.bounds =
@@ -2148,7 +2154,7 @@ impl ArmCurveApp {
                 ui.add_space(6.0);
                 ui.colored_label(
                     Color32::from_rgb(156, 163, 175),
-                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click: Reset • Alt: X Cursor")
+                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click / Esc: Reset • Alt: X Cursor")
                         .size(11.0),
                 );
             });

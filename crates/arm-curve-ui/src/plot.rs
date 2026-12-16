@@ -584,9 +584,17 @@ pub fn render_plot(
     }
 
     if response.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.0 {
-            let factor = if scroll_y > 0.0 { 0.86 } else { 1.16 };
+        let (zd, scroll_y) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
+        // Scale by smooth scroll magnitude so one wheel notch zooms ~10-12% total instead of
+        // compounding ~15% per animation frame across multi-frame scroll smoothing.
+        let factor_opt = if (zd - 1.0).abs() > 1e-4 {
+            Some((1.0 / (zd as f64).powf(0.7)).clamp(0.85, 1.18))
+        } else if scroll_y.abs() > 0.01 {
+            Some((-scroll_y as f64 * 0.0028).exp().clamp(0.85, 1.18))
+        } else {
+            None
+        };
+        if let Some(factor) = factor_opt {
             let cursor = response.hover_pos().unwrap_or(main_rect.center());
             let in_sub = sub_rect.is_some_and(|sr| sr.contains(cursor));
             let ref_rect = if in_sub { sub_rect.unwrap() } else { main_rect };
