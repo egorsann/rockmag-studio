@@ -171,8 +171,8 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         "leftmost Files tree must stay visible on Mode::Aniso page"
     );
     assert!(
-        texts_aniso.iter().any(|(t, _)| t == "Sub-specimens"),
-        "the sub-specimen tree must be drawn on the Anisotropy page and follow the specimen bar"
+        !texts_aniso.iter().any(|(t, _)| t == "Sub-specimens"),
+        "the Anisotropy tab keeps only the specimen bar and the anisotropy panel - no middle cube tree"
     );
     // The anisotropy bar hides its open buttons once files are loaded; the File menu carries them.
     assert!(

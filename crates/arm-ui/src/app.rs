@@ -1823,24 +1823,27 @@ impl App {
                 self.prefs.browser_w = w;
             }
         }
-        // The sub-specimen tree is on every page - the Anisotropy tab included - and follows whatever file
-        // the specimen bar points at (user decision 2026-12-17): switching a specimen switches its cubes.
-        if !self.prefs.tree2_open {
-            egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
-                if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
-                    self.prefs.tree2_open = true;
+        // The sub-specimen tree follows whatever file the specimen bar points at on every page except the
+        // Anisotropy tab: there the user wants only the specimen bar and the anisotropy panel ("left and
+        // rightmost ones", 2026-12-17), so a third column would be dead weight.
+        if !matches!(self.mode, Mode::Aniso) {
+            if !self.prefs.tree2_open {
+                egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
+                    if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
+                        self.prefs.tree2_open = true;
+                    }
+                });
+            } else {
+                let r = egui::Panel::left("arm_tree_cubes")
+                    .resizable(true)
+                    .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
+                    .min_size(140.0)
+                    .max_size(400.0)
+                    .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
+                let w = r.response.rect.width().round();
+                if (w - self.prefs.tree2_w).abs() > 1.0 {
+                    self.prefs.tree2_w = w;
                 }
-            });
-        } else {
-            let r = egui::Panel::left("arm_tree_cubes")
-                .resizable(true)
-                .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
-                .min_size(140.0)
-                .max_size(400.0)
-                .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
-            let w = r.response.rect.width().round();
-            if (w - self.prefs.tree2_w).abs() > 1.0 {
-                self.prefs.tree2_w = w;
             }
         }
     }
