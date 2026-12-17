@@ -6,7 +6,6 @@ mod prefs;
 mod update;
 
 use ams_ui::AmsApp;
-use arm_curve_ui::ArmCurveApp;
 use arm_ui::ArmApp;
 use eframe::egui;
 use prefs::{GlobalTheme, Prefs, StudioTab};
@@ -32,9 +31,6 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
         if has_ext(&["cur", "clw"]) {
             return StudioTab::Tx;
         }
-        if has_ext(&["rmg", "rsy"]) {
-            return StudioTab::ArmCurve;
-        }
         // a folder of specimens (.ams, or an Anisoft 4.2 .ran) belongs to the AMS tab, not to ARM behind it
         if has_ext(&["ams", "ran"]) {
             return StudioTab::Ams;
@@ -49,7 +45,6 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
     {
         Some("ams") | Some("ran") => StudioTab::Ams,
         Some("cur" | "clw") => StudioTab::Tx,
-        Some("rmg" | "rsy") => StudioTab::ArmCurve,
         _ => StudioTab::Arm,
     }
 }
@@ -65,8 +60,7 @@ fn route_for_file(path: &std::path::Path) -> Option<StudioTab> {
     {
         Some("ams") | Some("ran") => Some(StudioTab::Ams),
         Some("cur") | Some("clw") => Some(StudioTab::Tx),
-        Some("rmg") | Some("rsy") => Some(StudioTab::ArmCurve),
-        Some("jr6") | Some("jra") | Some("rs3") => Some(StudioTab::Arm),
+        Some("jr6") | Some("jra") | Some("rs3") | Some("rmg") | Some("rsy") => Some(StudioTab::Arm),
         _ => None,
     }
 }
@@ -122,7 +116,6 @@ struct RockMagStudio {
     prefs: Prefs,
     ams: Option<AmsApp>,
     arm: Option<ArmApp>,
-    curve: Option<ArmCurveApp>,
     tx: Option<TxApp>,
     updater: Updater,
     close_prompt: Option<String>,
@@ -166,7 +159,6 @@ impl RockMagStudio {
             prefs,
             ams: None,
             arm: None,
-            curve: None,
             tx: None,
             updater: Updater::default(),
             close_prompt: None,
@@ -252,20 +244,6 @@ impl RockMagStudio {
                     a.apply_tab_style(ctx);
                 }
             }
-            StudioTab::ArmCurve => {
-                if self.curve.is_none() {
-                    let app = ArmCurveApp::new_embedded(ctx, self.startup_for(StudioTab::ArmCurve));
-                    self.curve = Some(app);
-                    if let Some(th) = self.prefs.theme {
-                        if let Some(c) = self.curve.as_mut() {
-                            c.set_global_theme(ctx, th.is_dark());
-                        }
-                    }
-                }
-                if let Some(a) = &self.curve {
-                    a.apply_tab_style(ctx);
-                }
-            }
             StudioTab::Tx => {
                 if self.tx.is_none() {
                     let app = TxApp::new_embedded(ctx, self.startup_for(StudioTab::Tx));
@@ -343,11 +321,6 @@ impl RockMagStudio {
                         a.open_paths(vec![p.clone()]);
                     }
                 }
-                StudioTab::ArmCurve => {
-                    if let Some(a) = self.curve.as_mut() {
-                        a.open_dropped(p.clone());
-                    }
-                }
                 StudioTab::Tx => {
                     if let Some(a) = self.tx.as_mut() {
                         a.open_dropped(p.clone());
@@ -387,9 +360,6 @@ impl eframe::App for RockMagStudio {
         if let Some(ref mut a) = self.arm {
             a.save_on_exit();
         }
-        if let Some(ref mut a) = self.curve {
-            a.save_on_exit();
-        }
         if let Some(ref mut a) = self.tx {
             a.save_on_exit();
         }
@@ -411,9 +381,6 @@ impl RockMagStudio {
         }
         if let Some(r) = self.arm.as_mut() {
             r.set_global_theme(ctx, dark);
-        }
-        if let Some(c) = self.curve.as_mut() {
-            c.set_global_theme(ctx, dark);
         }
         if let Some(t) = self.tx.as_mut() {
             t.set_global_theme(ctx, dark);
@@ -469,7 +436,7 @@ impl RockMagStudio {
             }
         }
 
-        // Ctrl+1..4 sheet switching shortcuts; held back while a text field has the keyboard so typing never jumps tabs
+        // Ctrl+1..3 sheet switching shortcuts; held back while a text field has the keyboard so typing never jumps tabs
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
                 self.switch_tab(&ctx, StudioTab::Ams);
@@ -478,9 +445,6 @@ impl RockMagStudio {
                 self.switch_tab(&ctx, StudioTab::Arm);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
-                self.switch_tab(&ctx, StudioTab::ArmCurve);
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
                 self.switch_tab(&ctx, StudioTab::Tx);
             }
         }
@@ -658,11 +622,6 @@ impl RockMagStudio {
                         a.ui_tab(ui);
                     }
                 }
-                StudioTab::ArmCurve => {
-                    if let Some(ref mut a) = self.curve {
-                        a.ui_tab(ui);
-                    }
-                }
                 StudioTab::Tx => {
                     if let Some(ref mut a) = self.tx {
                         a.ui_tab(ui);
@@ -758,7 +717,7 @@ impl RockMagStudio {
                     ui.strong(format!("RockMag Studio v{}", update::CURRENT));
                     ui.label(format!("Repository: github.com/{}", update::REPO));
                     ui.separator();
-                    ui.label("Modules (Ctrl+1..4):");
+                    ui.label("Modules (Ctrl+1..3):");
                     for (idx, tab) in StudioTab::ALL.iter().enumerate() {
                         ui.label(format!("  {} — {} (Ctrl+{})", tab.label(), tab.subtitle(), idx + 1));
                     }
@@ -902,6 +861,7 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arm_ui::app::Mode as ArmMode;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rockmag_shell_test_{}_{tag}", std::process::id()));
@@ -936,8 +896,8 @@ mod tests {
         assert_eq!(tab_from_path(&mk("a.ran")), StudioTab::Ams);
         assert_eq!(tab_from_path(&mk("a.cur")), StudioTab::Tx);
         assert_eq!(tab_from_path(&mk("a.clw")), StudioTab::Tx);
-        assert_eq!(tab_from_path(&mk("a.rmg")), StudioTab::ArmCurve);
-        assert_eq!(tab_from_path(&mk("a.rsy")), StudioTab::ArmCurve);
+        assert_eq!(tab_from_path(&mk("a.rmg")), StudioTab::Arm);
+        assert_eq!(tab_from_path(&mk("a.rsy")), StudioTab::Arm);
         assert_eq!(tab_from_path(&mk("a.jr6")), StudioTab::Arm);
         assert_eq!(tab_from_path(&mk("notes.txt")), StudioTab::Arm);
     }
@@ -970,7 +930,7 @@ mod tests {
     fn route_for_drop_is_conservative() {
         assert_eq!(route_for_file(std::path::Path::new("x/one.ams")), Some(StudioTab::Ams));
         assert_eq!(route_for_file(std::path::Path::new("x/one.CUR")), Some(StudioTab::Tx));
-        assert_eq!(route_for_file(std::path::Path::new("x/one.rmg")), Some(StudioTab::ArmCurve));
+        assert_eq!(route_for_file(std::path::Path::new("x/one.rmg")), Some(StudioTab::Arm));
         assert_eq!(route_for_file(std::path::Path::new("x/one.jra")), Some(StudioTab::Arm));
         assert_eq!(route_for_file(std::path::Path::new("x/map.qgs")), None);
         assert_eq!(route_for_file(std::path::Path::new("x/readme.txt")), None);
@@ -1207,7 +1167,16 @@ mod tests {
     /// Rows are discovered from the frame (not hardcoded), so a menu that grows or shrinks
     /// without anyone touching this test still gets walked; rows with a known outcome get
     /// asserted, every other row is checked for safety (frame renders, no panic).
+    /// No native window over anyone's desktop from an audit walk: block both fdialog types and
+    /// set the env the raw rfd call sites check, so a suite can never leak a file dialog.
+    fn block_all_desktop_dialogs() {
+        std::env::set_var("ROCKMAG_HEADLESS_AUDIT", "1");
+        ams_ui::fdialog::block_dialogs(true);
+        arm_ui::fdialog::block_dialogs(true);
+    }
+
     fn audit_one_tab(tab: StudioTab, min_rows: usize) {
+        block_all_desktop_dialogs();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut clock = 0.1f64;
         std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
@@ -1308,14 +1277,13 @@ mod tests {
     #[test]
     fn audit_arm_menu_rows() { audit_one_tab(StudioTab::Arm, 15); }
     #[test]
-    fn audit_curve_menu_rows() { audit_one_tab(StudioTab::ArmCurve, 6); }
-    #[test]
     fn audit_tx_menu_rows() { audit_one_tab(StudioTab::Tx, 8); }
 
     /// The shell's own menus (Settings / Theme on the right of the menu bar) are options too:
     /// walk them like the tab menus; every row is discovered from the painted frame.
     #[test]
     fn audit_shell_settings_and_theme_rows() {
+        block_all_desktop_dialogs();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut clock = 0.1f64;
         std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
@@ -1796,17 +1764,54 @@ mod tests {
             out.textures_delta.clear();
         }
 
-        step(&mut app, &ctx, vec![key_event(egui::Key::Num4)], false);
-        assert_eq!(app.prefs.active_tab, StudioTab::Tx);
         step(&mut app, &ctx, vec![key_event(egui::Key::Num3)], false);
-        assert_eq!(app.prefs.active_tab, StudioTab::ArmCurve);
+        assert_eq!(app.prefs.active_tab, StudioTab::Tx);
         step(&mut app, &ctx, vec![key_event(egui::Key::Num2)], false);
         assert_eq!(app.prefs.active_tab, StudioTab::Arm);
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num1)], false);
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
 
-        // Give a text input focus first, then send Ctrl+1: it must NOT switch tabs while editing text.
+        // Give a text input focus first, then send Ctrl+2: it must NOT switch tabs while editing text.
         step(&mut app, &ctx, vec![], true);
-        step(&mut app, &ctx, vec![key_event(egui::Key::Num1)], true);
-        assert_eq!(app.prefs.active_tab, StudioTab::Arm);
+        step(&mut app, &ctx, vec![key_event(egui::Key::Num2)], true);
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
+    }
+
+    #[test]
+    fn arm_acquisition_subtab_switches_curve_views() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_acq_subtab"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        app.switch_tab(&ctx, StudioTab::Arm);
+        let mut clock = 0.1f64;
+        for _ in 0..4 {
+            clock += 0.05;
+            frame_events(&mut app, &ctx, clock, vec![]);
+        }
+        let base = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        let subtab = find_text_rects(&base, "Acquisition test")
+            .first()
+            .copied()
+            .expect("ARM tab must show Acquisition test sub-tab");
+        click_at(&mut app, &ctx, &mut clock, subtab.center());
+        let acq_frame = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        assert_eq!(app.arm.as_ref().unwrap().mode, ArmMode::Acquisition);
+
+        for (label, expected) in [
+            ("DC acquisition", arm_curve_core::linearity::AnalysisMode::DcLinearity),
+            ("AC acquisition", arm_curve_core::linearity::AnalysisMode::AcSaturation),
+            ("Demag curve", arm_curve_core::linearity::AnalysisMode::AfDemag),
+        ] {
+            let btn = find_text_rects(&acq_frame, label)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("Acquisition test toolbar missing {label}"));
+            click_at(&mut app, &ctx, &mut clock, btn.center());
+            frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            assert_eq!(app.arm.as_ref().unwrap().curve.curve_view(), expected);
+        }
     }
 
     #[test]
@@ -1820,7 +1825,7 @@ mod tests {
         for tab in StudioTab::ALL {
             app.switch_tab(&ctx, tab);
         }
-        assert!(app.ams.is_some() && app.arm.is_some() && app.curve.is_some() && app.tx.is_some());
+        assert!(app.ams.is_some() && app.arm.is_some() && app.tx.is_some());
 
         app.apply_global_theme(&ctx, true);
         assert_eq!(app.prefs.theme, Some(GlobalTheme::Dark));

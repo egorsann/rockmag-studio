@@ -5,7 +5,7 @@ pub mod icon;
 pub mod plots;
 
 mod core_view;
-mod fdialog;
+pub mod fdialog;
 mod hyper;
 mod hyper_py;
 pub mod icons;

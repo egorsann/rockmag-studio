@@ -831,6 +831,9 @@ impl TxApp {
     // Folder open dialog
     // -----------------------------------------------------------------------
     fn open_folder_dialog(&mut self) {
+        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+            return; // headless audit: no native window over anyone's desktop
+        }
         if let Some(dir) = rfd::FileDialog::new()
             .set_title("Open root folder of runs")
             .pick_folder()
@@ -869,6 +872,9 @@ impl TxApp {
     // PNG export dialog (save location)
     // -----------------------------------------------------------------------
     fn export_plot_png_dialog(&mut self) {
+        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+            return; // headless audit: no native window over anyone's desktop
+        }
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Save plot as PNG")
             .add_filter("PNG", &["png"])

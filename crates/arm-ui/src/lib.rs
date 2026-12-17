@@ -7,7 +7,7 @@ pub mod shot;
 
 mod aniso_ui;
 mod collection;
-mod fdialog;
+pub mod fdialog;
 mod group;
 mod plots;
 mod script;
