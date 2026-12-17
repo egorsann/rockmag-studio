@@ -178,10 +178,10 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     let app_reloaded_aniso = App::new_embedded(&ctx3, vec![]);
     assert_eq!(app_reloaded_aniso.prefs.file.as_ref(), Some(&aniso_jr6));
     assert_eq!(app_reloaded_aniso.prefs.aniso_files, vec![aniso_jr6]);
-    // Selecting a file without an anisotropy run in the specimen bar leaves the Anisotropy page for that
-    // file's own specimens, so the sub-specimen tree follows the selection.
+    // Selecting a file without an anisotropy run in the specimen bar loads it but keeps the Anisotropy tab
+    // open - the page never switches under the selection.
     app_reloaded.select_file_path(demag_jr6.clone());
-    assert_eq!(app_reloaded.mode, Mode::Preview);
+    assert_eq!(app_reloaded.mode, Mode::Aniso, "the tab that was open stays open when a specimen is switched");
     assert!(!app_reloaded.pv_specs.is_empty(), "the demagnetization file must load its specimens");
 
     // With nothing loaded the anisotropy bar keeps its open buttons to fill the empty space.

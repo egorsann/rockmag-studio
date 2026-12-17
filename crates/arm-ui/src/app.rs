@@ -1076,12 +1076,9 @@ impl App {
                 self.pv_files = vec![p];
                 self.pv_specs = specs;
                 self.br_error = None;
-                // A file picked in the specimen bar follows the user off the Anisotropy page when it has no
-                // anisotropy run of its own: the sub-specimen tree then shows its cubes, so the selection
-                // always switches what the second bar lists (user decision 2026-12-17).
-                if self.mode == Mode::Aniso {
-                    self.mode = Mode::Preview;
-                }
+                // The selection never switches the page: whichever tab was open stays open when a specimen
+                // file is picked in the specimen bar (user decision 2026-12-17, second pass). The file's
+                // specimens load either way, so returning to Specimen plots shows them.
             }
             Err(e) => {
                 self.pv_specs = vec![];
