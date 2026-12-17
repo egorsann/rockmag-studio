@@ -192,7 +192,9 @@ fn card(ui: &mut Ui, selected: bool, title: &str, example: &str, tip: &str, dark
     let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let mut clicked = false;
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 30.0).max(160.0);
+        // Capped, not free-running: a row whose width is the window's own available width makes
+        // the window chase its content forever ("grows until it reaches the screen width").
+        let w = (ui.available_width() - 30.0).clamp(160.0, 680.0);
         let r = egui::Frame::new()
             .fill(if selected { accent.gamma_multiply(if dark { 0.22 } else { 0.12 }) } else { Color32::TRANSPARENT })
             .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { accent } else { line }))
@@ -207,7 +209,7 @@ fn card(ui: &mut Ui, selected: bool, title: &str, example: &str, tip: &str, dark
                 ui.label(RichText::new(example).monospace().small().weak());
             });
         clicked = ui.interact(r.response.rect, ui.make_persistent_id(("pj-card", title)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-        super::info_icon(ui, tip);
+        super::info_icon_at(ui, tip, 16.0); // card titles are drawn at .size(16.0)
     });
     clicked
 }
@@ -231,10 +233,15 @@ impl App {
         let mut pj = std::mem::take(&mut self.pj);
         self.base_window(ctx, "Recombine", W_RECOMB_ASK, Vec2::new(700.0, 560.0)).open(&mut open).resizable(true).show(ctx, |ui| {
             tools_ui::pop_style(ui, 1.2);
+            if std::env::var("ROCKMAG_QA_LOG").is_ok() {
+                use std::io::Write;
+                let mut e = std::io::stderr();
+                let _ = writeln!(e, "QA win ppp={} avail={} rect_w={}", ui.ctx().pixels_per_point(), ui.available_width(), ui.min_rect().width());
+            }
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Are you combining in- and out-of-phase data into one or multiple full .ams datasets?").strong().size(19.0));
-                super::info_icon(ui, "A full .ams file holds the in-phase and the out-of-phase measurement of every specimen. Some exports keep the two phases in separate files (an in-phase file and an out-of-phase file, or Anisoft 4.2's X.ran and X_Im.ran). This tool joins them again. Your original files are never changed: the full files are saved where you say.");
+                super::info_icon_at(ui, "A full .ams file holds the in-phase and the out-of-phase measurement of every specimen. Some exports keep the two phases in separate files (an in-phase file and an out-of-phase file, or Anisoft 4.2's X.ran and X_Im.ran). This tool joins them again. Your original files are never changed: the full files are saved where you say.", 19.0);
             });
             if card(ui, pj.goal == Goal::One, "One full dataset", "in-phase file  +  out-of-phase file   ->   one full .ams", "You have one file with the in-phase data of your specimens and one file with their out-of-phase data (the same specimens). You pick the two files and get one full .ams.", dark) {
                 pj.goal = Goal::One;
@@ -249,7 +256,7 @@ impl App {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Which file type are your files?").strong().size(16.0));
-                    super::info_icon(ui, ".ams is written by the Kappabridge software and Anisoft 6. .ran is the older Anisoft 4.2 format with one phase per file. Both are read; the result is always a .ams file.");
+                    super::info_icon_at(ui, ".ams is written by the Kappabridge software and Anisoft 6. .ran is the older Anisoft 4.2 format with one phase per file. Both are read; the result is always a .ams file.", 16.0);
                 });
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::selectable(pj.kind == Kind::Ams, RichText::new(".ams").size(15.0)).min_size(Vec2::new(90.0, 32.0))).clicked() {
@@ -262,7 +269,7 @@ impl App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
+                tools_ui::fill_width(ui, 680.0); // same cap as the cards above
                 cancel = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(0.0, 38.0))).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     go = ui.add(egui::Button::new(RichText::new("Continue").strong().color(Color32::WHITE)).fill(blue(dark)).min_size(Vec2::new(160.0, 38.0))).clicked();

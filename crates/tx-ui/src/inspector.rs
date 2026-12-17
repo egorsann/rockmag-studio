@@ -47,26 +47,42 @@ fn section_title(ui: &mut Ui, title: &str) {
     );
 }
 
-fn notice_card(ui: &mut Ui, kind: &str, text: RichText) {
-    let pal = palette(ui.style().visuals.dark_mode);
-    let (fg, bg) = match kind {
-        "ok" => (pal.ok_fg, pal.ok_bg),
-        "warn" => (pal.warn_fg, pal.warn_bg),
-        _ => (pal.text_muted, pal.panel_alt),
-    };
-    egui::Frame::group(ui.style())
-        .fill(bg)
-        .stroke(Stroke::new(1.0, fg.gamma_multiply(0.5)))
-        .inner_margin(Margin::same(6))
-        .corner_radius(CornerRadius::same(4))
-        .show(ui, |ui| {
-            let icon = match kind { "ok" => "✓", "warn" => "⚠", _ => "ℹ" };
-            ui.horizontal(|ui| {
-                ui.colored_label(fg, icon);
-                ui.label(text.color(fg));
-            });
-        });
+/// Info notes collected while the card body is built, listed together at the bottom in one
+/// small-font block instead of callout cards scattered through the flow (user report).
+/// Diagnostic probe for the shell tests: (glyph rect, title rect, hovered?, clicked?) of the last frame.
+static CORR_GLYPH_PROBE: std::sync::Mutex<Option<(egui::Rect, egui::Rect, bool, bool, bool)>> =
+    std::sync::Mutex::new(None);
+
+pub fn corr_glyph_probe() -> Option<(egui::Rect, egui::Rect, bool, bool, bool)> {
+    CORR_GLYPH_PROBE.lock().unwrap().clone()
 }
+
+fn render_notes(ui: &mut Ui, notes: &[(String, String)]) {
+    if notes.is_empty() {
+        return;
+    }
+    let dark = ui.style().visuals.dark_mode;
+    let pal = palette(dark);
+    ui.add_space(6.0);
+    ui.separator();
+    for (kind, text) in notes {
+        let fg = match kind.as_str() {
+            "ok" => pal.ok_fg,
+            "warn" => pal.warn_fg,
+            _ => pal.text_muted,
+        };
+        ui.horizontal(|ui| {
+            let icon = crate::info_icon::info_icon_texture(ui.ctx(), dark);
+            ui.add(
+                egui::Image::from_texture(&icon)
+                    .fit_to_exact_size(egui::vec2(10.0, 10.0))
+                    .sense(egui::Sense::hover()),
+            );
+            ui.label(RichText::new(text).size(10.0).color(fg));
+        });
+    }
+}
+
 
 #[allow(dead_code)]
 fn soft_notice_with_ok(
@@ -252,9 +268,10 @@ fn dry_card(
             let current_smooth = state.smooth_for(&rid);
             if matches!(current_smooth, SmoothingMode::Stored) && has_stored {
                 let sn = tx_core::holder::stored_smoothing_n(&run.curve.rows);
-                notice_card(ui, "ok", RichText::new(
-                    format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1))
-                ));
+                render_notes(ui, &[(
+                    "ok".to_string(),
+                    format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1)),
+                )]);
             }
 
             // List of runs this holder corrects
@@ -341,8 +358,65 @@ fn correction_card(
         if cs.cold_count + cs.warm_count > 0 || cs.compare_mean.map(|m| m > 0.5).unwrap_or(false) { "soft" } else { "ok" }
     } else { "soft" };
 
-    // Collapsible header (entire header card acts as click target)
+    // The glyph beside the card title says what the status means, not just that something does:
+    // which run was matched, how the match was made, and where to look when it needs attention.
+    // It opens this menu on click - hover-only left the user clicking a dead circle twice over.
+    let header_tip = match status_kind {
+        "ok" => format!("Corrected against a matched empty-holder run — {summary}. Open the card for the numbers."),
+        "warn" => format!("{summary}. Match an empty-holder run in the card below to correct this curve."),
+        _ if summary.starts_with('✓') => {
+            format!("Matched automatically — {summary}. The constraint is weak; check the card before trusting it.")
+        }
+        _ => format!("{summary}. Store a correction in the card once an empty-holder run is measured."),
+    };
+    let detail_lines: Vec<String> = {
+        let mut v = vec![format!("** {}", summary), String::new(), header_tip.clone()];
+        if let Some(ref cs) = corr_ref {
+            v.push(format!(
+                "Holder window matched: {:.1} … {:.1} °C",
+                cs.holder_tmin, cs.holder_tmax
+            ));
+            v.push(format!("Steps matched cold / warm: {} / {}", cs.cold_count, cs.warm_count));
+            if let Some(m) = cs.compare_mean {
+                v.push(format!("Mean ratio (corrected ÷ raw): {:.3}", m));
+            }
+            v.push(if cs.has_cout {
+                "A corrected curve is stored for this run.".to_string()
+            } else {
+                "No corrected curve stored yet - the card below can make one.".to_string()
+            });
+        }
+        if let Some(ref pi) = pair_info {
+            v.push(format!(
+                "Pairing: {} ({}).",
+                tidy::stem_of(&pi.0.main_path),
+                if pi.1 { "automatic" } else { "chosen by hand" }
+            ));
+        }
+        v.push(String::new());
+        v.push("The controls for this run live in the card below.".to_string());
+        v
+    };
+
+    // Shared menu body for the status glyph; defined out here because the glyph is painted after
+    // the header toggle layer, outside the frame closure.
+    let show_detail = |ui: &mut Ui| {
+        for line in &detail_lines {
+            if line.is_empty() {
+                ui.separator();
+            } else if let Some(rest) = line.strip_prefix("** ") {
+                ui.strong(rest);
+            } else {
+                ui.label(line);
+            }
+        }
+    };
+
+    // Collapsible header. The whole-header click zone is split into two spans that skip the status
+    // glyph's column and are interacted AFTER the contents: last in, topmost at hover/click - yet
+    // the glyph keeps its own pixels because no span ever covers them.
     let is_open = state.corr_card_open;
+    let mut glyph_rect: Option<egui::Rect> = None;
     let header_resp = egui::Frame::group(ui.style())
         .inner_margin(Margin::same(6))
         .corner_radius(CornerRadius::same(6))
@@ -352,29 +426,64 @@ fn correction_card(
                 let chev = if is_open { "▼" } else { "▶" };
                 let label = RichText::new(format!("{}  EMPTY-HOLDER CORRECTION", chev))
                     .size(11.0).strong().color(pal.text_muted);
-                ui.label(label);
+                let title_r = ui.label(label);
 
-                let (icon_color, icon_txt) = match status_kind {
-                    "ok" => (Color32::from_rgb(34, 139, 34), "✓"),
-                    "warn" => (pal.warn_fg, "⚠"),
-                    _ => (pal.text_muted, "ℹ"),
+                // Chromeless button right in the flow: the horizontal layout centres it on the
+                // title row by construction, so it can never sag off the line again. Frameless
+                // because the default menu-button chrome painted a box no other circled-i carries.
+                let btn = match status_kind {
+                    "ok" => ui.add(
+                        egui::Button::new(RichText::new("✓").color(Color32::from_rgb(34, 139, 34)).strong())
+                            .frame(false),
+                    ),
+                    "warn" => ui.add(
+                        egui::Button::new(RichText::new("⚠").color(pal.warn_fg).strong()).frame(false),
+                    ),
+                    _ => {
+                        let dark = ui.visuals().dark_mode;
+                        let icon = crate::info_icon::info_icon_texture(ui.ctx(), dark);
+                        ui.add(
+                            egui::Button::image(
+                                egui::Image::from_texture(&icon).fit_to_exact_size(egui::vec2(13.0, 13.0)),
+                            )
+                            .frame(false),
+                        )
+                    }
                 };
-                ui.colored_label(icon_color, icon_txt);
+                let resp = btn.on_hover_text(header_tip.clone());
+                glyph_rect = Some(resp.rect);
+                *CORR_GLYPH_PROBE.lock().unwrap() = Some((
+                    resp.rect, title_r.rect, resp.hovered(), resp.clicked(), is_open,
+                ));
+                if resp.clicked() {
+                    let _ = egui::Popup::menu(&resp).show(|ui| show_detail(ui));
+                }
             });
 
             if !is_open {
                 ui.label(RichText::new(&summary).color(pal.text_dim).size(11.0));
             }
         });
-    let toggle_resp = ui
-        .interact(
-            header_resp.response.rect,
-            ui.scope_id().with("corr_card_toggle"),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if toggle_resp.clicked() {
-        state.corr_card_open = !is_open;
+    // Toggle spans: everything in the header except the glyph's column.
+    if let Some(g) = glyph_rect {
+        let h = header_resp.response.rect;
+        let spans = [
+            egui::Rect::from_min_max(h.min, egui::pos2((g.min.x - 2.0).max(h.min.x), h.max.y)),
+            egui::Rect::from_min_max(egui::pos2((g.max.x + 2.0).min(h.max.x), h.min.y), h.max),
+        ];
+        for (i, span) in spans.iter().enumerate() {
+            if !span.is_positive() { continue; }
+            let ti = ui
+                .interact(
+                    *span,
+                    ui.scope_id().with(("corr_card_toggle", i)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if ti.clicked() {
+                state.corr_card_open = !is_open;
+            }
+        }
     }
 
     if !state.corr_card_open { return action; }
@@ -384,11 +493,16 @@ fn correction_card(
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
+            let mut notes: Vec<(String, String)> = Vec::new();
             if cands.is_empty() {
-                notice_card(ui, "warn", RichText::new(format!(
-                    "No {} empty-holder run found. Put it in a 'holder' folder next to the data.",
-                    if run.kind_label == "HT" { "high-T (.cur)" } else { "low-T (.clw)" }
-                )));
+                notes.push((
+                    "warn".to_string(),
+                    format!(
+                        "No {} empty-holder run found. Put it in a 'holder' folder next to the data.",
+                        if run.kind_label == "HT" { "high-T (.cur)" } else { "low-T (.clw)" }
+                    ),
+                ));
+                render_notes(ui, &notes);
                 return;
             }
 
@@ -465,30 +579,35 @@ fn correction_card(
                 match smooth_now {
                     SmoothingMode::Stored if tx_core::holder::has_stored_smoothing(&rows_copy) => {
                         let sn = tx_core::holder::stored_smoothing_n(&rows_copy);
-                        notice_card(ui, "ok", RichText::new(
-                            format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1))
+                        notes.push((
+                            "ok".to_string(),
+                            format!("Using the smoothing stored in the file – a running mean of {} points.", sn.max(1)),
                         ));
                     }
                     SmoothingMode::None => {
-                        notice_card(ui, "warn", RichText::new(
-                            "Not smoothed: noise goes straight into every corrected curve."
+                        notes.push((
+                            "warn".to_string(),
+                            "Not smoothed: noise goes straight into every corrected curve.".to_string(),
                         ));
                     }
                     SmoothingMode::Smooth(n) => {
                         if tx_core::holder::has_stored_smoothing(&rows_copy) {
                             let sn = tx_core::holder::stored_smoothing_n(&rows_copy);
-                            notice_card(ui, "info", RichText::new(
-                                format!("The file stores smoothing (mean {}) – choose “From file” to use it.", sn.max(1))
+                            notes.push((
+                                "info".to_string(),
+                                format!("The file stores smoothing (mean {}) – choose “From file” to use it.", sn.max(1)),
                             ));
                         } else {
-                            notice_card(ui, "info", RichText::new(format!(
-                                "Running mean of {} points before subtraction.", n
-                            )));
+                            notes.push((
+                                "info".to_string(),
+                                format!("Running mean of {} points before subtraction.", n),
+                            ));
                         }
                     }
                     SmoothingMode::Stored => {
-                        notice_card(ui, "info", RichText::new(
-                            "No smoothing stored in the file – falling back to a running mean of 5 points."
+                        notes.push((
+                            "info".to_string(),
+                            "No smoothing stored in the file – falling back to a running mean of 5 points.".to_string(),
                         ));
                     }
                 }
@@ -563,11 +682,10 @@ fn correction_card(
                                 if !is_auto { "" } else { "" }, mean
                             )
                         };
-                        notice_card(
-                            ui,
-                            if mean < 0.1 { "ok" } else { "info" },
-                            RichText::new(msg),
-                        );
+                        notes.push((
+                            if mean < 0.1 { "ok" } else { "info" }.to_string(),
+                            msg,
+                        ));
                     }
                 }
 
@@ -575,13 +693,18 @@ fn correction_card(
                 if let (Some(rt), Some(dt)) = (run.timestamp_ms, dry.timestamp_ms) {
                     let days = ((dt - rt).abs() as f64 / DAY_MS).round() as f64;
                     if days > 30.0 {
-                        notice_card(ui, "warn", RichText::new(format!(
-                            "The empty holder was measured {:.0} days {} this run — the holder signal drifts.",
-                            days, if dt > rt { "later" } else { "earlier" }
-                        )));
+                        notes.push((
+                            "warn".to_string(),
+                            format!(
+                                "The empty holder was measured {:.0} days {} this run — the holder signal drifts.",
+                                days, if dt > rt { "later" } else { "earlier" }
+                            ),
+                        ));
                     }
                 }
             }
+
+            render_notes(ui, &notes);
         })
         .inner;
 
@@ -736,10 +859,13 @@ fn notes_card(
             // Foreign-notes amber banner
             if let Some(entry) = state.notes_map.get(&notes_key) {
                 if entry.foreign {
-                    notice_card(ui, "warn", RichText::new(format!(
-                        "{} already exists and is not a TX Studio notes file — left unchanged.",
-                        tidy::basename(&entry.path.display().to_string()),
-                    )));
+                    render_notes(ui, &[(
+                        "warn".to_string(),
+                        format!(
+                            "{} already exists and is not a TX Studio notes file — left unchanged.",
+                            tidy::basename(&entry.path.display().to_string()),
+                        ),
+                    )]);
                 }
             }
 
@@ -863,17 +989,22 @@ fn para_card(
             let pstate = state.para_state(run_id);
             match &pstate {
                 ParaState::NeedsCorrection => {
-                    notice_card(ui, "info", RichText::new("Needs an empty-holder correction first."));
+                    render_notes(ui, &[(
+                        "info".to_string(),
+                        "Needs an empty-holder correction first.".to_string(),
+                    )]);
                 }
                 ParaState::Blocked(reason) => {
-                    notice_card(ui, "info", RichText::new(reason.clone()));
+                    render_notes(ui, &[(
+                        "info".to_string(),
+                        reason.clone(),
+                    )]);
                 }
                 ParaState::Ready { candidates, .. } if candidates.is_empty() => {
-                    notice_card(
-                        ui,
-                        "info",
-                        RichText::new("No valid paramagnetic fit range found in this curve."),
-                    );
+                    render_notes(ui, &[(
+                        "info".to_string(),
+                        "No valid paramagnetic fit range found in this curve.".to_string(),
+                    )]);
                 }
                 ParaState::Ready { candidates, active } => {
                     let idx = (*active).min(candidates.len() - 1);
@@ -922,9 +1053,10 @@ fn para_card(
                     // Negative-χ₀ diamagnetic notice
                     if let Some(frac) = c.fraction {
                         if frac > 1.02 {
-                            notice_card(ui, "info", RichText::new(
-                                "Above 100 %: χ₀ is negative – a diamagnetic matrix (quartz, calcite) takes away part of the paramagnetic signal."
-                            ));
+                            render_notes(ui, &[(
+                                "info".to_string(),
+                                "Above 100 %: χ₀ is negative – a diamagnetic matrix (quartz, calcite) takes away part of the paramagnetic signal.".to_string(),
+                            )]);
                         }
                     }
 
@@ -941,7 +1073,8 @@ fn para_card(
                                     _ => "χ falling below it – a Curie point, or a mineral breaking down.",
                                 };
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(pal.text_muted, "(i)");
+                                    crate::info_icon::glyph(ui, ui.visuals().dark_mode, pal.text_muted)
+                                        .on_hover_text("Where the curve leaves the hyperbola: a mineral is forming or breaking down");
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(

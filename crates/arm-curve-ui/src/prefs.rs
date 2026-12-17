@@ -16,6 +16,9 @@ pub struct Prefs {
     pub vol_assumed: f64,
     pub vol_actual: f64,
     pub win: Option<[f32; 2]>,
+    /// Pipe-joined keys of the right-hand sidebar cards the user opened by hand; everything not
+    /// listed starts folded so the tab is not a wall of open cards on first sight.
+    pub open_sections: String,
 }
 
 impl Default for Prefs {
@@ -31,6 +34,7 @@ impl Default for Prefs {
             vol_assumed: 10.0,
             vol_actual: 3.375,
             win: None,
+            open_sections: String::new(),
         }
     }
 }
@@ -83,6 +87,7 @@ impl Prefs {
                 "vol_corr_enabled" => p.vol_corr_enabled = b(),
                 "vol_assumed" => p.vol_assumed = f().filter(|&x| x > 0.0).unwrap_or(p.vol_assumed),
                 "vol_actual" => p.vol_actual = f().filter(|&x| x > 0.0).unwrap_or(p.vol_actual),
+                "open_sections" => p.open_sections = v.trim().to_string(),
                 "win" => {
                     let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                     if n.len() == 2 && n[0] > 300.0 && n[1] > 200.0 {
@@ -108,6 +113,7 @@ impl Prefs {
         t += &format!("vol_corr_enabled={}\n", b(self.vol_corr_enabled));
         t += &format!("vol_assumed={:.6}\n", self.vol_assumed);
         t += &format!("vol_actual={:.6}\n", self.vol_actual);
+        t += &format!("open_sections={}\n", self.open_sections);
         if let Some(w) = self.win {
             t += &format!("win={} {}\n", w[0], w[1]);
         }

@@ -602,6 +602,9 @@ pub struct TxState {
     // ── misc UI state ───────────────────────────────────────────────────
     pub model_section_open: ModelSectionState,
     pub corr_card_open: bool,
+    /// Last frame's whole-header rect: the collapse click zone is interacted with it FIRST on the
+    /// next frame, so widgets painted inside the header (the status glyph) always outrank it.
+    pub corr_header_rect: Option<egui::Rect>,
     pub loading: bool,
     pub status_message: String,
 
@@ -634,6 +637,7 @@ impl TxState {
             scan_tx: None,
             model_section_open: ModelSectionState::Collapsed,
             corr_card_open: false,
+            corr_header_rect: None,
             loading: false,
             status_message: String::new(),
             hover_band: None,

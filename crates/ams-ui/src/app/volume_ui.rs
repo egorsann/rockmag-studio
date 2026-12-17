@@ -187,7 +187,7 @@ impl App {
             });
             if has_path {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Cube size of this specimen").strong());
                         super::info_icon(ui, "The side of the cubes this specimen was cut in (the side above, a full cube). It is kept with the specimen's data in its dependency file (<folder>_geo/..._dependancy.json, not in the program's settings) and is applied to every file of the specimen when it is opened, as long as the records still have the reference volume of 10 cm\u{b3}. The raw .ams files are not touched. A comment is only a note: it changes no value (for example D cubes that are shorter in one dimension are still corrected as full cubes).");
@@ -234,7 +234,7 @@ impl App {
                 });
             }
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                tools_ui::fill_width(ui, 900.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Apply to rows").strong());
                     super::info_icon(ui, "The rows (records of the open file, numbered as in the Edit Data table) that get this volume. Preset to the whole file; narrow the range to give only some rows this volume and the others another one.");

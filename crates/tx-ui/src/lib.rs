@@ -4,6 +4,7 @@ pub mod tree;
 pub mod plot;
 pub mod inspector;
 pub mod modals;
+pub mod info_icon;
 
 use std::path::PathBuf;
 use egui::{Context, Ui};
@@ -301,6 +302,35 @@ impl TxApp {
         }
         let pal = theme::palette(dark_flag);
 
+        // ── Menu bar: the chrome slot AMS/ARM/ARM Curve already show, so flipping tabs never pops a
+        // row in or out. File actions call the same methods as the toolbar buttons.
+        egui::Panel::top("tx_menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open Folder ...   (Ctrl+O)").clicked() { self.open_folder_dialog(); }
+                    if ui.button("Rescan current folder   (F5)").clicked() { self.rescan_root(); }
+                    if ui.button("Export all corrected curves   (Ctrl+Shift+E)").clicked() { self.export_all_runs(); }
+                });
+                ui.menu_button("View", |ui| {
+                    let cur = self.state.settings.comp_mode;
+                    for (m, name) in [
+                        (CompMode::In, "In-phase"),
+                        (CompMode::Out, "Out-of-phase"),
+                        (CompMode::Both, "Both"),
+                    ] {
+                        if ui.selectable_label(cur == m, name).clicked() {
+                            self.state.update_settings(|s| s.comp_mode = m);
+                        }
+                    }
+                });
+                        // About / shortcuts tooltip
+                ui.menu_button("Help", |ui| {
+                    crate::info_icon::shortcut_rows(ui);
+                });
+
+            });
+        });
+
         // ── 3. Toolbar panel (top) ────────────────────────────────────────
         egui::Panel::top("tx_toolbar")
             .show(ui, |ui| {
@@ -338,27 +368,6 @@ impl TxApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // About / shortcuts tooltip
-                        ui.menu_button("(i)", |ui| {
-                            ui.label("RockMag Studio — TX Tab Shortcuts:");
-                            ui.separator();
-                            for (key, desc) in &[
-                                ("Ctrl+O", "Open folder"),
-                                ("Ctrl+F", "Search runs"),
-                                ("Ctrl+Shift+E", "Export all corrected curves"),
-                                ("F5", "Rescan current folder"),
-                                ("W", "Toggle In / Out-of-phase"),
-                                ("Shift+W", "Show Both components"),
-                                ("Q / E", "Previous / next run"),
-                                ("Esc", "Reset zoom or close modal"),
-                                ("Ctrl+1..4", "Switch between tabs"),
-                            ] {
-                                ui.horizontal(|ui| {
-                                    ui.strong(*key);
-                                    ui.label(*desc);
-                                });
-                            }
-                        });
 
                         // Tidy button (only when proposals exist)
                         if !self.tidy_cache.is_empty() {
@@ -661,7 +670,13 @@ impl TxApp {
                         ] {
                             let active = cur_cm == *mode;
                             let is_out_btn = *mode != CompMode::In;
-                            let fg = if active && is_out_btn {
+                            // Legacy TX Studio rule (styles.css #segComp button.on[data-c="out"]): while the
+                            // imaginary component is what's on screen, outline that button in red so it isn't
+                            // read as in-phase by mistake. "Both" keeps its plain active treatment.
+                            let out_showing = active && *mode == CompMode::Out;
+                            let fg = if out_showing {
+                                pal.bad
+                            } else if active && is_out_btn {
                                 pal.out_phase_color
                             } else if active {
                                 pal.text
@@ -672,7 +687,9 @@ impl TxApp {
                             };
                             let btn = egui::Button::new(egui::RichText::new(*label).size(11.5).color(fg))
                                 .fill(if active { pal.panel } else { egui::Color32::TRANSPARENT })
-                                .stroke(if active {
+                                .stroke(if out_showing {
+                                    egui::Stroke::new(1.5, pal.bad)
+                                } else if active {
                                     egui::Stroke::new(1.0, if is_out_btn { pal.out_phase_color } else { pal.border_strong })
                                 } else {
                                     egui::Stroke::NONE
@@ -1071,6 +1088,10 @@ fn path_stem(p: &std::path::Path) -> String {
 /// Opens `path` in the system file manager: `xdg-open` on Linux and macOS, `explorer` on Windows (where
 /// `xdg-open` does not exist and the old call silently did nothing).
 fn open_in_file_manager(path: &std::path::Path) {
+    // headless audit runs must not throw file-manager windows over the user's desktop
+    if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     let prog = "explorer";
     #[cfg(not(target_os = "windows"))]

@@ -37,6 +37,9 @@ pub struct ThemePalette {
     // status
     pub warn_bg: Color32,
     pub warn_fg: Color32,
+    /// The legacy web TX Studio's `--bad`: a red outline on the ACTIVE out-of-phase component button,
+    /// so imaginary data is not read as in-phase by mistake (#b91c1c light / #f87171 dark).
+    pub bad: Color32,
     pub ok_bg: Color32,
     pub ok_fg: Color32,
 
@@ -90,6 +93,7 @@ pub fn palette(dark: bool) -> ThemePalette {
 
             warn_bg: Color32::from_rgb(0x3a, 0x2c, 0x10),
             warn_fg: Color32::from_rgb(0xfb, 0xbf, 0x24),
+            bad: Color32::from_rgb(0xf8, 0x71, 0x71),
             ok_bg:   Color32::from_rgba_unmultiplied(0x4a, 0xde, 0x80, 30),
             ok_fg:   Color32::from_rgb(0x4a, 0xde, 0x80),
 
@@ -138,6 +142,7 @@ pub fn palette(dark: bool) -> ThemePalette {
 
             warn_bg: Color32::from_rgb(0xff, 0xf4, 0xe0),
             warn_fg: Color32::from_rgb(0xb4, 0x53, 0x09),
+            bad: Color32::from_rgb(0xb9, 0x1c, 0x1c),
             ok_bg:   Color32::from_rgba_unmultiplied(0x15, 0x80, 0x3d, 30),
             ok_fg:   Color32::from_rgb(0x15, 0x80, 0x3d),
 
@@ -159,7 +164,23 @@ pub fn palette(dark: bool) -> ThemePalette {
 }
 
 /// Push the full egui visual / style settings onto `ctx` for the chosen theme.
+#[cfg(test)]
+mod tests {
+    use super::palette;
+
+    /// The legacy web TX Studio outlined the active out-of-phase button with `--bad`
+    /// (#b91c1c light, #f87171 dark); the port has to carry the same cue.
+    #[test]
+    fn bad_matches_legacy_web_app() {
+        assert_eq!(palette(true).bad.to_array(), [0xf8, 0x71, 0x71, 0xff]);
+        assert_eq!(palette(false).bad.to_array(), [0xb9, 0x1c, 0x1c, 0xff]);
+    }
+}
+
 pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
+    // Pin the egui theme slot so an OS-theme report from winit can never resolve to a
+    // different style slot than the one we write below.
+    ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
     let p = palette(dark);
 
     ctx.set_visuals(if dark { Visuals::dark() } else { Visuals::light() });

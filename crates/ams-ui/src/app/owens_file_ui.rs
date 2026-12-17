@@ -452,7 +452,7 @@ impl App {
                 let used = ui.cursor().top() - top;
                 ui.add_space((250.0 - used).max(10.0));
                 ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
+                    super::tools_ui::fill_width(ui, 900.0);
                     back = ui.button("Cancel").clicked();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let ok = stage == Stage::Scope || targets_dialog || n_tree > 0;
@@ -504,7 +504,7 @@ impl App {
             }
             // ---- how the file has to look, checked against the file
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                super::tools_ui::fill_width(ui, 900.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("How the file has to look").strong());
                     // the long explanation is a pop-up on the (i), not text in the window

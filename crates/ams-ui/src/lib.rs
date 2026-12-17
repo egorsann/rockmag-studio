@@ -8,7 +8,7 @@ mod core_view;
 mod fdialog;
 mod hyper;
 mod hyper_py;
-mod icons;
+pub mod icons;
 mod util;
 mod veins;
 

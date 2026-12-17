@@ -464,9 +464,13 @@ fn test_plot_zoom_markers_outphase_hover_alt_and_bounds() {
     // Hover over "Mag" pill -> vertical orange line appears; clicking zooms near 580 °C.
     let mut mag_hits = Vec::new();
     collect_text_rects_helper(&out_idle, "Mag", &mut mag_hits);
+
+    // Layout-independent: the pill is the topmost qualifying text; no absolute y constant, so a
+    // future chrome row (the TX menu bar, say) cannot silently move it out of the band again.
     let mag_rect = mag_hits
         .into_iter()
-        .find(|r| r.center().y < 255.0 && r.center().x > 340.0)
+        .filter(|r| r.center().x > 340.0)
+        .min_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
         .expect("Mag transition pill rendered above plot");
     let out_mag = rig.frame(vec![Event::PointerMoved(mag_rect.center())]);
     let mut hover_vlines = 0usize;
@@ -586,9 +590,10 @@ fn test_plot_zoom_markers_outphase_hover_alt_and_bounds() {
     let out_both = rig.frame(Vec::new());
     let mut pts_hits = Vec::new();
     collect_text_rects(&out_both.shapes, "Points", &mut pts_hits);
+    // Topmost qualifying hit, like the Mag pill: chrome rows must not move this band again.
     let pts_lbl = pts_hits
         .into_iter()
-        .find(|r| r.center().y < 190.0)
+        .min_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
         .expect("Points chip rendered in toolbar");
     rig.click(pts_lbl.center(), Modifiers::NONE);
     assert!(rig.app.state.settings.show_markers, "Points chip toggles show_markers");
@@ -656,7 +661,7 @@ fn test_toolbar_views_chips_and_expanded_holder_controls() {
         collect_text_rects_helper(&cur, label, &mut vh);
         let r = vh
             .into_iter()
-            .find(|r| r.center().y < 165.0)
+            .min_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
             .unwrap_or_else(|| panic!("View pill {label} missing in toolbar"));
         rig.click(r.center(), Modifiers::NONE);
         assert_eq!(rig.app.state.settings.view_mode, expected, "clicking {label} changes ViewMode");

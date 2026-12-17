@@ -527,14 +527,32 @@ pub(super) fn check_i(ui: &mut Ui, value: &mut bool, label: &str, tip: &str) -> 
 }
 
 pub(super) fn info_icon(ui: &mut Ui, text: &str) {
-    // small and raised like a superscript; the whole cell around it answers to the pointer
-    let row = ui.spacing().interact_size.y;
-    let s = (row * 0.44).max(9.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new((s + 5.0).max(18.0), row), Sense::hover());
-    let col = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
-    let c = Pos2::new(rect.min.x + 2.5 + s * 0.5, rect.center().y - row * 0.2);
-    ui.painter().circle_stroke(c, s * 0.5, Stroke::new(1.0, col));
-    ui.painter().text(c + Vec2::new(0.0, 0.3), Align2::CENTER_CENTER, "i", FontId::proportional(s * 0.72), col);
+    // Fallback anchor: the row's body font (scales with pop_style).
+    let fs = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(14.0, |f| f.size);
+    info_icon_at(ui, text, fs);
+}
+
+/// The circled-i at a size anchored to the neighbouring label's own point size: the circle is
+/// the x-height of that font plus the ring stroke, so it reads as part of the sentence.
+pub(super) fn info_icon_at(ui: &mut Ui, text: &str, pt: f32) {
+    let d = (pt * 0.60 + 1.2).clamp(10.0, 26.0); // /0.86: the raster's ring fills 86% of its quad
+    // The whole cell around it answers to the pointer.
+    let row = ui.spacing().interact_size.y.max(d + 8.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(d + 8.0, row), Sense::hover());
+    let col = if resp.hovered() { ui.visuals().strong_text_color() } else { { let c = ui.visuals().text_color(); egui::Color32::from_rgba_unmultiplied_const(c.r(), c.g(), c.b(), 215) } };
+    // Same drawn circled-i as the tab's menu button (icons.rs), tinted with the hover colour.
+    if ui.is_rect_visible(rect) {
+        let tex = icons::info_icon_texture(ui.ctx(), ui.visuals().dark_mode);
+        // Centred on the row like every other circled-i in the app: no superscript raise, no sag.
+        let c = rect.center();
+        // from_center_size takes the FULL extent - passing the radius halved every circle.
+        ui.painter().image(
+            tex.id(),
+            Rect::from_center_size(c, Vec2::splat(d)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            col,
+        );
+    }
     resp.on_hover_text(text);
 }
 
@@ -2332,6 +2350,10 @@ pub(crate) fn thin_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::
 
 /// The dark theme follows TX Studio: a charcoal with a faint blue cast, never black.
 pub fn apply_style(ctx: &egui::Context, dark: bool) {
+    // Pin the egui theme slot as well: winit reports the OS theme into Context's System
+    // preference, and on Windows that report would otherwise resolve to a different style
+    // slot than the one we just wrote (the port bug this exposed under wine).
+    ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     let accent = if dark { Color32::from_rgb(106, 160, 255) } else { Color32::from_rgb(59, 130, 246) };
     v.selection.bg_fill = if dark { Color32::from_rgb(34, 58, 104) } else { accent.gamma_multiply(0.35) };
@@ -3096,35 +3118,11 @@ impl App {
                 if !self.embedded {
                     self.update_indicator(ui);
                 }
-            });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("(i)", |ui| {
-                        ui.label("RockMag Studio \u{2014} AMS tab shortcuts:");
-                        ui.separator();
-                        for (key, desc) in &[
-                            ("Ctrl+Shift+P", "Command palette \u{2014} every action, searchable"),
-                            ("Ctrl+O", "Open data file(s)"),
-                            ("Ctrl+Shift+O", "Open folder of specimens"),
-                            ("Ctrl+P / Ctrl+N", "Open previous / next data file"),
-                            ("Ctrl+B", "Show or hide the file browser"),
-                            ("F1 / F2", "Edit data / data table"),
-                            ("F3 / F4", "In-phase / out-of-phase AMS (W switches)"),
-                            ("Q / E", "Previous / next specimen"),
-                            ("Ctrl+S", "Save active records as"),
-                            ("Ctrl+E", "Export data file (CSV)"),
-                            ("Ctrl+C / Ctrl+F", "Copy graphics to clipboard / save graphics to file"),
-                            ("Shift+Ctrl+B", "Show or hide the GIS sidebar"),
-                            ("Shift+Ctrl+Space", "Pop a pane into its own window"),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.strong(*key);
-                                ui.label(*desc);
-                            });
-                        }
-                        ui.separator();
-                        ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
-                    });
+                ui.menu_button("Help", |ui| {
+                    crate::icons::shortcut_rows(ui);
                 });
+
+            });
         });
 
         // ------------------------------------------------------------- toolbar
@@ -4703,6 +4701,16 @@ impl App {
         }
     }
 
+    /// QA hook for `--shot` runs (ROCKMAG_QA_WINDOW): open a tool window without menu clicks.
+    pub fn qa_open(&mut self, name: &str) {
+        let slot = match name {
+            "recombine_ask" => W_RECOMB_ASK,
+            "recombine_split" => W_RECOMB,
+            _ => return,
+        };
+        self.open_win(slot);
+    }
+
     fn open_win(&mut self, k: usize) {
         self.win_serial[k] += 1;
         match k {
@@ -4866,9 +4874,20 @@ impl App {
 
     /// Every window of a kind opens with the same id, size and (centred) position, each time it is opened.
     fn base_window(&self, ctx: &egui::Context, title: &'static str, slot: usize, size: Vec2) -> egui::Window<'static> {
-        let c = ctx.content_rect().center();
+        let cr = ctx.content_rect();
+        let c = cr.center();
+        // Every tool window passes through here, so the cap lives here and nowhere else:
+        // whatever a caller asks for (some ask for a screen-derived size), the window opens
+        // at a readable width and can never be dragged or auto-sized to the whole screen.
+        let max_w = ((cr.width() - 32.0).min(1050.0)).max(360.0);
+        let max_h = (cr.height() - 24.0).max(240.0);
+        let size = Vec2::new(size.x.clamp(360.0, max_w), size.y.clamp(240.0, max_h));
         let pos = Pos2::new((c.x - size.x / 2.0).max(8.0), (c.y - size.y / 2.0).max(40.0));
-        egui::Window::new(title).id(egui::Id::unique(("ams-window", title, self.win_serial[slot]))).default_pos(pos).default_size(size)
+        egui::Window::new(title)
+            .id(egui::Id::unique(("ams-window", title, self.win_serial[slot])))
+            .default_pos(pos)
+            .default_size(size)
+            .max_size(Vec2::new(max_w, max_h))
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
@@ -5424,5 +5443,30 @@ mod pops_tests {
         // --reset-windows forgets the places, nothing else
         let before = "dark=1\nwin_w=1280\nwin_x=-1920\nwin_y=10\ngis_win=1,2,900,600\npops=stereo@-1920,40,900,640;p1\nhfrac=0.5\n";
         assert_eq!(without_window_positions(before), "dark=1\nwin_w=1280\npops=stereo;p1\nhfrac=0.5\n");
+    }
+}
+
+#[cfg(test)]
+mod theme_slot_tests {
+    use super::*;
+
+    /// The Windows port bug: egui resolves the active style slot from its ThemePreference, and
+    /// winit feeds that preference from the OS theme report. An explicit Dark/Light choice has to
+    /// pin the slot (apply_style -> ctx.set_theme) or an OS "light" report flips the whole UI back
+    /// to light between startup and the first painted frame - exactly what wine showed.
+    #[test]
+    fn apply_style_pins_the_theme_slot_against_an_os_light_report() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.raw.system_theme = Some(egui::Theme::Light));
+
+        apply_style(&ctx, true);
+        assert!(
+            ctx.global_style().visuals.dark_mode,
+            "an explicit dark choice must win over the OS light report"
+        );
+        assert!(ctx.style_of(egui::Theme::Dark).visuals.dark_mode);
+
+        apply_style(&ctx, false);
+        assert!(!ctx.global_style().visuals.dark_mode);
     }
 }

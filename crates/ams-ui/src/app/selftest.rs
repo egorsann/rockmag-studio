@@ -354,6 +354,17 @@ pub fn run(out: &Path) -> usize {
         ("GIS fit", Action::GisFit),
         ("Pop out GIS", Action::PopOutGis),
         ("Pop in GIS", Action::PopOutGis),
+        // the ten variants no earlier step ever executed (audit pass 2026-12-16):
+        ("Copy graphics to clipboard", Action::CopyGraphics),
+        ("Save graphics to file", Action::SaveGraphics),
+        ("Enable core viewer", Action::EnableCoreViewer),
+        ("GIS add layer", Action::GisAddLayer),
+        ("GIS import QGIS project", Action::GisImportQgis),
+        ("GIS basemap choice", Action::GisBasemap),
+        ("GIS backdrop source", Action::GisBackdropSource(gis_data::BaseSource::Satellite)),
+        ("GIS toggle layer 0", Action::GisToggleLayer(0)),
+        ("Remove pane at id 0", Action::RemovePaneAt(pane_layout::PaneId::Core)),
+        ("Exit program (headless flag)", Action::Exit),
     ];
     for (n, a) in actions {
         h.step(&format!("action: {n}"), move |app, c| app.run(c, a));

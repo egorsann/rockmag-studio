@@ -392,7 +392,7 @@ impl App {
                 }
             });
             egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                super::tools_ui::fill_width(ui, 900.0);
                 if !det.needed {
                     ui.label(RichText::new("Every specimen folder holds exactly one .ams file, so no identifier is needed.").strong());
                 } else if sd.ident.trim().is_empty() {
@@ -463,7 +463,7 @@ impl App {
             });
             // ---- Cancel on the left, the way forward at the bottom right
             ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
+                super::tools_ui::fill_width(ui, 900.0);
                 cancel = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(0.0, 38.0))).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if matched == sd.folders.len() { "Use these files".to_string() } else { format!("Use the matched files (n={matched})") };
@@ -853,7 +853,7 @@ fn ask_ui(ui: &mut Ui, sd: &mut SetDialog, dark: bool, _hint: &str) -> (bool, bo
     let (mut go, mut cancel) = (false, false);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.set_width(ui.available_width());
+        super::tools_ui::fill_width(ui, 900.0);
         cancel = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(0.0, 38.0))).clicked();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let blue = egui::Button::new(RichText::new("Continue").strong().color(Color32::WHITE)).fill(if dark { Color32::from_rgb(52, 104, 200) } else { Color32::from_rgb(47, 111, 222) }).min_size(Vec2::new(160.0, 38.0));

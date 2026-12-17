@@ -1058,7 +1058,7 @@ impl App {
                 ui.label(RichText::new(&self.cv.note).color(Color32::from_rgb(214, 150, 40)));
             }
             ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
+                tools_ui::fill_width(ui, 900.0);
                 cancel = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(0.0, 38.0))).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let go = egui::Button::new(RichText::new(format!("Link and load the cube photos (n={n_linked})")).strong().color(Color32::WHITE)).fill(if dark { Color32::from_rgb(52, 104, 200) } else { Color32::from_rgb(47, 111, 222) }).min_size(Vec2::new(300.0, 38.0));

@@ -31,7 +31,9 @@ const SPECIMEN_COLORS: [Color32; 8] = [
     Color32::from_rgb(250, 204, 21),  // yellow
 ];
 
-fn fmt_sci(val: f64) -> String {
+/// Fixed decimals while a value reads that way, e-notation only for the extremes; trailing
+/// zeros trimmed so table columns stay tight. Same human rule the step inspector uses.
+fn fmt_readable(val: f64) -> String {
     if !val.is_finite() {
         return "—".to_string();
     }
@@ -39,18 +41,15 @@ fn fmt_sci(val: f64) -> String {
         return "0.000".to_string();
     }
     let a = val.abs();
-    if (1e-2..1e3).contains(&a) {
-        let s = format!("{val:.4}");
-        let s = s.trim_end_matches('0').trim_end_matches('.');
-        if s == "-0" {
-            "0.000".to_string()
-        } else {
-            s.to_string()
-        }
-    } else {
-        format!("{val:.3e}")
+    if a >= 1_000_000.0 || a < 0.0001 {
+        return format!("{:.2e}", val);
     }
+    // More decimals while the value is small, so neighbouring rows never collapse
+    // onto the same trimmed string (a slope of 0.00197 must not read "0.002").
+    let s = if a >= 0.01 { format!("{:.4}", val) } else { format!("{:.5}", val) };
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
+
 
 pub struct ArmCurveApp {
     pub(crate) dataset: Option<Dataset>,
@@ -353,6 +352,9 @@ impl ArmCurveApp {
     }
 
     pub(crate) fn choose_and_open_file(&mut self) {
+        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+            return;
+        }
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open REMA6W File")
             .set_directory(&self.last_dir)
@@ -365,6 +367,9 @@ impl ArmCurveApp {
     }
 
     pub(crate) fn choose_and_open_folder(&mut self) {
+        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+            return;
+        }
         if let Some(dir) = rfd::FileDialog::new()
             .set_title("Open Folder of JR6 / TXT Files")
             .set_directory(&self.last_dir)
@@ -381,6 +386,9 @@ impl ArmCurveApp {
     }
 
     fn export_csv_dialog(&mut self) {
+        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
+            return;
+        }
         let Some(ds) = self.dataset.as_ref() else {
             return;
         };
@@ -1178,34 +1186,21 @@ impl ArmCurveApp {
                 ui.menu_button("Help", |ui| {
                     if ui.button("GitHub Releases...").clicked() {
                         ui.close();
-                        ctx.open_url(egui::OpenUrl::new_tab(format!(
-                            "https://github.com/{}/releases",
-                            update::REPO
-                        )));
+                        if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_none() {
+                            ctx.open_url(egui::OpenUrl::new_tab(format!(
+                                "https://github.com/{}/releases",
+                                update::REPO
+                            )));
+                        }
                     }
                     if ui.button("About ARM Curve Studio").clicked() {
                         ui.close();
                         self.about_open = true;
                     }
-                });
-                ui.menu_button("(i)", |ui| {
-                    ui.label("RockMag Studio \u{2014} ARM Curve tab shortcuts:");
                     ui.separator();
-                    for (key, desc) in &[
-                        ("Ctrl+O", "Open .jr6 / .txt \u{2026}"),
-                        ("Ctrl+R", "Reload current file"),
-                        ("Ctrl+E", "Export CSV \u{2026}"),
-                        ("Q / E", "Previous / next specimen"),
-                        ("Home or Esc", "Fit the plot to all data"),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.strong(*key);
-                            ui.label(*desc);
-                        });
-                    }
-                    ui.separator();
-                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
+                    crate::icon::shortcut_rows(ui);
                 });
+
                 if let Some(err) = self.error_banner.clone() {
                     let pal = ui_palette(ui);
                     ui.separator();
@@ -1299,18 +1294,12 @@ impl ArmCurveApp {
                             );
                         }
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let open_btn = egui::Button::new(
-                                RichText::new("Open...").color(Color32::WHITE).strong(),
-                            )
-                            .fill(ui_palette(ui).btn_primary);
-                            if ui.add(open_btn).clicked() {
-                                self.choose_and_open_file();
-                            }
-                            if ui.button("Reload").clicked() {
-                                self.reload_file();
-                            }
-                        });
+                        // Opening lives in the leftmost Files bar alone (Open Folder... / Open
+                        // File...); this card keeps only a Reload so the same affordance is never
+                        // advertised twice side by side.
+                        if ui.button("Reload").clicked() {
+                            self.reload_file();
+                        }
                     });
 
                     ui.add_space(6.0);
@@ -1420,7 +1409,7 @@ impl ArmCurveApp {
                     ui.add_space(6.0);
 
                     // 3. Plot & Analysis Controls
-                    group_frame(ui, "Plot & Analysis Controls", |ui| {
+                    group_fold(ui, "Plot & Analysis Controls", "controls", |ui| {
                         let mut reset_needed = false;
                         let mut recompute_needed = false;
 
@@ -1600,7 +1589,7 @@ impl ArmCurveApp {
                     ui.add_space(6.0);
 
                     // 4. Volume Correction (REMA6W)
-                    group_frame(ui, "Volume Correction (REMA6W)", |ui| {
+                    group_fold(ui, "Volume Correction (REMA6W)", "volume", |ui| {
                         let mut vol_changed = false;
                         if ui
                             .checkbox(&mut self.vol_corr_enabled, "Scale M by V_assumed / V_actual")
@@ -1682,7 +1671,7 @@ impl ArmCurveApp {
                     ui.add_space(6.0);
 
                     // 5. X-Axis Field Sequence
-                    group_frame(ui, "X-Axis Field Sequence", |ui| {
+                    group_fold(ui, "X-Axis Field Sequence", "xaxis", |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Unit:");
                             egui::ComboBox::from_id_salt("x_unit")
@@ -1756,7 +1745,11 @@ impl ArmCurveApp {
             .size_range(420.0..=720.0)
             .show(ui, |ui| {
                 // 1. Analysis Suggestion & Fit Range
-                group_frame(ui, "Analysis Suggestion & Fit Range", |ui| {
+                group_fold(ui, "Analysis Suggestion & Fit Range", "suggestion", |ui| {
+                    info_tip(
+                        ui,
+                        "How the suggested fit range is chosen: the reason line below names the rule that fired on the measured steps (dc linearity, residual offset, acquisition mode) and the slopes / R² shown are its inputs.",
+                    );
                     let xunit = self.plot_state.x_unit.label();
                     if let (Some(ds), Some(act)) =
                         (self.dataset.as_ref(), self.active_specimen.as_ref())
@@ -1776,7 +1769,7 @@ impl ArmCurveApp {
                             if ana.mode == EffectiveMode::DcLinearity && ana.is_acquisition {
                                 ui.label(format!(
                                     "Initial fit slope = {} / {xunit}   |   R²(lin) = {:.4}   |   R²(full) = {:.4}",
-                                    fmt_sci(ana.slope),
+                                    fmt_readable(ana.slope),
                                     ana.r2_linear,
                                     ana.r2_full,
                                 ));
@@ -1942,7 +1935,7 @@ impl ArmCurveApp {
                     .size_range(90.0..=320.0)
                     .show(ui, |ui| {
                         ScrollArea::vertical().show(ui, |ui| {
-                            group_frame(ui, "Selected Step 3D Vector & Spin Inspector", |ui| {
+                            group_fold(ui, "Selected Step 3D Vector & Spin Inspector", "inspector", |ui| {
                                 let mut text =
                                     "Click a point on the plot or a table row to inspect.".to_string();
                                 if let (Some(ds), Some(act)) =
@@ -1986,29 +1979,43 @@ impl ArmCurveApp {
                                             } else {
                                                 String::new()
                                             };
+                                            // Human-readable numbers: fixed decimals while the value is
+                                            // readable that way, e-notation only as a fallback for the
+                                            // tiny ones. No pipe walls; the columns pad themselves.
+                                            let fm_s = |v: f64| -> String {
+                                                if v == 0.0 || v.abs() >= 0.001 { format!("{:+.4}", v) } else { format!("{:.2e}", v) }
+                                            };
+                                            let fm_u = |v: f64| -> String {
+                                                if v == 0.0 || v.abs() >= 0.001 { format!("{:.4}", v) } else { format!("{:.2e}", v) }
+                                            };
                                             text = format!(
-                                                "{act}  |  Step #{}  ({})  |  X = {} {xunit}{vol_tag}\n\
-                                                 Mx = {:+.4e}   My = {:+.4e}   Mz = {:+.4e} A/m\n\
-                                                 |M| = {:.4e} A/m   M_xy = {:.4e}   ΔM(vs #1) = {:.4e}\n\
-                                                 Spec Dir: Dec {decl_str}  Inc {incl_str}   |   Prec: {prec_str}   |   Mode: {mode}",
+                                                "{act} · Step #{} ({}) · X = {} {xunit}{vol_tag}\n\
+                                                 Mx   {}      My   {}      Mz   {}    A/m\n\
+                                                 |M|  {}      M_xy {}      ΔM(vs #1) {}    A/m\n\
+                                                 Dec {}      Inc {}      Prec {}      Mode {}",
                                                 target.index + 1,
                                                 target.step_tag,
                                                 fmt_compact(target.x_field),
-                                                target.mx * vscale,
-                                                target.my * vscale,
-                                                target.mz * vscale,
-                                                target.modulus * vscale,
-                                                target.m_xy() * vscale,
-                                                dm,
+                                                fm_s(target.mx * vscale),
+                                                fm_s(target.my * vscale),
+                                                fm_s(target.mz * vscale),
+                                                fm_u(target.modulus * vscale),
+                                                fm_u(target.m_xy() * vscale),
+                                                fm_u(dm),
+                                                decl_str,
+                                                incl_str,
+                                                prec_str,
+                                                mode,
                                             );
                                             if !target.sub_positions.is_empty() {
-                                                text.push_str("\n3-Pos Holder Spins:  ");
-                                                text.push_str(&target.sub_positions.join("  |  "));
+                                                text.push('\n');
+                                                text.push_str(&format_sub_positions(&target.sub_positions));
                                             }
                                         }
                                     }
                                 }
-                                ui.label(RichText::new(text).monospace().size(11.0));
+                                ui.label(RichText::new(text).monospace().size(11.0))
+                                    .on_hover_text("The selected step's moment vector in specimen coordinates (volume-scaled), its direction and quality, and the three holder-spin offsets.");
                             });
                         });
                     });
@@ -2101,7 +2108,7 @@ impl ArmCurveApp {
                                                     }
                                                     let mod_val = st.modulus * vscale;
                                                     ui.label(
-                                                        RichText::new(fmt_sci(mod_val))
+                                                        RichText::new(fmt_readable(mod_val))
                                                             .monospace()
                                                             .size(11.0),
                                                     );
@@ -2114,7 +2121,7 @@ impl ArmCurveApp {
                                                         .size(11.0),
                                                     );
                                                     ui.label(
-                                                        RichText::new(fmt_sci(st.mz * vscale))
+                                                        RichText::new(fmt_readable(st.mz * vscale))
                                                             .monospace()
                                                             .size(11.0),
                                                     );
@@ -2123,7 +2130,7 @@ impl ArmCurveApp {
                                                         .and_then(|a| a.local_slopes.get(row).copied())
                                                         .unwrap_or(f64::NAN);
                                                     ui.label(
-                                                        RichText::new(fmt_sci(slp))
+                                                        RichText::new(fmt_readable(slp))
                                                             .monospace()
                                                             .size(11.0),
                                                     );
@@ -2275,6 +2282,90 @@ fn ui_palette(ui: &Ui) -> UiPalette {
     }
 }
 
+/// A sidebar card that folds away behind its own title row (▸/▾), for the panels that are not the
+/// main event of the tab. Which keys sit open lives in `settings.txt` (`open_sections=`); nothing is
+/// listed by default, so a first run sees only the file tree, the specimen selector and this header.
+/// Which sidebar cards the user has opened by hand. Kept outside `ArmCurveApp` because the card
+/// bodies borrow the app itself; this store reads and writes `settings.txt` (`open_sections=`)
+/// directly, so folding costs no lifetime gymnastics at the call sites.
+fn fold_open(key: &str) -> bool {
+    Prefs::load().open_sections.split('|').any(|k| k == key)
+}
+
+fn fold_set_open(key: &str, open: bool) {
+    let mut p = Prefs::load();
+    let parts: Vec<String> = p.open_sections.split('|').filter(|s| !s.is_empty() && *s != key).map(String::from).collect();
+    if open {
+        let mut with = parts;
+        with.push(key.to_string());
+        p.open_sections = with.join("|");
+    } else {
+        p.open_sections = parts.join("|");
+    }
+    p.save();
+}
+
+/// Hover-only circled-i like the AMS/ARM row explanations: same drawn raster, centred, no chrome.
+fn info_tip(ui: &mut Ui, text: &str) {
+    let fs = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(14.0, |f| f.size);
+    // /0.86: the raster's ring fills 86% of its quad
+    let d = (fs * 0.60 + 1.2).clamp(10.0, 26.0);
+    let cell = egui::vec2((d + 3.0).max(16.0), (d + 3.0).max(14.0));
+    let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let tex = crate::icon::info_icon_texture(ui.ctx(), ui.visuals().dark_mode);
+        let col = if resp.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            { let c = ui.visuals().text_color(); egui::Color32::from_rgba_unmultiplied_const(c.r(), c.g(), c.b(), 215) }
+        };
+        ui.painter().image(
+            tex.id(),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(d, d)),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            col,
+        );
+    }
+    resp.on_hover_text(text);
+}
+
+fn group_fold(ui: &mut Ui, title: &str, key: &'static str, add_contents: impl FnOnce(&mut Ui)) {
+    let mut open = fold_open(key);
+    let h = 22.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), h), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let arrow = if open { "▾" } else { "▸" };
+        let dark = ui.ctx().global_style().visuals.dark_mode;
+        ui.painter().text(
+            rect.left_top() + egui::Vec2::new(4.0, h * 0.5),
+            egui::Align2::LEFT_CENTER,
+            format!("{arrow}  {title}"),
+            egui::FontId::proportional(13.0),
+            if dark { Color32::from_rgb(147, 197, 253) } else { Color32::from_rgb(30, 64, 175) },
+        );
+    }
+    if resp.clicked() {
+        fold_set_open(key, !open);
+        open = !open;
+    }
+    if !open {
+        return;
+    }
+    let dark = ui.ctx().global_style().visuals.dark_mode;
+    egui::Frame::group(ui.style())
+        .fill(if dark { Color32::from_rgb(25, 29, 36) } else { Color32::from_rgb(248, 250, 252) })
+        .stroke(Stroke::new(
+            1.0,
+            if dark { Color32::from_rgb(43, 49, 60) } else { Color32::from_rgb(203, 213, 225) },
+        ))
+        .corner_radius(6.0)
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
 fn group_frame(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
     // Card chrome follows the active egui theme; dark values unchanged from before light mode existed.
     let dark = ui.ctx().global_style().visuals.dark_mode;
@@ -2298,6 +2389,9 @@ fn group_frame(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
 }
 
 fn apply_dark_style(ctx: &Context) {
+    // Pin the egui theme slot so an OS-theme report from winit can never resolve to a
+    // different style slot than the one we write below.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(20, 23, 28);
     visuals.panel_fill = Color32::from_rgb(20, 23, 28);
@@ -2319,10 +2413,100 @@ fn apply_dark_style(ctx: &Context) {
 /// Light counterpart of apply_dark_style: keeps the egui light base and only steers the accents to the
 /// same blue the AMS and TX tabs use in light mode.
 fn apply_light_style(ctx: &Context) {
+    ctx.set_theme(egui::ThemePreference::Light);
     let mut visuals = egui::Visuals::light();
     visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
     visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
     visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
     ctx.set_visuals(visuals);
+}
+
+/// The instrument's holder-spin lines keep their own ragged spacing; joining them into one run made
+/// the sidebar wrap mid-table and the columns stopped meaning anything. Rebuild them as an aligned
+/// mini-table instead: one entry per line, numeric columns right-aligned to the widest cell in that
+/// column, position label left-aligned. Lines stay short enough never to wrap in the sidebar.
+pub fn format_sub_positions(entries: &[String]) -> String {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| e.split_whitespace().map(str::to_string).collect())
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..ncols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|t| t.chars().count())
+                .max()
+                .unwrap_or(1)
+                .min(if c == 0 { 6 } else { 12 })
+        })
+        .collect();
+    let align = |cell: &str, width: usize, left: bool| -> String {
+        let pad = " ".repeat(width.saturating_sub(cell.chars().count()));
+        if left {
+            format!("{cell}{pad}")
+        } else {
+            format!("{pad}{cell}")
+        }
+    };
+    let mut out = String::from("3-Pos Holder Spins:\n");
+    // Column header only when the entries actually look like pos + coordinates.
+    if ncols >= 2 {
+        let names = ["pos", "x", "y", "z"];
+        let mut line = String::new();
+        for c in 0..ncols {
+            let name = names.get(c).copied().unwrap_or("");
+            line.push_str(&align(name, widths[c], c == 0));
+            if c + 1 < ncols {
+                line.push_str("  ");
+            }
+        }
+        out.push_str("   ");
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    for r in &rows {
+        let mut line = String::new();
+        for c in 0..ncols {
+            let cell = r.get(c).map(String::as_str).unwrap_or("");
+            line.push_str(&align(cell, widths[c], c == 0));
+            if c + 1 < ncols {
+                line.push_str("  ");
+            }
+        }
+        out.push_str("   ");
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_sub_positions;
+
+    /// Raw instrument spacing must not survive into the sidebar: one entry per line, numeric columns
+    /// aligned to a common right edge, and no run-on join that can wrap mid-table.
+    #[test]
+    fn sub_positions_form_an_aligned_table() {
+        let entries = vec![
+            "1  -0.25 2.17".to_string(),
+            "2     -0.05   2.18".to_string(),
+            "3       0.5    -0.04".to_string(),
+        ];
+        let out = format_sub_positions(&entries);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "3-Pos Holder Spins:", "{out}");
+        assert_eq!(lines.len(), 5, "{out}"); // title + header + one line per entry
+        let c17 = lines[2].find("2.17").expect("entry 1 x on its own line");
+        let c18 = lines[3].find("2.18").expect("entry 2 y on its own line");
+        assert_eq!(c17, c18, "columns must share a right edge:\n{out}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 40), "{out}");
+        assert!(!out.contains("  |  "), "{out}");
+        assert_eq!(format_sub_positions(&[]), "");
+    }
 }

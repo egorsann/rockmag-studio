@@ -1,0 +1,6 @@
+# Windows cross-build settings, scoped to the target so Linux builds never see them.
+# The linker comes from the mingw64-gcc package; wine runs the test binaries headless
+# (under Xvfb) so the same suite can prove parity on the Windows target.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+runner = "wine"

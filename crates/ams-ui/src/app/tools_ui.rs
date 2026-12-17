@@ -31,7 +31,18 @@ pub struct ToolsState {
 
 // ------------------------------------------------------------------ shared widgets
 
-/// Scale the text, buttons and spacing of everything inside this `ui` (used to make popups bigger).
+/// Width cap for rows inside tool windows: a row whose ideal width is the window's own available
+/// width makes the window chase its content upward every frame - the "grows until it reaches the
+/// screen width" pattern. A capped row stops feeding that loop once there is room; on narrow
+/// screens it still tracks downward, which never grows the frame.
+pub(super) fn fill_width(ui: &mut Ui, cap: f32) {
+    let w = ui.available_width().min(cap);
+    if w > 120.0 {
+        ui.set_width(w);
+    }
+}
+
+
 pub(super) fn pop_style(ui: &mut Ui, f: f32) {
     let s = ui.style_mut();
     for (_, id) in s.text_styles.iter_mut() {
@@ -1152,7 +1163,7 @@ impl App {
                 });
             });
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
+                fill_width(ui, 900.0);
                 ui.label(RichText::new("Resultant Magnetic Fabric").strong().color(Color32::from_rgb(40, 60, 230)));
                 let ax = st.model.fabric_axes();
                 let sh = ax.shape;

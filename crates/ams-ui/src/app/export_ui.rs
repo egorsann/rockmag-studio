@@ -390,7 +390,7 @@ impl App {
             });
             ui.label(RichText::new("Nothing is saved by editing: rotations, deleted records and the like only live in memory until they are saved here.").weak().small());
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                tools_ui::fill_width(ui, 900.0);
                 // room is kept below for the last question, the checkboxes, the Save row and the message
                 let h = (ui.available_height() - 290.0).max(90.0);
                 egui::ScrollArea::both().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
@@ -433,7 +433,7 @@ impl App {
             if n_core > 0 {
                 let first = ex.rows.iter().find(|r| r.core).map(|r| ams_core::depjson::path_for(&r.out)).map(|p| rel(&p)).unwrap_or_default();
                 egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.5, warn)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     ui.label(RichText::new(format!("Drill core reorientation (n={n_core})")).strong().color(warn));
                     ui.label(format!("The dip direction, plunge, orientation-line offsets, face and arrow do not fit into an .ams record. Saving creates the file  {first}  (named after the destination folder + _dependancy.json) in the destination folder. It holds this information, and the geographic view of the _geo file is computed from it: keep it next to the _geo file."));
                     if ex.confirm_dep {

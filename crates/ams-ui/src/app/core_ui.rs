@@ -118,7 +118,7 @@ impl App {
             });
             if st.collar_on {
                 egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     ui.label(RichText::new("Coordinates of the collar of the hole").strong());
                     collar_fields(ui, &mut st.collar);
                 });
@@ -140,7 +140,7 @@ impl App {
             });
             if st.intervals_on {
                 egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     ui.label(RichText::new("What do the intervals count?").strong());
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut st.by_slice, true, "Slice numbers in the names (A12 = slice 12)").on_hover_text("As in the dashboard: the number in a name like A12, B3, C27. Records whose name has no slice number use the offset above.");

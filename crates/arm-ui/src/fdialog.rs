@@ -6,7 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 
-/// While set, every dialog answers "cancelled" at once.
+/// Blocked while the flag is set OR a headless audit run asks for it (no native window over the
+/// user's desktop when nobody can answer it).
+fn blocked() -> bool {
+    BLOCKED.load(Ordering::Relaxed) || std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some()
+}
+
+
 #[allow(dead_code)]
 pub fn block_dialogs(on: bool) {
     BLOCKED.store(on, Ordering::Relaxed);
@@ -31,25 +37,25 @@ impl FileDialog {
         FileDialog(self.0.set_file_name(n))
     }
     pub fn pick_file(self) -> Option<PathBuf> {
-        if BLOCKED.load(Ordering::Relaxed) {
+        if blocked() {
             return None;
         }
         self.0.pick_file()
     }
     pub fn pick_files(self) -> Option<Vec<PathBuf>> {
-        if BLOCKED.load(Ordering::Relaxed) {
+        if blocked() {
             return None;
         }
         self.0.pick_files()
     }
     pub fn pick_folder(self) -> Option<PathBuf> {
-        if BLOCKED.load(Ordering::Relaxed) {
+        if blocked() {
             return None;
         }
         self.0.pick_folder()
     }
     pub fn save_file(self) -> Option<PathBuf> {
-        if BLOCKED.load(Ordering::Relaxed) {
+        if blocked() {
             return None;
         }
         self.0.save_file()

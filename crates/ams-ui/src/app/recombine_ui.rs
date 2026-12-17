@@ -143,7 +143,7 @@ impl App {
                 ui.label(RichText::new("Parts").strong());
                 ui.label(RichText::new("Drag a file above or below another one: the first one comes first.").weak().small());
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     egui::ScrollArea::vertical().id_salt("rc-files").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
                         if st.files.is_empty() {
                             ui.label(RichText::new("No files yet.").weak());
@@ -189,7 +189,7 @@ impl App {
                 });
                 ui.label(RichText::new("Suggestions (untick what you do not want)").strong());
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     ui.checkbox(&mut st.opts.order, "Order the records by specimen ID");
                     ui.add_enabled_ui(st.opts.order, |ui| {
                         ui.indent("rc-within", |ui| {
@@ -209,7 +209,7 @@ impl App {
                     });
                     if st.show_dups {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            tools_ui::fill_width(ui, 900.0);
                             egui::ScrollArea::both().id_salt("rc-dups").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                                 if dups.is_empty() {
                                     ui.label(RichText::new("No record is identical to an earlier one.").weak());
@@ -240,7 +240,7 @@ impl App {
                 // by example
                 ui.label(RichText::new("The logic by example").strong());
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     let ex: Vec<RecInfo> = ["ZZ10-A1", "ZZ2-C1", "ZZ2-A2", "ZZ2-A1", "ZZ2-B1", "ZZ2-B2", "ZZ2-C2"].iter().map(|n| RecInfo { name: n.to_string(), bytes: vec![n.len() as u8; 1] }).collect();
                     let exp = recombine::plan(&[ex.clone()], &Options { skip_duplicates: false, ..st.opts });
                     let names = |v: Vec<usize>| v.into_iter().map(|i| ex[i].name.clone()).collect::<Vec<_>>().join("  ");
@@ -273,7 +273,7 @@ impl App {
                 }
                 ui.label(RichText::new("Drag a record by its handle to another place in the list; untick it to leave it out.").weak().small());
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    tools_ui::fill_width(ui, 900.0);
                     let h = (body_h - 60.0).max(80.0);
                     egui::ScrollArea::both().id_salt("rc-result").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
                         egui::Grid::new("rc-grid").striped(true).num_columns(5).spacing([14.0, 4.0]).show(ui, |ui| {

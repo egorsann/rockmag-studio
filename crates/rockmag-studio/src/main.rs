@@ -184,6 +184,9 @@ impl RockMagStudio {
         if let Some(th) = theme_arg {
             s.prefs.theme = Some(th);
         }
+        if std::env::var_os("ROCKMAG_ARGV_DEBUG").is_some() {
+            eprintln!("THEME prefs.theme={:?} dark_mode_before_build=see_frame0", s.prefs.theme);
+        }
         s.prefs.active_tab = tab;
         // The window title names the tab in front, so several RockMag Studio windows stay tellable apart.
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -426,7 +429,34 @@ impl RockMagStudio {
             ctx.request_repaint();
         }
         self.frames += 1;
-        if self.frames == 3 {
+        if self.frames == 2 {
+            if let Some(w) = std::env::var("ROCKMAG_QA_WINDOW").ok().filter(|w| !w.is_empty()) {
+                if let Some(a) = self.ams.as_mut() { a.qa_open(&w); }
+            }
+        }
+
+        // Tooltips (the circled-i explanations) appear the moment the pointer is over their target,
+        // also while it still moves. egui's default is a 0.5 s delay with "only when still", which
+        // under event-driven repaints reads as *never*: a parked pointer generates no frames, so the
+        // delay never elapses on one. AMS forced this from its own frame_body; make it app-wide so
+        // every tab behaves the same way from the very first frame.
+        if ctx.global_style().interaction.tooltip_delay != 0.0
+            || ctx.global_style().interaction.show_tooltips_only_when_still
+        {
+            ctx.all_styles_mut(|st| {
+                st.interaction.tooltip_delay = 0.0;
+                st.interaction.show_tooltips_only_when_still = false;
+            });
+        }
+        // The first frames run before winit reports the monitor scale, which leaves the opening
+        // layout (and the stashed info-button rects) mis-scaled on hidpi desktops. Keep repainting
+        // for the first ~24 frames so the geometry settles while the window is still alive instead
+        // of freezing into idle with a stale interaction layer.
+        if self.frames < 24 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        let shot_at = std::env::var("ROCKMAG_SHOT_AT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(3).max(1);
+        if self.frames == shot_at.max(1) {
             if let Some(p) = self.shot_path.take() {
                 let c = ctx.clone();
                 ctx.request_screenshot(move |img| {
@@ -679,7 +709,9 @@ impl RockMagStudio {
                                     self.updater.install(&ctx, rel.clone());
                                 }
                                 if ui.link("Release page").clicked() {
-                                    ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                    if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_none() {
+                                        ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                    }
                                 }
                             });
                         }
@@ -806,6 +838,9 @@ fn save_shot_png(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Res
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if std::env::var_os("ROCKMAG_ARGV_DEBUG").is_some() {
+        eprintln!("ARGV {args:?} CONFIG_DIR={:?}", crate::prefs::config_dir());
+    }
 
     if args.iter().any(|a| a == "--write-icons") {
         let out_dir = PathBuf::from("crates/rockmag-studio/assets");
@@ -955,6 +990,25 @@ mod tests {
         assert_eq!(crate::crash::take_unread_from(&d), None);
     }
 
+    fn frame_events_w(
+        app: &mut RockMagStudio,
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        w: f32,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 900.0))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+        out
+    }
+
     fn headless_frame(app: &mut RockMagStudio, ctx: &egui::Context, time: f64) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -967,6 +1021,627 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
         out.textures_delta.clear();
+    }
+
+    fn frame_events(app: &mut RockMagStudio, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1480.0, 900.0),
+            )),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Row rects of every galley text containing `needle`, recursing through Shape::Vec.
+    fn find_text_rects(out: &egui::FullOutput, needle: &str) -> Vec<egui::Rect> {
+        let mut hits = Vec::new();
+        fn walk(shapes: &[&egui::Shape], needle: &str, hits: &mut Vec<egui::Rect>) {
+            for s in shapes {
+                match s {
+                    egui::Shape::Vec(v) => {
+                        let refs: Vec<&egui::Shape> = v.iter().collect();
+                        walk(&refs, needle, hits);
+                    }
+                    egui::Shape::Text(t) => {
+                        if !t.galley.text().contains(needle) {
+                            continue;
+                        }
+                        for row in &t.galley.rows {
+                            let origin = egui::pos2(t.pos.x + row.pos.x, t.pos.y);
+                            hits.push(egui::Rect::from_min_size(
+                                origin,
+                                egui::vec2(t.galley.size().x.max(row.size.x), row.size.y),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let refs: Vec<&egui::Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+        walk(&refs, needle, &mut hits);
+        hits
+    }
+
+    /// Every text galley painted in a frame, as strings (for the audit walker's row discovery).
+    fn all_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut got = Vec::new();
+        fn walk(shapes: &[&egui::Shape], got: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::Shape::Vec(v) => {
+                        let refs: Vec<&egui::Shape> = v.iter().collect();
+                        walk(&refs, got);
+                    }
+                    egui::Shape::Text(t) => got.push(t.galley.text().to_string()),
+                    _ => {}
+                }
+            }
+        }
+        let refs: Vec<&egui::Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+        walk(&refs, &mut got);
+        got
+    }
+
+    fn click_at_w(app: &mut RockMagStudio, ctx: &egui::Context, clock: &mut f64, pos: egui::Pos2, w: f32) {
+        *clock += 0.05;
+        frame_events_w(app, ctx, *clock, vec![egui::Event::PointerMoved(pos)], w);
+        *clock += 0.05;
+        frame_events_w(
+            app,
+            ctx,
+            *clock,
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            w,
+        );
+        *clock += 0.05;
+        frame_events_w(
+            app,
+            ctx,
+            *clock,
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+            w,
+        );
+    }
+
+    fn click_at(app: &mut RockMagStudio, ctx: &egui::Context, clock: &mut f64, pos: egui::Pos2) {
+        *clock += 0.05;
+        frame_events(app, ctx, *clock, vec![egui::Event::PointerMoved(pos)]);
+        *clock += 0.05;
+        frame_events(
+            app,
+            ctx,
+            *clock,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        *clock += 0.05;
+        frame_events(
+            app,
+            ctx,
+            *clock,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        *clock += 0.05;
+    }
+
+    /// The shortcut lists left the menu-bar circled-i (gone) for each tab's Help menu in the top
+    /// left bar: opening Help must paint the shortcut rows on every tab.
+    #[test]
+    fn help_menu_lists_shortcuts_on_every_tab() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_help_menu"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        for tab in StudioTab::ALL.iter() {
+            app.switch_tab(&ctx, *tab);
+            for _ in 0..6 {
+                clock += 0.05;
+                frame_events(&mut app, &ctx, clock, vec![]);
+            }
+            let out = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            let h = find_text_rects(&out, "Help")
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{tab:?} menu bar has no Help button"));
+            click_at(&mut app, &ctx, &mut clock, h.center());
+            let out_open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            assert!(
+                !find_text_rects(&out_open, "Switch tabs:").is_empty(),
+                "{tab:?} Help menu does not list the shortcuts"
+            );
+        }
+    }
+
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        if let Ok(entries) = std::fs::read_dir(src) {
+            for e in entries.flatten() {
+                let (s, d) = (e.path(), dst.join(e.file_name()));
+                if s.is_dir() {
+                    let _ = std::fs::create_dir_all(&d);
+                    copy_tree(&s, &d);
+                } else {
+                    let _ = std::fs::copy(&s, &d);
+                }
+            }
+        }
+    }
+
+    /// One frame carrying move+press+release: enough for menus and rows, and three times
+    /// cheaper than click_at's warm-up press pattern when walking ~100 rows.
+    fn tap(app: &mut RockMagStudio, ctx: &egui::Context, clock: &mut f64, pos: egui::Pos2) -> egui::FullOutput {
+        frame_events(
+            app,
+            ctx,
+            {
+                *clock += 0.05;
+                *clock
+            },
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        )
+    }
+
+    /// THE AUDIT WALKER: on every tab, open every menu and click every row it paints.
+    /// Rows are discovered from the frame (not hardcoded), so a menu that grows or shrinks
+    /// without anyone touching this test still gets walked; rows with a known outcome get
+    /// asserted, every other row is checked for safety (frame renders, no panic).
+    fn audit_one_tab(tab: StudioTab, min_rows: usize) {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        // own config copy per run: a killed audit once clobbered state.txt with an empty session
+        let cfg = format!("/tmp/rockmag-ui-qa/cfg-audit-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&cfg);
+        copy_tree(std::path::Path::new("/tmp/rockmag-ui-qa/cfg13-light"), std::path::Path::new(&cfg));
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        std::env::set_var("ROCKMAG_HEADLESS_AUDIT", "1"); // no file-manager windows over the user's desktop
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        // row label -> a text that must appear once the row has done its job
+        let openers: &[(&str, &str)] = &[
+            ("Recombine Split AMS Files ...", "Recombine"),
+            ("Data Table", "Specimens"),
+            // (Out-of-Phase has no always-drawn text marker: its phase label lives inside the
+            // Owens window; ams-ui's selftest covers Action::Phase(true) at unit level.)
+        ];
+        let mut walked = 0usize;
+        for tab2 in [tab].iter() {
+            let tab = *tab2;
+            app.switch_tab(&ctx, tab);
+            for _ in 0..6 {
+                clock += 0.05;
+                frame_events(&mut app, &ctx, clock, vec![]);
+            }
+            let closed = all_texts(&frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]));
+            for menu in ["File", "Edit", "Graphics", "View", "GIS", "Analysis", "Tools", "Auxiliary", "Settings", "Help"] {
+                let base = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                let Some(btn) = find_text_rects(&base, menu).first().copied() else { continue };
+                tap(&mut app, &ctx, &mut clock, btn.center());
+                let open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                // row discovery from this one open frame; then each row is re-found after a
+                // fresh open, because clicking a row closes the menu and stale rects would hit junk.
+                let closed_set: std::collections::HashSet<String> = closed.iter().cloned().collect();
+                let rows: Vec<String> = {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut v = Vec::new();
+                    for s in all_texts(&open) {
+                        if s.len() > 1 && !closed_set.contains(s.as_str()) && s != menu && !s.starts_with("loading photos") && seen.insert(s.clone()) {
+                            v.push(s);
+                        }
+                    }
+                    v
+                };
+                // discovery left the menu open; close it so each row's fresh open is a real open
+                tap(&mut app, &ctx, &mut clock, egui::pos2(5.0, 900.0));
+                let mut clicked_this_menu = 0usize;
+                for row in rows {
+                    // rows hang below their menu button inside a narrow column; status-bar and
+                    // message texts live elsewhere on screen and must not be walked as rows
+                    let in_popup = |r: &egui::Rect| {
+                        r.center().y > btn.center().y
+                            && r.max.y < btn.min.y + 700.0
+                            && r.min.x > btn.min.x - 10.0
+                            && r.min.x < btn.min.x + 420.0
+                    };
+                    if find_text_rects(&open, &row).first().map_or(true, |r| !in_popup(r)) {
+                        continue; // not part of this popup
+                    }
+                    tap(&mut app, &ctx, &mut clock, btn.center());
+                    let re = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                    let Some(r) = find_text_rects(&re, &row).first().copied() else { continue };
+                    tap(&mut app, &ctx, &mut clock, r.center());
+                    frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                    // rows that unload the document mid-walk (File > Close / Exit) would leave every
+                    // later gated row disabled: rebuild the session right after them
+                    if matches!(row.as_str(), "Close Current Data File(s)" | "Exit Program") {
+                        app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+                        app.switch_tab(&ctx, tab);
+                        for _ in 0..14 {
+                            clock += 0.05;
+                            frame_events(&mut app, &ctx, clock, vec![]);
+                        }
+                    }
+                    // queued Actions run at the start of a frame: two settle frames before asserting
+                    let after = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                    clicked_this_menu += 1;
+                    for (lbl, marker) in openers {
+                        if row.contains(lbl) {
+                            assert!(
+                                !find_text_rects(&after, marker).is_empty(),
+                                "{tab:?} > {menu} > {row}: expected {marker:?} on screen"
+                            );
+                        }
+                    }
+                }
+                walked += clicked_this_menu;
+                // leave the menu closed for the next one
+                tap(&mut app, &ctx, &mut clock, egui::pos2(5.0, 900.0));
+            }
+        }
+        assert!(walked >= min_rows, "{tab:?} audit walker only walked {walked} menu rows (census says more)");
+    }
+
+    #[test]
+    fn audit_ams_menu_rows() { audit_one_tab(StudioTab::Ams, 40); }
+    #[test]
+    fn audit_arm_menu_rows() { audit_one_tab(StudioTab::Arm, 15); }
+    #[test]
+    fn audit_curve_menu_rows() { audit_one_tab(StudioTab::ArmCurve, 6); }
+    #[test]
+    fn audit_tx_menu_rows() { audit_one_tab(StudioTab::Tx, 8); }
+
+    /// The shell's own menus (Settings / Theme on the right of the menu bar) are options too:
+    /// walk them like the tab menus; every row is discovered from the painted frame.
+    #[test]
+    fn audit_shell_settings_and_theme_rows() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        let cfg = format!("/tmp/rockmag-ui-qa/cfg-shell-audit-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&cfg);
+        copy_tree(std::path::Path::new("/tmp/rockmag-ui-qa/cfg13-light"), std::path::Path::new(&cfg));
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        std::env::set_var("ROCKMAG_HEADLESS_AUDIT", "1");
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        for _ in 0..8 { clock += 0.05; frame_events(&mut app, &ctx, clock, vec![]); }
+        let mut walked = 0usize;
+        for menu in ["Settings", "Theme"] {
+            let base = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            let Some(btn) = find_text_rects(&base, menu).first().copied() else { panic!("shell bar has no {menu} button") };
+            tap(&mut app, &ctx, &mut clock, btn.center());
+            let open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            let closed_set: std::collections::HashSet<String> = all_texts(&base).into_iter().collect();
+            let rows: Vec<String> = {
+                let mut seen = std::collections::HashSet::new();
+                let mut v = Vec::new();
+                for s in all_texts(&open) {
+                    if s.len() > 1 && !closed_set.contains(s.as_str()) && s != menu && !s.starts_with("loading photos") && seen.insert(s.clone()) {
+                        v.push(s);
+                    }
+                }
+                v
+            };
+            tap(&mut app, &ctx, &mut clock, egui::pos2(5.0, 900.0)); // close the discovery popup
+            for row in rows {
+                let re = { 
+                    tap(&mut app, &ctx, &mut clock, btn.center());
+                    frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![])
+                };
+                let Some(r) = find_text_rects(&re, &row).first().copied() else { continue };
+                if r.center().y < btn.center().y || r.min.x > btn.max.x + 420.0 { continue }
+                tap(&mut app, &ctx, &mut clock, r.center());
+                let after = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+                walked += 1;
+                assert!(!after.shapes.is_empty(), "shell > {menu} > {row}: frame went blank");
+            }
+        }
+        // Theme was toggled by the walk: put it back to dark so later tests are not surprised
+        let base = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        if let Some(btn) = find_text_rects(&base, "Theme").first().copied() {
+            tap(&mut app, &ctx, &mut clock, btn.center());
+            let open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            if let Some(r) = find_text_rects(&open, "Dark").first().copied() {
+                tap(&mut app, &ctx, &mut clock, r.center());
+                frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            }
+        }
+        assert!(walked >= 4, "shell walk only hit {walked} rows (Settings+Theme should offer more)");
+    }
+
+    /// Same click at a HiDPI scale factor, where stashed rects used to land off-screen.
+    #[test]
+    fn tx_help_menu_click_at_hidpi_scale() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_help_hidpi"));
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        app.switch_tab(&ctx, StudioTab::Tx);
+        for _ in 0..8 {
+            clock += 0.05;
+            frame_events(&mut app, &ctx, clock, vec![]);
+        }
+        let out = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        let h = find_text_rects(&out, "Help").first().copied().expect("no Help at hidpi");
+        click_at(&mut app, &ctx, &mut clock, h.center());
+        let out_open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        assert!(
+            !find_text_rects(&out_open, "Switch tabs:").is_empty(),
+            "hidpi Help click did not open the TX shortcut list"
+        );
+    }
+
+    /// A press and release landing inside one frame must still open the menu.
+    #[test]
+    fn tx_help_menu_single_frame_press_release() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_help_samfr"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        app.switch_tab(&ctx, StudioTab::Tx);
+        frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        let out = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        let h = find_text_rects(&out, "Help").first().copied().expect("no Help");
+        let pos = h.center();
+        frame_events(
+            &mut app,
+            &ctx,
+            { clock += 0.05; clock },
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let out_open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        assert!(
+            !find_text_rects(&out_open, "Switch tabs:").is_empty(),
+            "single-frame press/release did not open the TX shortcut list"
+        );
+    }
+
+    /// The status glyph beside EMPTY-HOLDER CORRECTION must win hover and click at its own position
+    /// (tooltip on hover, detail menu on click, card NOT collapsed) and must sit on the title row.
+    #[test]
+    fn tx_corr_status_glyph_hover_click_and_row_alignment() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var(
+            "XDG_CONFIG_HOME",
+            &tmp_dir("cfg_corr_glyph"),
+        );
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../SynologyProbe") // placeholder replaced below if missing
+            .to_path_buf();
+        let probe_file = {
+            let base = "/home/xyegor/SynologyDrive/PhD_work/Doc_Data/E_Kaz_data/Kaz_core_samples/core_samples_TX/ER26PB004_TX/ER26PB004_TX_raw/ER26PB004-8H1.cur";
+            std::path::PathBuf::from(base)
+        };
+        let startup = if probe_file.exists() { vec![probe_file] } else { Vec::new() };
+        let _ = data;
+        let ctx = egui::Context::default();
+        if std::env::var("ROCKMAG_TEST_PPP").as_deref().map(|v| v == "2").unwrap_or(false) {
+            ctx.set_pixels_per_point(2.0);
+        }
+        let mut app = RockMagStudio::build(&ctx, startup, Some(StudioTab::Tx), None, None);
+        for _ in 0..8 {
+            frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        }
+        // Instant-tooltip guarantee: the override runs from frame one on every tab.
+        assert_eq!(
+            ctx.global_style().interaction.tooltip_delay,
+            0.0,
+            "tooltip delay must be zeroed app-wide"
+        );
+        assert!(
+            !ctx.global_style().interaction.show_tooltips_only_when_still,
+            "tooltips must show while moving/still alike"
+        );
+
+        let (glyph, title, _h0, _c0, _o0) =
+            tx_ui::inspector::corr_glyph_probe().expect("the corr status glyph stashed no probe");
+        let dy = (glyph.center().y - title.center().y).abs();
+        assert!(
+            dy <= 2.0,
+            "status glyph sags {dy:?} pt off the title row: glyph {glyph:?} vs title {title:?}"
+        );
+
+        let pos = glyph.center();
+        frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![egui::Event::PointerMoved(pos)]);
+        let hovered = tx_ui::inspector::corr_glyph_probe()
+            .expect("probe gone")
+            .2;
+        assert!(hovered, "status glyph did not win hover at its own rect {glyph:?}");
+
+        frame_events(&mut app, &ctx, { clock += 0.05; clock },
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]);
+        frame_events(&mut app, &ctx, { clock += 0.05; clock },
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        let (clicked, open0) = {
+            let pr = tx_ui::inspector::corr_glyph_probe().expect("probe gone");
+            (pr.3, pr.4)
+        };
+        assert!(clicked, "status glyph did not see the click at its own rect {glyph:?}");
+
+        // The whole-header toggle must still collapse/expand: click the title text itself.
+        let title_pos = title.center();
+        frame_events(&mut app, &ctx, { clock += 0.05; clock },
+            vec![egui::Event::PointerMoved(title_pos)]);
+        frame_events(&mut app, &ctx, { clock += 0.05; clock },
+            vec![
+                egui::Event::PointerMoved(title_pos),
+                egui::Event::PointerButton { pos: title_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]);
+        frame_events(&mut app, &ctx, { clock += 0.05; clock },
+            vec![egui::Event::PointerButton { pos: title_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        // Let one more frame paint so the probe reports the post-click open state.
+        frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        let open1 = tx_ui::inspector::corr_glyph_probe()
+            .expect("probe gone")
+            .4;
+        assert_ne!(open0, open1, "whole-header click on the title did not flip the card ({open0} -> {open1})");
+    }
+
+    /// Probe E: all four tabs at pp=2 - is the dead click TX-specific or a MenuBar-wide hidpi bug?
+    #[test]
+    fn info_menu_click_all_tabs_at_hidpi() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = 0.1f64;
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_info_hidpi_all"));
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        for tab in StudioTab::ALL.iter() {
+            app.switch_tab(&ctx, *tab);
+            for _ in 0..8 {
+                clock += 0.05;
+                frame_events(&mut app, &ctx, clock, vec![]);
+            }
+            let out = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            let h = find_text_rects(&out, "Help")
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{tab:?} has no Help button at hidpi"));
+            click_at(&mut app, &ctx, &mut clock, h.center());
+            let out_open = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+            assert!(
+                !find_text_rects(&out_open, "Switch tabs:").is_empty(),
+                "{tab:?} Help menu did not open at hidpi"
+            );
+        }
+    }
+
+    /// Probe F/G: does the dead click survive settle frames at pp=2, and does their window width
+    /// reproduce it at pp=1 (3840x2160 screen rect)?
+    fn probe_frame(app: &mut RockMagStudio, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, w: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 900.0))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_body(ui, None));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn tx_info_settles_and_wide_screen() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        for (tag, pp, w) in [("pp2-settled", 2.0f32, 1480.0f32), ("pp1-wide-3840", 1.0, 3840.0)] {
+            let mut clock = 0.1f64;
+            std::env::set_var("XDG_CONFIG_HOME", &tmp_dir(&format!("cfg_probe_fg_{tag}")));
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(pp);
+            let base = "/home/xyegor/SynologyDrive/PhD_work/Doc_Data/E_Kaz_data/Kaz_core_samples/core_samples_TX/ER26PB004_TX/ER26PB004_TX_raw/ER26PB004-8H1.cur";
+            let startup = if std::path::Path::new(base).exists() { vec![std::path::PathBuf::from(base)] } else { Vec::new() };
+            let mut app = RockMagStudio::build(&ctx, startup, Some(StudioTab::Tx), None, None);
+            for _ in 0..8 {
+                frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], w);
+            }
+            let rect_a = tx_ui::inspector::corr_glyph_probe()
+                .map(|(g, _, _, _, _)| g)
+                .expect("no status glyph probe");
+            frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], w);
+            let rect_b = tx_ui::inspector::corr_glyph_probe()
+                .map(|(g, _, _, _, _)| g)
+                .expect("no status glyph probe");
+            assert_eq!(rect_a, rect_b, "status glyph rect is not stable at {tag}");
+            assert!(
+                rect_a.max.x <= w && rect_a.min.y >= 0.0,
+                "status glyph escaped the screen at {tag}: {rect_a:?} on {w}px"
+            );
+            frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![egui::Event::PointerMoved(rect_a.center())], w);
+            let hovered = tx_ui::inspector::corr_glyph_probe()
+                .map(|(_, _, h, _, _)| h)
+                .unwrap_or(false);
+            assert!(hovered, "status glyph did not win hover at {tag}");
+            println!("PROBE fg {tag}: rect={rect_a:?} hovered={hovered}");
+        }
+    }
+
+    /// The Recombine ask window (and every tool window behind base_window) must open at a
+    /// readable width on a wide screen and stay inside the viewport on a narrow one: the
+    /// "grows until it reaches the screen width" pattern is capped in base_window.
+    #[test]
+    fn tool_windows_stay_off_the_screen_edges() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        for (tag, cfg, screen) in [("wide", "cfg_recomb_wide", 1480.0f32), ("narrow", "cfg_recomb_narrow", 900.0)] {
+            std::env::set_var("XDG_CONFIG_HOME", &tmp_dir(cfg));
+            let ctx = egui::Context::default();
+            let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+            app.switch_tab(&ctx, StudioTab::Ams);
+            let mut clock = 0.1f64;
+            for _ in 0..6 {
+                clock += 0.05;
+                frame_events_w(&mut app, &ctx, clock, vec![], screen);
+            }
+            // The ask window lives under Edit; a click while another menu is open closes it,
+            // so retry the label until the item shows up.
+            let mut rec = None;
+            'labels: for label in ["File", "Edit", "View", "GIS", "Analysis", "Tools"] {
+                for _attempt in 0..2 {
+                    let o = frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], screen);
+                    let Some(r) = find_text_rects(&o, label).first().copied() else { continue 'labels };
+                    click_at_w(&mut app, &ctx, &mut clock, r.center(), screen);
+                    for _ in 0..2 {
+                        let q = frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], screen);
+                        if let Some(rr) = find_text_rects(&q, "Recombine Split AMS Files").first().copied() { rec = Some((rr, q)); break 'labels; }
+                    }
+                }
+            }
+            let (rec_item, out) = rec.unwrap_or_else(|| panic!("{tag}: Recombine item never showed up"));
+            click_at_w(&mut app, &ctx, &mut clock, rec_item.center(), screen);
+            let mut span = None;
+            for f in 0..12 {
+                let o = frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], screen);
+                let Some(card) = find_text_rects(&o, "One full dataset").first().copied() else { continue };
+                let Some(cont) = find_text_rects(&o, "Continue").first().copied() else { continue };
+                span = Some((cont.max.x - card.min.x, o));
+                break;
+            }
+            let (s, _) = span.expect("{tag}: the Recombine window never painted its cards");
+            // card text sits inside a margin and Continue is right-aligned: the dialog itself
+            // is a little wider than the span, but it must never approach the screen edge.
+            // The ask window is authored at 700 pt; base_window clamps it to the viewport but
+            // never grows it: a dialog that stretched toward the screen would push s past this.
+            assert!(s + 220.0 <= screen - 8.0, "{tag}: Recombine window span {s} reaches the screen edges on {screen}px");
+            assert!(s <= 850.0, "{tag}: Recombine window grew to a span of {s} (authored width is 700)");
+        }
     }
 
     /// Headless smoke: build the whole window on a plain egui context and render frames on every tab.

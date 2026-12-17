@@ -268,6 +268,9 @@ pub fn notice_color(kind: NoticeKind) -> Color32 {
 }
 
 pub fn apply_style(ctx: &egui::Context, dark: bool) {
+    // Pin the egui theme slot so an OS-theme report from winit can never resolve to a
+    // different style slot than the one we write below (same fix as the AMS tab).
+    ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
     use egui::CornerRadius;
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     let accent = if dark { Color32::from_rgb(106, 160, 255) } else { Color32::from_rgb(59, 130, 246) };
@@ -329,10 +332,21 @@ pub fn item(ui: &mut Ui, label: &str, sc: &str, enabled: bool) -> bool {
 
 /// A small circled (i) that shows `text` when the pointer rests on it.
 pub fn info_icon(ui: &mut Ui, text: &str) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-    let col = ui.visuals().weak_text_color();
-    ui.painter().circle_stroke(rect.center(), 6.0, Stroke::new(1.0, col));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "i", egui::FontId::proportional(10.5), col);
+    // Circle the size of the lowercase "e" in the row's own font, like every other tab.
+    let fs = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(14.0, |f| f.size);
+    // /0.86: the raster's ring fills 86% of its quad
+    let d = (fs * 0.60 + 1.2).clamp(10.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d.max(15.0)), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let tex = crate::icon::info_icon_texture(ui.ctx(), ui.visuals().dark_mode);
+        let col = if resp.hovered() { ui.visuals().strong_text_color() } else { { let c = ui.visuals().text_color(); egui::Color32::from_rgba_unmultiplied_const(c.r(), c.g(), c.b(), 215) } };
+        ui.painter().image(
+            tex.id(),
+            Rect::from_center_size(rect.center(), Vec2::splat(d)),
+            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            col,
+        );
+    }
     resp.on_hover_ui(|ui| {
         ui.set_max_width(380.0);
         ui.label(text);
@@ -1573,6 +1587,8 @@ impl App {
                 if item(ui, "About ARM Studio", "", true) {
                     self.tools.open(crate::tools::Win::About);
                 }
+                ui.separator();
+                crate::icon::shortcut_rows(ui);
                 if !self.embedded {
                     ui.separator();
                     if ui.checkbox(&mut self.prefs.update_check, "Look for a new version at start").on_hover_text("When on, the program asks github.com once at start whether a newer release exists (nothing about you or your data is sent). The result is shown at the top right.").changed() {
@@ -1580,31 +1596,7 @@ impl App {
                     }
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("(i)", |ui| {
-                    ui.label("RockMag Studio \u{2014} ARM tab shortcuts:");
-                    ui.separator();
-                    for (key, desc) in &[
-                        ("Ctrl+O", "Open \u{2026}"),
-                        ("Ctrl+B", "Browser page"),
-                        ("Ctrl+G", "Group view"),
-                        ("Ctrl+N", "New geological file"),
-                        ("Ctrl+I", "Convert specimen file(s)"),
-                        ("Ctrl+E", "Export graphics \u{2026} (PNG)"),
-                        ("Q / E", "Previous / next specimen"),
-                        ("Shift+Q / Shift+E", "Back / forward ten specimens"),
-                        ("W", "Toggle out-of-phase AMS (aniso page)"),
-                        ("Ctrl+S", "Save group as \u{2026} (group view)"),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.strong(*key);
-                            ui.label(*desc);
-                        });
-                    }
-                    ui.separator();
-                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
-                });
-            });
+
             if !self.embedded {
                 self.update_indicator(ui);
             }

@@ -772,6 +772,7 @@ impl Gis {
     }
 
     /// Takes in the maps the loader threads finished.
+
     pub fn poll_map(&mut self, ctx: &egui::Context) {
         if self.loads.is_empty() {
             return;
@@ -780,7 +781,11 @@ impl Gis {
         for (id, rx) in std::mem::take(&mut self.loads) {
             match rx.try_recv() {
                 Ok(Ok(m)) => {
-                    let tex = ctx.load_texture(format!("gis-map-{}", self.maps.len() + 1), m.image, TextureOptions::LINEAR);
+                    // a map bigger than this GPU's max texture side (2048 on llvmpipe and old
+                    // integrated parts) would panic inside load_texture: nearest-downscale it here
+                    let max_side = ctx.input(|i| i.max_texture_side);
+                    let image = fit_image(&m.image, max_side);
+                    let tex = ctx.load_texture(format!("gis-map-{}", self.maps.len() + 1), image, TextureOptions::LINEAR);
                     let spec = id.and_then(|i| self.restore_maps.remove(&i));
                     let (mut georef, mut points, mut pending, mut note) = (m.georef, m.points, m.pending, m.note);
                     if georef.is_none() {
@@ -1031,6 +1036,27 @@ pub fn ramp_colour(ramp: &[[u8; 3]; 3], angle: f64) -> Color32 {
 }
 
 /// A bar from `a` to `b` of the given width, as a polygon.
+/// Nearest-sampling downscale of an oversized map so both sides fit `max_side`
+/// (returned 1:1 when it already fits; ColorImage clones are cheap relative to a panic).
+fn fit_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorImage {
+    let max_side = max_side.max(1);
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w <= max_side && h <= max_side {
+        return img.clone();
+    }
+    let scale = (max_side as f32) / (w.max(h) as f32);
+    let dw = ((w as f32 * scale).floor() as usize).max(1);
+    let dh = ((h as f32 * scale).floor() as usize).max(1);
+    let mut pixels = Vec::with_capacity(dw * dh);
+    for y in 0..dh {
+        let sy = (y as f32 / scale) as usize;
+        for x in 0..dw {
+            let sx = (x as f32 / scale) as usize;
+            pixels.push(img.pixels[sy.min(h - 1) * w + sx.min(w - 1)]);
+        }
+    }
+    egui::ColorImage { size: [dw, dh], source_size: egui::vec2(w as f32, h as f32), pixels }
+}
 fn bar(a: Pos2, b: Pos2, width: f32) -> Vec<Pos2> {
     let d = b - a;
     let n = if d.length() > 1e-6 { Vec2::new(-d.y, d.x).normalized() * (width / 2.0) } else { Vec2::ZERO };
@@ -2156,4 +2182,30 @@ mod tests {
 /// A QGIS or ArcGIS project or layer file (what can be dropped on the window or chosen in the project import).
 pub fn is_project_file(p: &std::path::Path) -> bool {
     matches!(p.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(), Some("qgz" | "qgs")) || super::gis_arcgis::is_arcgis(p)
+}
+
+#[cfg(test)]
+mod fit_image_tests {
+    use super::fit_image;
+
+    #[test]
+    fn passes_through_when_it_fits_and_downscales_when_it_does_not() {
+        let small = egui::ColorImage {
+            size: [10, 12],
+            source_size: egui::vec2(10.0, 12.0),
+            pixels: vec![egui::Color32::RED; 120],
+        };
+        let same = fit_image(&small, 2048);
+        assert_eq!(same.size, [10, 12], "a fitting map must come back untouched");
+
+        // the size that panicked load_texture on a 2048-cap GPU (llvmpipe): 3154 x 3094
+        let big = egui::ColorImage {
+            size: [3154, 3094],
+            source_size: egui::vec2(3154.0, 3094.0),
+            pixels: vec![egui::Color32::BLUE; 3154 * 3094],
+        };
+        let fit = fit_image(&big, 2048);
+        assert!(fit.size[0] <= 2048 && fit.size[1] <= 2048, "got {:?}", fit.size);
+        assert_eq!(fit.pixels.len(), fit.size[0] * fit.size[1]);
+    }
 }
