@@ -794,6 +794,9 @@ impl App {
         let mut ged = vec![];
         let mut aniso_files: Vec<PathBuf> = vec![];
         let mut n_aniso = 0usize;
+        // the cubes of the anisotropy files too, so the sub-specimen tree follows a pure AIRM open as well
+        let mut an_tree_files: Vec<PathBuf> = vec![];
+        let mut an_tree_specs: Vec<Specimen> = vec![];
         for f in &files {
             let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             let bytes = match std::fs::read(f) {
@@ -824,6 +827,8 @@ impl App {
                         if !an.is_empty() {
                             aniso_files.push(f.clone());
                             n_aniso += an.len();
+                            an_tree_files.push(f.clone());
+                            an_tree_specs.extend(arm_core::jr6::make_specimens(&rows, &self.prefs.sym));
                         }
                         let rows: Vec<arm_core::jr6::Jr6Row> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
                         if rows.is_empty() {
@@ -876,6 +881,11 @@ impl App {
             self.aniso.load(aniso_files, &prefs);
             if specs.is_empty() {
                 self.mode = Mode::Aniso;
+                // the sub-specimen tree follows this selection as well (user decision 2026-12-17)
+                self.pv_files = an_tree_files.clone();
+                self.pv_specs = an_tree_specs.clone();
+                self.pv_cur = 0;
+                self.sel_cubes.retain(|k| *k < self.pv_specs.len());
                 if !errs.is_empty() {
                     self.err(errs.join("\n"));
                 }
@@ -1050,6 +1060,9 @@ impl App {
                         Err(e) => Err(e),
                         Ok(rows) => {
                             let an = arm_core::aniso::anisotropy_specimens(&rows);
+                            // The sub-specimen tree follows every selection, anisotropy files included: its
+                            // cubes are the specimens of whatever file the specimen bar points at.
+                            let all_specs = arm_core::jr6::make_specimens(&rows, &self.prefs.sym);
                             let non_an: Vec<_> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
                             let non_an_specs = arm_core::jr6::make_specimens(&non_an, &self.prefs.sym);
                             if !an.is_empty()
@@ -1061,6 +1074,11 @@ impl App {
                                 let p_snap = self.prefs.clone();
                                 self.aniso.load(vec![p.clone()], &p_snap);
                                 self.mode = Mode::Aniso;
+                                // what the sub-specimen tree lists for this file, like every other selection
+                                self.pv_files = vec![p.clone()];
+                                self.pv_specs = all_specs;
+                                self.pv_cur = 0;
+                                self.sel_cubes.retain(|k| *k < self.pv_specs.len());
                                 self.prefs.save();
                                 self.prefs_saved = self.prefs.clone();
                                 return;
@@ -1805,24 +1823,24 @@ impl App {
                 self.prefs.browser_w = w;
             }
         }
-        if !matches!(self.mode, Mode::Aniso) {
-            if !self.prefs.tree2_open {
-                egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
-                    if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
-                        self.prefs.tree2_open = true;
-                    }
-                });
-            } else {
-                let r = egui::Panel::left("arm_tree_cubes")
-                    .resizable(true)
-                    .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
-                    .min_size(140.0)
-                    .max_size(400.0)
-                    .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
-                let w = r.response.rect.width().round();
-                if (w - self.prefs.tree2_w).abs() > 1.0 {
-                    self.prefs.tree2_w = w;
+        // The sub-specimen tree is on every page - the Anisotropy tab included - and follows whatever file
+        // the specimen bar points at (user decision 2026-12-17): switching a specimen switches its cubes.
+        if !self.prefs.tree2_open {
+            egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
+                if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
+                    self.prefs.tree2_open = true;
                 }
+            });
+        } else {
+            let r = egui::Panel::left("arm_tree_cubes")
+                .resizable(true)
+                .default_size(self.prefs.tree2_w.clamp(140.0, 400.0))
+                .min_size(140.0)
+                .max_size(400.0)
+                .show(ui, |ui| crate::trees::sub_specimen_tree(self, ui));
+            let w = r.response.rect.width().round();
+            if (w - self.prefs.tree2_w).abs() > 1.0 {
+                self.prefs.tree2_w = w;
             }
         }
     }

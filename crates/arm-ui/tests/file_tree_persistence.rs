@@ -155,6 +155,10 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     app_reloaded.select_file_path(aniso_jr6.clone());
     assert_eq!(app_reloaded.mode, Mode::Aniso);
     assert!(
+        !app_reloaded.pv_specs.is_empty(),
+        "the sub-specimen tree's source must follow an anisotropy selection too"
+    );
+    assert!(
         app_reloaded.aniso.msg.is_none(),
         "skipped stray non-anisotropy specimen must NOT pop up a blocking modal: {:?}",
         app_reloaded.aniso.msg
@@ -165,6 +169,10 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     assert!(
         texts_aniso.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
         "leftmost Files tree must stay visible on Mode::Aniso page"
+    );
+    assert!(
+        texts_aniso.iter().any(|(t, _)| t == "Sub-specimens"),
+        "the sub-specimen tree must be drawn on the Anisotropy page and follow the specimen bar"
     );
     // The anisotropy bar hides its open buttons once files are loaded; the File menu carries them.
     assert!(
@@ -183,6 +191,10 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     app_reloaded.select_file_path(demag_jr6.clone());
     assert_eq!(app_reloaded.mode, Mode::Aniso, "the tab that was open stays open when a specimen is switched");
     assert!(!app_reloaded.pv_specs.is_empty(), "the demagnetization file must load its specimens");
+    assert!(
+        !app_reloaded.cube_rows().is_empty(),
+        "the sub-specimen list must hold the picked file's cubes"
+    );
 
     // With nothing loaded the anisotropy bar keeps its open buttons to fill the empty space.
     let ctx4 = Context::default();
