@@ -341,15 +341,24 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         }
     }
     egui::Panel::left("an_specs").resizable(true).default_size(200.0).min_size(160.0).show(ui, |ui| {
-        ui.label("Open the JR6 file of the AIRM / AARM measurement, then the .ams file of the same specimens.");
-        ui.horizontal(|ui| {
-            if ui.button("Open JR6 ...").clicked() {
-                a.open_dialog(prefs);
-            }
-            if ui.button("Open AMS ...").clicked() {
+        // The open buttons fill this bar only while nothing is loaded; once a file is open the File menu at
+        // the top carries Open ... (user decision 2026-12-17). Open AMS stays as long as one of the notes
+        // asks for it, because re-pairing the AMS of an open JR6 lives nowhere else.
+        if a.files.is_empty() {
+            ui.label("Open the JR6 file of the AIRM / AARM measurement, then the .ams file of the same specimens.");
+            ui.horizontal(|ui| {
+                if ui.button("Open JR6 ...").clicked() {
+                    a.open_dialog(prefs);
+                }
+                if ui.button("Open AMS ...").clicked() {
+                    a.open_ams_dialog(prefs);
+                }
+            });
+        } else if a.notes.iter().any(|n| n.contains("Open AMS")) {
+            if ui.button("Open AMS ...").on_hover_text("Pair the AMS file of the open JR6 file(s) again").clicked() {
                 a.open_ams_dialog(prefs);
             }
-        });
+        }
         for n in &a.notes {
             ui.label(RichText::new(n).small().weak());
         }

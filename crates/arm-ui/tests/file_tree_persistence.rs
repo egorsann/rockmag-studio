@@ -166,6 +166,11 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         texts_aniso.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
         "leftmost Files tree must stay visible on Mode::Aniso page"
     );
+    // The anisotropy bar hides its open buttons once files are loaded; the File menu carries them.
+    assert!(
+        !texts_aniso.iter().any(|(t, _)| t == "Open JR6 ..."),
+        "Open JR6 button must leave the anisotropy bar while files are loaded"
+    );
     app_reloaded.save_on_exit();
 
     let ctx3 = Context::default();
@@ -173,4 +178,25 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     let app_reloaded_aniso = App::new_embedded(&ctx3, vec![]);
     assert_eq!(app_reloaded_aniso.prefs.file.as_ref(), Some(&aniso_jr6));
     assert_eq!(app_reloaded_aniso.prefs.aniso_files, vec![aniso_jr6]);
+    // Selecting a file without an anisotropy run in the specimen bar leaves the Anisotropy page for that
+    // file's own specimens, so the sub-specimen tree follows the selection.
+    app_reloaded.select_file_path(demag_jr6.clone());
+    assert_eq!(app_reloaded.mode, Mode::Preview);
+    assert!(!app_reloaded.pv_specs.is_empty(), "the demagnetization file must load its specimens");
+
+    // With nothing loaded the anisotropy bar keeps its open buttons to fill the empty space.
+    let ctx4 = Context::default();
+    ctx4.begin_pass(RawInput::default());
+    let mut app_empty = App::new_embedded(&ctx4, vec![]);
+    app_empty.aniso.files.clear();
+    app_empty.aniso.tensors.clear();
+    app_empty.aniso.notes.clear();
+    app_empty.mode = Mode::Aniso;
+    let out_e = render_once(&ctx4, &mut app_empty);
+    let mut texts_e = Vec::new();
+    collect_texts(&out_e.shapes, &mut texts_e);
+    assert!(
+        texts_e.iter().any(|(t, _)| t == "Open JR6 ..."),
+        "Open JR6 button must fill the anisotropy bar while nothing is loaded"
+    );
 }
