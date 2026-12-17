@@ -231,6 +231,26 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         count_yellow_rings(&out_aniso.shapes) >= 3,
         "the selected sub-specimen's axes must carry a yellow ring on the net"
     );
+    // cube names carrying a core prefix still match the tensor of the same specimen (002_A11 is A11)
+    let prefixed = root.join("prefixed.jr6");
+    fs::write(
+        &prefixed,
+        "006_SPEC_A    NRM      1.00  0.50  0.20  -3   0   0   0  90   0   0   0  90\n006_SPEC_A    AD10     0.80  0.40  0.15  -3   0   0   0  90   0   0   0  90\n",
+    )
+    .unwrap();
+    app_reloaded.select_file_path(prefixed.clone());
+    assert_eq!(app_reloaded.mode, Mode::Aniso);
+    let out_pref = render_once(&ctx2, &mut app_reloaded);
+    let mut texts_pref = Vec::new();
+    collect_texts(&out_pref.shapes, &mut texts_pref);
+    assert!(
+        texts_pref.iter().any(|(t, _)| t.starts_with("006_SPEC_A")),
+        "the followed list shows the prefixed cube"
+    );
+    assert!(
+        count_yellow_rings(&out_pref.shapes) >= 3,
+        "a core-prefixed cube name must match its tensor and ring it on the net"
+    );
     // The anisotropy bar hides its open buttons once files are loaded; the File menu carries them.
     assert!(
         !texts_aniso.iter().any(|(t, _)| t == "Open JR6 ..."),
@@ -241,7 +261,8 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     let ctx3 = Context::default();
     ctx3.begin_pass(RawInput::default());
     let app_reloaded_aniso = App::new_embedded(&ctx3, vec![]);
-    assert_eq!(app_reloaded_aniso.prefs.file.as_ref(), Some(&aniso_jr6));
+    // the last file picked in the specimen bar is what a restart reopens (the prefixed cube came last)
+    assert_eq!(app_reloaded_aniso.prefs.file.as_ref(), Some(&prefixed));
     assert_eq!(app_reloaded_aniso.prefs.aniso_files, vec![aniso_jr6]);
     // Selecting a file without an anisotropy run in the specimen bar loads it but keeps the Anisotropy tab
     // open - the page never switches under the selection.

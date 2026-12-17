@@ -258,9 +258,19 @@ impl Aniso {
         };
     }
 
+    /// Cube names carry a core prefix in some files ("002_A11") and not in others ("A11"); the same specimen
+    /// is one cube, so matching strips the leading all-digit segment before comparing (user data 2026-12-17).
+    pub fn canon_name(n: &str) -> String {
+        match n.split_once('_') {
+            Some((head, rest)) if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) => rest.to_string(),
+            _ => n.to_string(),
+        }
+    }
+
     /// tensor index of a specimen name in the loaded files, when one carries it
     pub fn tensor_of_name(&self, n: &str) -> Option<usize> {
-        (0..self.tensors.len()).find(|&i| self.tensors[i].name == n)
+        let want = Self::canon_name(n);
+        (0..self.tensors.len()).find(|&i| Self::canon_name(&self.tensors[i].name) == want)
     }
 
     /// the selected cube of the followed file, when there is one
