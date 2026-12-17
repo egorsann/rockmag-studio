@@ -68,6 +68,27 @@ fn count_yellow_rings(shapes: &[egui::epaint::ClippedShape]) -> usize {
     n
 }
 
+/// small marker dots on the net (the measured remanences of a selected cube)
+fn count_dot_circles(shapes: &[egui::epaint::ClippedShape]) -> usize {
+    fn walk(s: &egui::Shape, n: &mut usize) {
+        if let egui::Shape::Circle(c) = s {
+            if (2.0..3.5).contains(&c.radius) {
+                *n += 1;
+            }
+        }
+        if let egui::Shape::Vec(v) = s {
+            for c in v {
+                walk(c, n);
+            }
+        }
+    }
+    let mut n = 0usize;
+    for cs in shapes {
+        walk(&cs.shape, &mut n);
+    }
+    n
+}
+
 fn render_once(ctx: &Context, app: &mut App) -> FullOutput {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 900.0))),
@@ -238,6 +259,15 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     assert!(
         texts_demag.iter().any(|(t, _)| t.starts_with("SPEC01")),
         "switching to a file without tensors must switch the Specimens list to its cubes"
+    );
+    // selecting that cube must still show something on the stereonet: its measured remanences as dots
+    assert!(
+        texts_demag.iter().any(|(t, _)| t.starts_with("No fitted remanence tensor")),
+        "a cube without a tensor must explain what the net shows instead"
+    );
+    assert!(
+        count_dot_circles(&out_demag.shapes) >= 3,
+        "the measured remanences of the selected cube must be drawn as dots on the net"
     );
 
     // With nothing loaded the anisotropy bar keeps its open buttons to fill the empty space.

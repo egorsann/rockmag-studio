@@ -1918,6 +1918,11 @@ impl App {
                 if !self.pv_specs.is_empty() {
                     self.aniso.follow_sel = self.pv_cur.min(self.pv_specs.len() - 1);
                 }
+                self.aniso.follow_meas = self
+                    .pv_specs
+                    .get(self.aniso.follow_sel)
+                    .map(|sp| sp.records.iter().map(|r| r.dir).collect())
+                    .unwrap_or_default();
                 let r = crate::aniso_ui::page(&mut self.aniso, ui, &mut self.prefs, &pal, &mut self.aniso_zoom);
                 if let Some(k) = self.aniso.picked_ext.take() {
                     // a row click mirrors into the cube selection exactly like a sub-specimen tree click

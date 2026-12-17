@@ -59,6 +59,9 @@ pub struct Aniso {
     pub follow_sel: usize,
     /// a Specimens row was clicked; App applies the mirror into the cube selection next frame
     pub picked_ext: Option<usize>,
+    /// measured remanences of the followed cube (App mirrors pv_specs[pv_cur].records), drawn on the net
+    /// when that cube has no fitted tensor - selecting a subspecimen must always show something (2026-12-17)
+    pub follow_meas: Vec<V3>,
     /// where a rubber-band drag on this page's net went down (None when no drag is running)
     pub net_press: Option<egui::Pos2>,
     oop_hint: Option<Rect>,
@@ -624,7 +627,17 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
     let emph = |i: usize| sel_ti.map_or(i == a.cur, |s| s == i);
     if !a.all {
         if a.follow_names.get(a.follow_sel).is_some_and(|n| a.tensor_of_name(n).is_none()) {
-            plots::text(&p, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No remanence tensor for {}", a.follow_names[a.follow_sel]), 11.5, pal.weak);
+            // no tensor fit for this cube, but its measured remanences still belong on the net
+            let name = a.follow_names[a.follow_sel].clone();
+            if a.follow_meas.is_empty() {
+                plots::text(&p, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No remanence tensor for {}", name), 11.5, pal.weak);
+            } else {
+                for v in &a.follow_meas {
+                    let (q, down) = net.pos(*v);
+                    plots::marker(&p, q, 2.6, Marker::Circle, pal.weak, down, pal.bg, false);
+                }
+                plots::text(&p, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No fitted remanence tensor for {name}: its n={} measured remanences are shown", a.follow_meas.len()), 11.5, pal.weak);
+            }
             return hits;
         }
         let i = sel_ti.unwrap_or(a.cur).min(a.tensors.len() - 1);
