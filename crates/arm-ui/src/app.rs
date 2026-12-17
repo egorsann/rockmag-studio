@@ -1913,7 +1913,20 @@ impl App {
             }
             Mode::Aniso => {
                 let pal = self.pal();
+                // the Specimens list follows whatever file the specimen bar points at (user decision 2026-12-17)
+                self.aniso.follow_names = self.pv_specs.iter().map(|s| s.header.name.clone()).collect();
+                if !self.pv_specs.is_empty() {
+                    self.aniso.follow_sel = self.pv_cur.min(self.pv_specs.len() - 1);
+                }
                 let r = crate::aniso_ui::page(&mut self.aniso, ui, &mut self.prefs, &pal, &mut self.aniso_zoom);
+                if let Some(k) = self.aniso.picked_ext.take() {
+                    // a row click mirrors into the cube selection exactly like a sub-specimen tree click
+                    if k < self.pv_specs.len() {
+                        self.sel_cubes.clear();
+                        self.sel_cubes.push(k);
+                        self.set_cur_cube(k);
+                    }
+                }
                 self.shot_rect = r;
             }
             Mode::Acquisition => {

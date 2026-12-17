@@ -46,6 +46,28 @@ fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, R
     }
 }
 
+/// yellow rings around the K axes of the selected sub-specimen on the net
+fn count_yellow_rings(shapes: &[egui::epaint::ClippedShape]) -> usize {
+    let yellow = egui::Color32::from_rgb(255, 235, 40);
+    fn walk(s: &egui::Shape, yellow: egui::Color32, n: &mut usize) {
+        if let egui::Shape::Circle(c) = s {
+            if c.stroke.color == yellow && c.radius > 5.0 {
+                *n += 1;
+            }
+        }
+        if let egui::Shape::Vec(v) = s {
+            for c in v {
+                walk(c, yellow, n);
+            }
+        }
+    }
+    let mut n = 0usize;
+    for cs in shapes {
+        walk(&cs.shape, yellow, &mut n);
+    }
+    n
+}
+
 fn render_once(ctx: &Context, app: &mut App) -> FullOutput {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 900.0))),
@@ -174,6 +196,20 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         !texts_aniso.iter().any(|(t, _)| t == "Sub-specimens"),
         "the Anisotropy tab keeps only the specimen bar and the anisotropy panel - no middle cube tree"
     );
+    // the Specimens list follows the specimen bar: the selected AIRM file's cubes are listed ...
+    assert!(
+        texts_aniso.iter().any(|(t, _)| t.starts_with("SPEC_A")),
+        "the Specimens list must show the followed file's cubes"
+    );
+    assert!(
+        texts_aniso.iter().any(|(t, _)| t.starts_with("B28")),
+        "cubes without a tensor are listed too, plainly"
+    );
+    // ... and the selected one is recognisable on the stereonet by its yellow ring.
+    assert!(
+        count_yellow_rings(&out_aniso.shapes) >= 3,
+        "the selected sub-specimen's axes must carry a yellow ring on the net"
+    );
     // The anisotropy bar hides its open buttons once files are loaded; the File menu carries them.
     assert!(
         !texts_aniso.iter().any(|(t, _)| t == "Open JR6 ..."),
@@ -194,6 +230,14 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     assert!(
         !app_reloaded.cube_rows().is_empty(),
         "the sub-specimen list must hold the picked file's cubes"
+    );
+    // switching to a file without tensors switches the Specimens list as well (user decision 2026-12-17)
+    let out_demag = render_once(&ctx2, &mut app_reloaded);
+    let mut texts_demag = Vec::new();
+    collect_texts(&out_demag.shapes, &mut texts_demag);
+    assert!(
+        texts_demag.iter().any(|(t, _)| t.starts_with("SPEC01")),
+        "switching to a file without tensors must switch the Specimens list to its cubes"
     );
 
     // With nothing loaded the anisotropy bar keeps its open buttons to fill the empty space.

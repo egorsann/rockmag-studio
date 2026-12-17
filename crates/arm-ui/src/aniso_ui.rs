@@ -16,6 +16,8 @@ const K_COL: [Color32; 3] = [Color32::from_rgb(0xe0, 0x30, 0x30), Color32::from_
 /// red of the out-of-phase reminder (as in AMS Studio)
 const OOP_RED: Color32 = Color32::from_rgb(0xe0, 0x20, 0x20);
 const K_MARK: [Marker; 3] = [Marker::Square, Marker::Triangle, Marker::Circle];
+/// ring around the axes of the selected sub-specimen on the net (user decision 2026-12-17)
+const SEL_YELLOW: Color32 = Color32::from_rgb(255, 235, 40);
 
 #[derive(Clone)]
 pub struct AmsSet {
@@ -50,6 +52,13 @@ pub struct Aniso {
     pub scroll_cur: bool,
     /// tensors whose markers sat inside the last released rubber band; their axes light up on the net
     pub picked: Vec<usize>,
+    /// cubes of the file the specimen bar points at, mirrored by App every frame: the Specimens list
+    /// follows it exactly like the sub-specimen tree does on every other page (user decision 2026-12-17)
+    pub follow_names: Vec<String>,
+    /// index into follow_names of the selected cube (App mirrors pv_cur)
+    pub follow_sel: usize,
+    /// a Specimens row was clicked; App applies the mirror into the cube selection next frame
+    pub picked_ext: Option<usize>,
     /// where a rubber-band drag on this page's net went down (None when no drag is running)
     pub net_press: Option<egui::Pos2>,
     oop_hint: Option<Rect>,
@@ -246,6 +255,16 @@ impl Aniso {
         };
     }
 
+    /// tensor index of a specimen name in the loaded files, when one carries it
+    pub fn tensor_of_name(&self, n: &str) -> Option<usize> {
+        (0..self.tensors.len()).find(|&i| self.tensors[i].name == n)
+    }
+
+    /// the selected cube of the followed file, when there is one
+    pub fn follow_sel_name(&self) -> Option<&str> {
+        self.follow_names.get(self.follow_sel).map(|s| s.as_str())
+    }
+
     pub fn label(&self, i: usize) -> &str {
         self.labels.get(i).map(|s| s.as_str()).unwrap_or_else(|| self.tensors.get(i).map_or("", |t| t.name.as_str()))
     }
@@ -363,8 +382,15 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             ui.label(RichText::new(n).small().weak());
         }
         ui.separator();
-        ui.label(RichText::new(format!("Specimens (n={})", a.tensors.len())).strong());
-        let wn = (0..a.tensors.len()).map(|i| a.label(i).chars().count()).max().unwrap_or(4);
+        // The list follows the specimen bar: the cubes of the file it points at. With no file selected it
+        // falls back to the loaded tensors (the old behaviour).
+        let following = !a.follow_names.is_empty();
+        let rows_n = if following { a.follow_names.len() } else { a.tensors.len() };
+        ui.label(RichText::new(format!("Specimens (n={rows_n})")).strong());
+        let base: Vec<String> = (0..rows_n)
+            .map(|i| if following { a.follow_names[i].clone() } else { a.label(i).to_string() })
+            .collect();
+        let wn = base.iter().map(|s| s.chars().count()).max().unwrap_or(4);
         // Reserve bottom space for the export button first so it never collides with the scroll list.
         egui::Panel::bottom("an_specs_export").frame(egui::Frame::NONE).show(ui, |ui| {
             ui.add_space(4.0);
@@ -374,21 +400,33 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         });
         let mut pick = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, t) in a.tensors.iter().enumerate() {
-                let mark = if a.ams_of(i).is_some() { " AMS" } else { "" };
-                let label = RichText::new(format!("{:<wn$} (n={}){mark}", a.label(i), t.n_positions)).monospace();
-                let resp = ui.add(egui::Button::selectable(i == a.cur, label).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).on_hover_text(if mark.is_empty() { "No AMS record with this name" } else { "An AMS record of this specimen is open" });
-                if i == a.cur && a.scroll_cur {
+            for i in 0..rows_n {
+                let ti = if following { a.tensor_of_name(&a.follow_names[i]) } else { Some(i) };
+                let (tail, mark, tip) = match ti {
+                    Some(t) if a.ams_of(t).is_some() => (format!(" (n={})", a.tensors[t].n_positions), " AMS", "An AMS record of this specimen is open"),
+                    Some(t) => (format!(" (n={})", a.tensors[t].n_positions), "", "No AMS record with this name"),
+                    None => (String::new(), "", "No remanence tensor for this cube"),
+                };
+                let label = RichText::new(format!("{:<wn$}{tail}{mark}", base[i])).monospace();
+                let sel = if following { i == a.follow_sel } else { i == a.cur };
+                let resp = ui.add(egui::Button::selectable(sel, label).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).on_hover_text(tip);
+                if sel && a.scroll_cur {
                     resp.scroll_to_me(None);
                     a.scroll_cur = false;
                 }
                 if resp.clicked() {
-                    pick = Some(i);
+                    pick = Some((i, ti));
                 }
             }
         });
-        if let Some(i) = pick {
-            a.cur = i;
+        if let Some((i, ti)) = pick {
+            if following {
+                a.follow_sel = i;
+                a.picked_ext = Some(i);
+            }
+            if let Some(t) = ti {
+                a.cur = t;
+            }
         }
     });
     // Put the table across the bottom before the right detail panel so all 13 columns have room.
@@ -580,9 +618,16 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
     if a.tensors.is_empty() {
         return hits;
     }
-    // Draw measured remanences first and collect their hits BEFORE returning so rubber-band and Alt+hover see them.
+    // The selected cube of the followed file decides what the net emphasises; with no follow list it is
+    // the tensor index, as before. Its axes get a yellow ring so the selection is visible on the stereonet.
+    let sel_ti = a.follow_sel_name().and_then(|n| a.tensor_of_name(n));
+    let emph = |i: usize| sel_ti.map_or(i == a.cur, |s| s == i);
     if !a.all {
-        let i = a.cur.min(a.tensors.len() - 1);
+        if a.follow_names.get(a.follow_sel).is_some_and(|n| a.tensor_of_name(n).is_none()) {
+            plots::text(&p, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No remanence tensor for {}", a.follow_names[a.follow_sel]), 11.5, pal.weak);
+            return hits;
+        }
+        let i = sel_ti.unwrap_or(a.cur).min(a.tensors.len() - 1);
         let m = a.matrix(i);
         for meas in a.tensors[i].measurements.iter().filter(|x| x.used) {
             let (q, down) = net.pos(mat_vec(&m, meas.vector));
@@ -590,10 +635,10 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
             hits.push((q, 1, i, usize::MAX));
         }
     }
-    let list: Vec<usize> = if a.all { (0..a.tensors.len()).collect() } else { vec![a.cur.min(a.tensors.len() - 1)] };
+    let list: Vec<usize> = if a.all { (0..a.tensors.len()).collect() } else { vec![sel_ti.unwrap_or(a.cur).min(a.tensors.len() - 1)] };
     for &i in &list {
         let m = a.matrix(i);
-        let strong = !a.all || i == a.cur;
+        let strong = !a.all || emph(i);
         let r = 4.0 + if strong { 2.0 } else { 0.0 };
         if !a.hide_ams {
             if let Some(s) = a.ams_of(i) {
@@ -609,9 +654,13 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
         for k in 0..3 {
             let (q, _) = net.pos(lower(mat_vec(&m, t.vecs[k])));
             plots::marker(&p, q, r, K_MARK[k], K_COL[k], true, pal.bg, a.picked.contains(&i));
+            if emph(i) {
+                // yellow ring: the selected sub-specimen is recognisable on the net
+                p.circle_stroke(q, r + 2.5, Stroke::new(1.8, SEL_YELLOW));
+            }
             hits.push((q, 1, i, k));
         }
-        if a.all && i == a.cur {
+        if a.all && emph(i) {
             let (q, _) = net.pos(lower(mat_vec(&m, t.vecs[0])));
             plots::text(&p, q + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, a.label(i), 11.0, pal.fg);
         }
