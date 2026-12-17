@@ -3372,8 +3372,12 @@ impl App {
             return;
         }
         ui.strong("Files");
-        if ui.add_sized([ui.available_width(), 22.0], egui::Button::new(RichText::new("Open folder of specimens ...").small())).on_hover_text("Choose a parent folder with one sub-folder per specimen (Ctrl+Shift+O)").clicked() {
-            actions.push(Action::OpenSet);
+        // Same rule as the ARM / ARM Curve trees: File > Open Folder of Specimens ... at the top carries this
+        // while a file is open; with nothing open the button fills the empty sidebar (user decision 2026-12-17).
+        if self.doc.is_none() {
+            if ui.add_sized([ui.available_width(), 22.0], egui::Button::new(RichText::new("Open folder of specimens ...").small())).on_hover_text("Choose a parent folder with one sub-folder per specimen (Ctrl+Shift+O)").clicked() {
+                actions.push(Action::OpenSet);
+            }
         }
         ui.label(RichText::new(self.browser_dir.display().to_string()).small().weak());
         ui.separator();

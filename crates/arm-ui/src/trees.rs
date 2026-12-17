@@ -206,28 +206,35 @@ pub fn collection_tree(app: &mut App, ui: &mut egui::Ui) {
     });
 
     ui.strong("Files");
-    ui.horizontal(|ui| {
-        if ui
-            .button("Open Folder...")
-            .on_hover_text("Open a folder and list all .jr6 / .jra / .rs3 files inside")
-            .clicked()
-        {
-            let mut d = crate::fdialog::FileDialog::new().set_title("Open folder of specimen / JR6 files");
-            if let Some(x) = app.br_dir.clone() {
-                d = d.set_directory(x);
+    // The two open buttons duplicate File > Open ... / Open Folder ... in the menu bar at the top, so they only
+    // stay in the tree while no file is selected or open - there they fill the empty space of the sidebar
+    // (user decision 2026-12-17). With a file open the menu carries them.
+    // (browsing a folder that holds AIRM runs loads the Anisotropy page by itself without any file being
+    // selected, so the page is keyed on the mode and the selection, not on loaded tensors)
+    if app.mode == crate::app::Mode::Browser && app.br_cur.is_none() && app.pv_files.is_empty() {
+        ui.horizontal(|ui| {
+            if ui
+                .button("Open Folder...")
+                .on_hover_text("Open a folder and list all .jr6 / .jra / .rs3 files inside")
+                .clicked()
+            {
+                let mut d = crate::fdialog::FileDialog::new().set_title("Open folder of specimen / JR6 files");
+                if let Some(x) = app.br_dir.clone() {
+                    d = d.set_directory(x);
+                }
+                if let Some(dir) = d.pick_folder() {
+                    go_dir = Some(dir);
+                }
             }
-            if let Some(dir) = d.pick_folder() {
-                go_dir = Some(dir);
+            if ui
+                .button("Open File...")
+                .on_hover_text("Open JR6, JRA, RS3, GED, or PMD file(s)")
+                .clicked()
+            {
+                app.menu_open();
             }
-        }
-        if ui
-            .button("Open File...")
-            .on_hover_text("Open JR6, JRA, RS3, GED, or PMD file(s)")
-            .clicked()
-        {
-            app.menu_open();
-        }
-    });
+        });
+    }
 
     if let Some(d) = app.br_dir.clone() {
         ui.add(egui::Label::new(RichText::new(d.display().to_string()).weak().small().monospace()).truncate())

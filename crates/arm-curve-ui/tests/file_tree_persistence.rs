@@ -89,9 +89,20 @@ S01       AD200    0.900 0.180 0.060  -3   0   0   0  90   0   0   0  90\n";
         texts.iter().any(|(t, r)| t == "Files" && r.max.x < 300.0),
         "leftmost Files tree bar missing in ARM Curve"
     );
+    // The open buttons left the tree as soon as a file was open (opening the folder auto-loaded its first
+    // .jr6); the File menu at the top carries them, and Ctrl+O / drag-and-drop still work.
     assert!(
-        texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 300.0),
-        "Open Folder button missing in ARM Curve tree"
+        !texts.iter().any(|(t, _)| t == "Open Folder..."),
+        "Open Folder button must leave the tree while a file is open (the File menu carries it)"
+    );
+    // With nothing loaded again the buttons come back to fill the empty sidebar.
+    app.clear_dataset();
+    let out_empty = render_once(&ctx, &mut app);
+    let mut texts_empty = Vec::new();
+    collect_texts(&out_empty.shapes, &mut texts_empty);
+    assert!(
+        texts_empty.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 300.0),
+        "Open Folder button must return to the tree while no file is open"
     );
     let dir_rect = texts
         .iter()

@@ -1422,9 +1422,10 @@ impl ArmCurveApp {
                             );
                         }
                         ui.add_space(4.0);
-                        // Opening lives in the leftmost Files bar alone (Open Folder... / Open
-                        // File...); this card keeps only a Reload so the same affordance is never
-                        // advertised twice side by side.
+                        // Opening lives in the File menu at the top (Ctrl+O and drag-and-drop work
+                        // everywhere); the leftmost Files bar keeps its Open buttons only while nothing
+                        // is loaded. This card keeps Reload so the same affordance is never advertised
+                        // twice side by side.
                         if ui.button("Reload").clicked() {
                             self.reload_file();
                         }

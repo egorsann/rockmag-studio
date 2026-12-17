@@ -252,22 +252,27 @@ pub fn draw_file_tree(app: &mut ArmCurveApp, ui: &mut egui::Ui) {
             });
 
             ui.strong("Files");
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Open Folder...")
-                    .on_hover_text("Open a folder and list all .jr6 / .txt files inside")
-                    .clicked()
-                {
-                    app.choose_and_open_folder();
-                }
-                if ui
-                    .button("Open File...")
-                    .on_hover_text("Open a .jr6 or .txt file")
-                    .clicked()
-                {
-                    app.choose_and_open_file();
-                }
-            });
+            // The open buttons duplicate File > Open ... at the top (and Ctrl+O / drag-and-drop), so they only
+            // stay in the tree while no file is loaded - there they fill the empty space of the sidebar
+            // (user decision 2026-12-17).
+            if app.dataset.is_none() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Open Folder...")
+                        .on_hover_text("Open a folder and list all .jr6 / .txt files inside")
+                        .clicked()
+                    {
+                        app.choose_and_open_folder();
+                    }
+                    if ui
+                        .button("Open File...")
+                        .on_hover_text("Open a .jr6 or .txt file")
+                        .clicked()
+                    {
+                        app.choose_and_open_file();
+                    }
+                });
+            }
 
             ui.add(
                 egui::Label::new(
