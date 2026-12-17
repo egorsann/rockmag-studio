@@ -8,6 +8,7 @@ build = false
 
 [dependencies]
 arm-core = { path = "../arm-core" }
+arm-curve-ui = { path = "../arm-curve-ui" }
 eframe = "0.37.0"
 egui = "0.37"
 egui_system_font_provider = "0.37.0"

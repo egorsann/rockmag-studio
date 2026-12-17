@@ -67,7 +67,7 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
         ("Shift+W", "Show Both components"),
         ("Q / E", "Previous / next run"),
         ("Esc", "Reset zoom or close modal"),
-        ("Ctrl+1..4", "Switch between tabs"),
+        ("Ctrl+1..3", "Switch between tabs"),
     ] {
         ui.horizontal(|ui| {
             ui.strong(*key);
@@ -75,7 +75,7 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
         });
     }
     ui.separator();
-                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 ARM Curve, Ctrl+4 TX");
+                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 TX");
 }
 
 pub fn info_icon_texture(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {

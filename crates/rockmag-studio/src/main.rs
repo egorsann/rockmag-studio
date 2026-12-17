@@ -1395,6 +1395,20 @@ mod tests {
         );
     }
 
+    /// Builds a self-contained synthetic `.cur` file under `tmp_dir` so TX probe tests work without local user datasets.
+    fn synthetic_cur_fixture(tag: &str) -> PathBuf {
+        let p = tmp_dir(tag).join("SYN26AA001_TX/SYN26AA001_TX_raw/SYN26AA001-1H1.cur");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut s = String::from("TEMP TSUSC CSUSC NSUSC BULKS FERRT FERRB TIME\n");
+        for i in 0..=20 {
+            let t = 25.0 + (675.0 * i as f64) / 20.0;
+            let row = format!("{:<6}{:<9.4}{:<10.4}{:<6.1}{}{:>7.1}\n", t, t * 0.5, 1000.0 / (t + 273.15), 0.0_f64, " ".repeat(30), t);
+            s.push_str(&row);
+        }
+        std::fs::write(&p, s).unwrap();
+        p
+    }
+
     /// The status glyph beside EMPTY-HOLDER CORRECTION must win hover and click at its own position
     /// (tooltip on hover, detail menu on click, card NOT collapsed) and must sit on the title row.
     #[test]
@@ -1406,15 +1420,8 @@ mod tests {
             "XDG_CONFIG_HOME",
             &tmp_dir("cfg_corr_glyph"),
         );
-        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../SynologyProbe") // placeholder replaced below if missing
-            .to_path_buf();
-        let probe_file = {
-            let base = "/home/xyegor/SynologyDrive/PhD_work/Doc_Data/E_Kaz_data/Kaz_core_samples/core_samples_TX/ER26PB004_TX/ER26PB004_TX_raw/ER26PB004-8H1.cur";
-            std::path::PathBuf::from(base)
-        };
-        let startup = if probe_file.exists() { vec![probe_file] } else { Vec::new() };
-        let _ = data;
+        let probe_file = synthetic_cur_fixture("tx_probe_glyph");
+        let startup = vec![probe_file];
         let ctx = egui::Context::default();
         if std::env::var("ROCKMAG_TEST_PPP").as_deref().map(|v| v == "2").unwrap_or(false) {
             ctx.set_pixels_per_point(2.0);
@@ -1534,8 +1541,7 @@ mod tests {
             std::env::set_var("XDG_CONFIG_HOME", &tmp_dir(&format!("cfg_probe_fg_{tag}")));
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(pp);
-            let base = "/home/xyegor/SynologyDrive/PhD_work/Doc_Data/E_Kaz_data/Kaz_core_samples/core_samples_TX/ER26PB004_TX/ER26PB004_TX_raw/ER26PB004-8H1.cur";
-            let startup = if std::path::Path::new(base).exists() { vec![std::path::PathBuf::from(base)] } else { Vec::new() };
+            let startup = vec![synthetic_cur_fixture(&format!("tx_probe_fg_{tag}"))];
             let mut app = RockMagStudio::build(&ctx, startup, Some(StudioTab::Tx), None, None);
             for _ in 0..8 {
                 frame_events_w(&mut app, &ctx, { clock += 0.05; clock }, vec![], w);

@@ -18,6 +18,7 @@ pub const MODE_TABS: &[(Mode, &str)] = &[
     (Mode::Browser, "Set plots"),
     (Mode::Group, "Group statistics"),
     (Mode::Aniso, "Anisotropy"),
+    (Mode::Acquisition, "Acquisition test"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,6 +27,7 @@ pub enum Mode {
     Browser,
     Group,
     Aniso,
+    Acquisition,
 }
 
 /// The tokens of the `page=` line of settings.txt: mode:tab:coord, so the page of the last session comes back.
@@ -35,6 +37,7 @@ pub fn mode_token(m: Mode) -> &'static str {
         Mode::Browser => "browser",
         Mode::Group => "group",
         Mode::Aniso => "aniso",
+        Mode::Acquisition => "acquisition",
     }
 }
 
@@ -44,6 +47,7 @@ pub fn mode_from_token(s: &str) -> Option<Mode> {
         "browser" => Some(Mode::Browser),
         "group" => Some(Mode::Group),
         "aniso" => Some(Mode::Aniso),
+        "acquisition" | "curve" | "arm-curve" => Some(Mode::Acquisition),
         _ => None,
     }
 }
@@ -228,6 +232,7 @@ pub struct App {
 
     pub group: crate::group::Group,
     pub aniso: crate::aniso_ui::Aniso,
+    pub curve: arm_curve_ui::ArmCurveApp,
     pub tools: crate::tools::Tools,
 
     pub info: Option<String>,
@@ -528,11 +533,13 @@ impl App {
             self.prefs.dark = dark;
             self.prefs.save();
         }
+        self.curve.sync_theme_pref(dark);
         apply_style(ctx, dark);
     }
 
     pub fn save_on_exit(&mut self) {
         self.prefs.save();
+        self.curve.save_on_exit();
     }
 
     /// True while imported geological / susceptibility edits wait in memory for `Edit data > Save`.
@@ -594,6 +601,7 @@ impl App {
             big_cross: false,
             group: Default::default(),
             aniso: Default::default(),
+            curve: arm_curve_ui::ArmCurveApp::new_subtab(None),
             tools: Default::default(),
             info: None,
             confirm_browse: None,
@@ -660,7 +668,7 @@ impl App {
             let keep_mode = match m {
                 Mode::Aniso => !app.aniso.tensors.is_empty() || app.pv_specs.is_empty(),
                 Mode::Preview | Mode::Browser => !app.pv_specs.is_empty() || app.aniso.tensors.is_empty(),
-                Mode::Group => true,
+                Mode::Group | Mode::Acquisition => true,
             };
             if keep_mode {
                 app.mode = m;
@@ -676,11 +684,18 @@ impl App {
         Pal::new(self.prefs.dark)
     }
 
-    /// Opens what was given on the command line (JR6 files go to Preview, a folder or .rs3 file to the Browser).
+    /// Opens what was given on the command line (acquisition hints switch to Acquisition test; JR6 files go to Preview, a folder or .rs3 file to the Browser).
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let mut jr6 = vec![];
+        let mut acq = vec![];
         for p in paths {
-            if p.is_dir() {
+            let is_acq = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rmg") || e.eq_ignore_ascii_case("rsy"));
+            if is_acq {
+                acq.push(p);
+            } else if p.is_dir() {
                 self.set_browser_dir(p);
                 self.mode = Mode::Browser;
             } else if is_rs3(&p) {
@@ -697,6 +712,17 @@ impl App {
         }
         if !jr6.is_empty() {
             self.open_preview(jr6);
+        }
+        if !acq.is_empty() {
+            self.open_acquisition_paths(acq);
+        }
+    }
+
+    /// Switches to the Acquisition test sub-tab and opens dropped/selected curve files or folders in it.
+    pub fn open_acquisition_paths(&mut self, paths: Vec<PathBuf>) {
+        self.mode = Mode::Acquisition;
+        for p in paths {
+            self.curve.open_dropped(p);
         }
     }
 
@@ -1327,7 +1353,7 @@ impl App {
         }
         let (mods, up, down) = ctx.input(|i| (i.modifiers, i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
         let cmd = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
-        if cmd(egui::Key::O) {
+        if self.mode != Mode::Acquisition && cmd(egui::Key::O) {
             self.menu_open();
         }
         if cmd(egui::Key::B) {
@@ -1342,26 +1368,28 @@ impl App {
         if cmd(egui::Key::I) {
             self.menu_convert();
         }
-        if cmd(egui::Key::E) {
+        if self.mode != Mode::Acquisition && cmd(egui::Key::E) {
             self.shot = Some(Shot::Export);
         }
-        if cmd(egui::Key::Q) {
-            self.step_specimen(-1);
-        }
-        if cmd(egui::Key::A) {
-            self.step_specimen(1);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Q)) {
-            self.step_specimen(-10);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::E)) {
-            self.step_specimen(10);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Q)) {
-            self.step_specimen(-1);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
-            self.step_specimen(1);
+        if self.mode != Mode::Acquisition {
+            if cmd(egui::Key::Q) {
+                self.step_specimen(-1);
+            }
+            if cmd(egui::Key::A) {
+                self.step_specimen(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Q)) {
+                self.step_specimen(-10);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::E)) {
+                self.step_specimen(10);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Q)) {
+                self.step_specimen(-1);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
+                self.step_specimen(1);
+            }
         }
         if cmd(egui::Key::S) && self.mode == Mode::Group {
             self.group.save_as(&self.prefs);
@@ -1384,6 +1412,9 @@ impl App {
 
     pub fn menu_open(&mut self) {
         match self.mode {
+            Mode::Acquisition => {
+                self.curve.choose_and_open_file();
+            }
             Mode::Group => {
                 self.group.open_dialog(&mut self.prefs);
                 if let Some(d) = self.prefs.browser_dir.clone() {
@@ -1418,6 +1449,10 @@ impl App {
     }
 
     pub fn menu_open_folder(&mut self) {
+        if self.mode == Mode::Acquisition {
+            self.curve.choose_and_open_folder();
+            return;
+        }
         let mut dlg = crate::fdialog::FileDialog::new().set_title("Open folder of specimen / JR6 files");
         if let Some(d) = self.br_dir.clone().or_else(|| self.prefs.browser_dir.clone()) {
             dlg = dlg.set_directory(d);
@@ -1483,6 +1518,7 @@ impl App {
                         }
                         Mode::Group => self.group.reload(),
                         Mode::Aniso => self.aniso.reload(),
+                        Mode::Acquisition => self.curve.reload_file(),
                     }
                 }
                 if item(ui, "Close", "", true) {
@@ -1494,6 +1530,7 @@ impl App {
                         }
                         Mode::Group => self.group = Default::default(),
                         Mode::Aniso => self.aniso = Default::default(),
+                        Mode::Acquisition => self.curve.clear_dataset(),
                         Mode::Browser => {
                             self.pv_specs = vec![];
                             self.pv_cur = 0;
@@ -1518,17 +1555,27 @@ impl App {
                 ui.separator();
                 let can_step = has_spec
                     || (self.mode == Mode::Browser && !self.br_files.is_empty())
-                    || (self.mode == Mode::Aniso && !self.aniso.tensors.is_empty());
+                    || (self.mode == Mode::Aniso && !self.aniso.tensors.is_empty())
+                    || self.mode == Mode::Acquisition;
                 if item(ui, "Previous specimen", "Q", can_step) {
-                    self.step_specimen(-1);
+                    if self.mode == Mode::Acquisition {
+                        self.curve.select_specimen_by_offset(-1);
+                    } else {
+                        self.step_specimen(-1);
+                    }
                 }
                 if item(ui, "Next specimen", "E", can_step) {
-                    self.step_specimen(1);
+                    if self.mode == Mode::Acquisition {
+                        self.curve.select_specimen_by_offset(1);
+                    } else {
+                        self.step_specimen(1);
+                    }
                 }
                 ui.separator();
                 let mut d = self.prefs.dark;
                 if ui.checkbox(&mut d, "Dark theme").changed() {
                     self.prefs.dark = d;
+                    self.curve.sync_theme_pref(d);
                     apply_style(ui.ctx(), d);
                 }
                 let mut b = self.prefs.browser_open;
@@ -1821,10 +1868,16 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.open_paths(dropped);
+            if self.mode == Mode::Acquisition {
+                self.open_acquisition_paths(dropped);
+            } else {
+                self.open_paths(dropped);
+            }
         }
-        // Keep the leftmost filetree visible on every ARM page (including Anisotropy).
-        self.trees(ui);
+        // Keep the leftmost filetree visible on every ARM page except Acquisition test (which provides its own Files tree).
+        if self.mode != Mode::Acquisition {
+            self.trees(ui);
+        }
         match self.mode {
             Mode::Preview => self.preview_page(ui),
             Mode::Browser => self.browser_page(ui),
@@ -1839,6 +1892,9 @@ impl App {
                 let r = crate::aniso_ui::page(&mut self.aniso, ui, &mut self.prefs, &pal, &mut self.aniso_zoom);
                 self.shot_rect = r;
             }
+            Mode::Acquisition => {
+                self.curve.ui_subtab(ui);
+            }
         }
         let pal = self.pal();
         crate::tools::windows(self, &ctx, &pal);
@@ -1850,7 +1906,7 @@ impl App {
         }
         self.handle_shot(&ctx);
         // Esc with nothing open clears the band selections of every net; an open menu or dialog closes by itself
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
+        if self.mode != Mode::Acquisition && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 // selection first, then the zooms back - the AMS Studio order
                 let had = self.sel.iter().any(|s| *s) || !self.aniso.picked.is_empty();

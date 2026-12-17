@@ -27,6 +27,8 @@ pub struct AmsSet {
 pub struct Aniso {
     pub files: Vec<PathBuf>,
     pub tensors: Vec<RemTensor>,
+    /// Unfiltered full-scheme tensors as loaded (used to toggle A-mode `U7..U18` without re-reading disk).
+    full_tensors: Vec<RemTensor>,
     /// JR6 file (index into `files`) of each tensor
     pub src: Vec<usize>,
     /// name shown: the specimen name, plus the file when the same name comes from several files
@@ -43,6 +45,8 @@ pub struct Aniso {
     pub hide_ams: bool,
     /// the out-of-phase AMS is compared instead of the in-phase AMS (key W)
     pub out_phase: bool,
+    /// fit remanence tensor from the 12 A-mode face-diagonal positions (`U7..U18`) only
+    pub a_mode: bool,
     pub scroll_cur: bool,
     /// tensors whose markers sat inside the last released rubber band; their axes light up on the net
     pub picked: Vec<usize>,
@@ -208,13 +212,38 @@ impl Aniso {
         if !skipped.is_empty() && !tensors.is_empty() {
             self.notes.push(format!("Skipped non-anisotropy: {}", skipped.join("; ")));
         }
+        self.full_tensors = tensors.clone();
         self.tensors = tensors;
         self.src = src;
         self.labels = labels;
         self.orient = orient;
         self.files = files;
         self.cur = 0;
+        if !self.can_a_mode() {
+            self.a_mode = false;
+        }
+        self.sync_scheme();
         self.msg = if errs.is_empty() { None } else { Some(errs.join("\n\n")) };
+    }
+
+    pub fn can_a_mode(&self) -> bool {
+        let base = if self.full_tensors.is_empty() { &self.tensors } else { &self.full_tensors };
+        base.iter().any(|t| t.has_a_mode() && t.has_axial_positions())
+    }
+
+    /// Rebuilds `tensors` from `full_tensors` for the active `a_mode` setting.
+    pub fn sync_scheme(&mut self) {
+        if self.full_tensors.is_empty() {
+            return;
+        }
+        self.tensors = if self.a_mode {
+            self.full_tensors
+                .iter()
+                .map(|t| t.a_mode_tensor().unwrap_or_else(|| t.clone()))
+                .collect()
+        } else {
+            self.full_tensors.clone()
+        };
     }
 
     pub fn label(&self, i: usize) -> &str {
@@ -251,7 +280,8 @@ impl Aniso {
         let c = if self.geo { "geo" } else { "spec" };
         let q = |s: &str| if s.contains(',') || s.contains('"') { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
         let ph = if self.out_phase { "out_of_phase" } else { "in_phase" };
-        let mut t = format!("# AMS component: {ph}\nspecimen,jr6_file,n_directions,misfit_pct,mean,k1,k2,k3,P,Pj,T,L,F,K1dec_{c},K1inc_{c},K2dec_{c},K2inc_{c},K3dec_{c},K3inc_{c},ams_file,ams_name,ams_Km,ams_P,ams_T,ams_K1dec_{c},ams_K1inc_{c},ams_K3dec_{c},ams_K3inc_{c},angle_K1,angle_K3\n");
+        let scheme = if self.a_mode { "A_mode_U7_U18" } else { "all_measured" };
+        let mut t = format!("# AMS component: {ph}, Remanence scheme: {scheme}\nspecimen,jr6_file,n_directions,misfit_pct,mean,k1,k2,k3,P,Pj,T,L,F,K1dec_{c},K1inc_{c},K2dec_{c},K2inc_{c},K3dec_{c},K3inc_{c},ams_file,ams_name,ams_Km,ams_P,ams_T,ams_K1dec_{c},ams_K1inc_{c},ams_K3dec_{c},ams_K3inc_{c},angle_K1,angle_K3\n");
         for (i, r) in self.tensors.iter().enumerate() {
             let m = self.matrix(i);
             let kn = r.k_norm();
@@ -357,7 +387,7 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
     egui::Panel::right("an_detail").resizable(true).default_size(330.0).min_size(260.0).show(ui, |ui| detail(a, ui, pal));
     let mut out = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(4.0).fill(ui.visuals().panel_fill)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut a.geo, false, "Specimen");
             let has_geo = (0..a.tensors.len()).any(|i| a.ams_of(i).and_then(|s| s.georot).is_some() || a.orient.get(i).copied().flatten().map_or(false, |o| o.available(Coord::Geo)));
             ui.add_enabled_ui(has_geo, |ui| ui.radio_value(&mut a.geo, true, "Geographic"));
@@ -367,6 +397,8 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             ui.checkbox(&mut a.hide_ams, "Hide AMS");
             ui.separator();
             phase_buttons(a, ui, prefs);
+            ui.separator();
+            scheme_button(a, ui);
             if !a.picked.is_empty() {
                 ui.separator();
                 ui.label(RichText::new(format!("Selected (n={})", a.picked.len())).strong());
@@ -424,6 +456,22 @@ fn phase_buttons(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs) {
         prefs.oop_highlight = false;
         prefs.save();
         a.oop_hint = None;
+    }
+}
+
+/// P-mode (all measured directions) vs A-mode (12 face-diagonal antipodal positions `U7..U18`) toggle.
+fn scheme_button(a: &mut Aniso, ui: &mut Ui) {
+    let can = a.can_a_mode();
+    let label = if a.a_mode { RichText::new("A-mode (n=12)").strong() } else { RichText::new("A-mode (n=12)") };
+    let tip = if can {
+        "Fit the remanence tensor from the 12 face-diagonal antipodal positions (U7–U18) only, dropping unpaired axial directions (+X, +Y, +Z / U1–U6) so any constant un-demagnetized residual cancels."
+    } else {
+        "Needs both axial (U1–U6) and at least 6 face-diagonal (U7–U18) positions (e.g. a 15-position P-mode run)."
+    };
+    let resp = ui.add_enabled_ui(can || a.a_mode, |ui| ui.add(egui::Button::selectable(a.a_mode, label))).inner.on_hover_text(tip);
+    if resp.clicked() {
+        a.a_mode = !a.a_mode;
+        a.sync_scheme();
     }
 }
 
@@ -695,5 +743,49 @@ fn table(a: &mut Aniso, ui: &mut Ui) {
     });
     if let Some(i) = pick {
         a.cur = i;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mode_toggle_switches_between_p15_and_a12() {
+        let dir = std::env::temp_dir().join(format!("arm_ui_amode_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jr6 = dir.join("p15_test.jr6");
+        let k = [[2.0, 0.15, 0.0], [0.15, 1.4, 0.05], [0.0, 0.05, 1.0]];
+        let m0 = [0.2, -0.1, 0.25];
+        let mut content = String::new();
+        for p in [1u32, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+            let h = arm_core::aniso::position_dir(p).unwrap();
+            let v = add(mat_vec(&k, h), m0);
+            content.push_str(&format!(
+                "S1        U{:<7} {:>6.2}{:>6.2}{:>6.2}   0   0   0   0   0   0   0 12  0  6  0   0\r\n",
+                p, v[0], v[1], v[2]
+            ));
+        }
+        std::fs::write(&jr6, content).unwrap();
+
+        let mut a = Aniso::default();
+        a.load(vec![jr6.clone()], &Prefs::default());
+        assert_eq!(a.tensors.len(), 1);
+        assert!(a.can_a_mode());
+        assert!(!a.a_mode);
+        assert_eq!(a.tensors[0].n_positions, 15);
+        assert!((a.tensors[0].tensor[0][0] - k[0][0]).abs() > 0.025);
+
+        a.a_mode = true;
+        a.sync_scheme();
+        assert_eq!(a.tensors[0].n_positions, 12);
+        assert_eq!(a.tensors[0].measurements.iter().filter(|m| m.used).count(), 12);
+        assert!((a.tensors[0].tensor[0][0] - k[0][0]).abs() < 0.02);
+        assert!(a.table_text().contains("Remanence scheme: A_mode_U7_U18"));
+
+        a.a_mode = false;
+        a.sync_scheme();
+        assert_eq!(a.tensors[0].n_positions, 15);
+        assert!(a.table_text().contains("Remanence scheme: all_measured"));
     }
 }

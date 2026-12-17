@@ -6,15 +6,13 @@ use std::path::PathBuf;
 pub enum StudioTab {
     Ams,
     Arm,
-    ArmCurve,
     Tx,
 }
 
 impl StudioTab {
-    pub const ALL: [StudioTab; 4] = [
+    pub const ALL: [StudioTab; 3] = [
         StudioTab::Ams,
         StudioTab::Arm,
-        StudioTab::ArmCurve,
         StudioTab::Tx,
     ];
 
@@ -22,7 +20,6 @@ impl StudioTab {
         match self {
             StudioTab::Ams => "AMS",
             StudioTab::Arm => "ARM",
-            StudioTab::ArmCurve => "ARM Curve",
             StudioTab::Tx => "TX",
         }
     }
@@ -30,8 +27,7 @@ impl StudioTab {
     pub fn subtitle(self) -> &'static str {
         match self {
             StudioTab::Ams => "Anisotropy of Magnetic Susceptibility",
-            StudioTab::Arm => "Remanence & AIRM/AARM Anisotropy",
-            StudioTab::ArmCurve => "JR-6A / REMA6W Curve & Linearity Inspector",
+            StudioTab::Arm => "Remanence, Acquisition & AIRM/AARM Anisotropy",
             StudioTab::Tx => "Thermomagnetic Susceptibility (T-\u{03c7})",
         }
     }
@@ -40,7 +36,6 @@ impl StudioTab {
         match self {
             StudioTab::Ams => "ams",
             StudioTab::Arm => "arm",
-            StudioTab::ArmCurve => "arm-curve",
             StudioTab::Tx => "tx",
         }
     }
@@ -48,8 +43,7 @@ impl StudioTab {
     pub fn from_token(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "ams" => Some(StudioTab::Ams),
-            "arm" => Some(StudioTab::Arm),
-            "arm-curve" | "curve" => Some(StudioTab::ArmCurve),
+            "arm" | "arm-curve" | "curve" => Some(StudioTab::Arm),
             "tx" => Some(StudioTab::Tx),
             _ => None,
         }

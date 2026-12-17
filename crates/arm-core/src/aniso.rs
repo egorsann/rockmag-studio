@@ -111,6 +111,44 @@ impl RemTensor {
     pub fn t(&self) -> f64 {
         shape_t(self.k)
     }
+    /// True if at least one used measurement is an axial direction (`U1..U6`, e.g. `+X, +Y, +Z` in P-mode).
+    pub fn has_axial_positions(&self) -> bool {
+        self.measurements.iter().any(|m| m.used && m.position < 7)
+    }
+    /// True if at least 6 used measurements lie on the A-mode face-diagonal directions (`U7..U18`).
+    pub fn has_a_mode(&self) -> bool {
+        self.measurements.iter().filter(|m| m.used && (7..=18).contains(&m.position)).count() >= 6
+    }
+    /// Refit the tensor using only the A-mode face-diagonal positions (`U7..U18`, 6 antipodal pairs).
+    /// Axial positions (`U1..U6`) are marked unused (`used = false`) in the returned copy.
+    pub fn a_mode_tensor(&self) -> Option<RemTensor> {
+        let mut meas = self.measurements.clone();
+        let mut used = Vec::new();
+        for m in &mut meas {
+            if m.used && (7..=18).contains(&m.position) {
+                if let Some(h) = position_dir(m.position) {
+                    used.push((h, m.vector));
+                }
+            } else {
+                m.used = false;
+            }
+        }
+        if used.len() < 6 {
+            return None;
+        }
+        let (t, misfit) = fit_tensor(&used)?;
+        let (k, v) = eigen_sym(&t);
+        Some(RemTensor {
+            name: self.name.clone(),
+            tensor: t,
+            k,
+            vecs: [lower(v[0]), lower(v[1]), lower(v[2])],
+            mean: (k[0] + k[1] + k[2]) / 3.0,
+            measurements: meas,
+            misfit,
+            n_positions: used.len(),
+        })
+    }
 }
 
 pub fn pj(k: [f64; 3]) -> f64 {
@@ -646,6 +684,48 @@ mod tests {
         }
         assert!(t.misfit < 1e-12);
         assert!(!t.measurements[2].used && t.measurements[3].used);
+    }
+
+    #[test]
+    fn a_mode_subset_drops_axial_residual_bias() {
+        let k = [[2.0, 0.2, 0.0], [0.2, 1.5, 0.1], [0.0, 0.1, 1.0]];
+        let m0 = [0.25, -0.15, 0.30]; // un-demagnetized constant residual offset
+        let p_positions = [1u32, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+        let rows: Vec<Jr6Row> = p_positions
+            .iter()
+            .map(|&p| {
+                let h = position_dir(p).unwrap();
+                Jr6Row {
+                    name: "P15".into(),
+                    step: format!("U{p}"),
+                    vector: add(mat_vec(&k, h), m0),
+                    az: 0.0,
+                    dip: 0.0,
+                    bed: (0.0, 0.0),
+                    fold: (0.0, 0.0),
+                    params: None,
+                    prec: 0.0,
+                }
+            })
+            .collect();
+        let p_tensor = &tensors_from_rows(&rows)[0];
+        assert_eq!(p_tensor.n_positions, 15);
+        assert!(p_tensor.has_axial_positions());
+        assert!(p_tensor.has_a_mode());
+        // Unpaired +X, +Y, +Z shift the P-mode tensor off the exact k
+        assert!((p_tensor.tensor[0][0] - k[0][0]).abs() > 0.01);
+
+        let a_tensor = p_tensor.a_mode_tensor().unwrap();
+        assert_eq!(a_tensor.n_positions, 12);
+        assert!(!a_tensor.has_axial_positions());
+        // Antipodal U7..U18 pairs cancel m0 identically
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((a_tensor.tensor[i][j] - k[i][j]).abs() < 1e-12);
+            }
+        }
+        assert!(a_tensor.measurements.iter().filter(|m| m.position < 7).all(|m| !m.used));
+        assert_eq!(a_tensor.measurements.iter().filter(|m| m.used).count(), 12);
     }
 
     #[test]

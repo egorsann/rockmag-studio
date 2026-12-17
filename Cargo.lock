@@ -273,6 +273,7 @@ name = "arm-ui"
 version = "0.1.9"
 dependencies = [
  "arm-core",
+ "arm-curve-ui",
  "eframe",
  "egui",
  "egui_system_font_provider",

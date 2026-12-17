@@ -31,6 +31,30 @@ const SPECIMEN_COLORS: [Color32; 8] = [
     Color32::from_rgb(250, 204, 21),  // yellow
 ];
 
+/// Curve views in the Acquisition test toolbar paired with their tooltips.
+const CURVE_VIEWS: &[(AnalysisMode, &str, &str)] = &[
+    (
+        AnalysisMode::DcLinearity,
+        "DC acquisition",
+        "Constant AC field with stepping DC bias field (µT): linearity & rollover test",
+    ),
+    (
+        AnalysisMode::AcSaturation,
+        "AC acquisition",
+        "Stepping AF peak field at fixed DC bias (mT): saturation & target AC field test",
+    ),
+    (
+        AnalysisMode::AfDemag,
+        "Demag curve",
+        "Alternating-field demagnetization curve after acquisition (mT): decay & MDF",
+    ),
+    (
+        AnalysisMode::Auto,
+        "Auto",
+        "Infer curve type from step tags and field range",
+    ),
+];
+
 /// Fixed decimals while a value reads that way, e-notation only for the extremes; trailing
 /// zeros trimmed so table columns stay tight. Same human rule the step inspector uses.
 fn fmt_readable(val: f64) -> String {
@@ -111,6 +135,19 @@ impl ArmCurveApp {
 
     pub fn new_embedded(ctx: &Context, initial_file: Option<PathBuf>) -> Self {
         Self::create(ctx, initial_file, Prefs::load(), true)
+    }
+
+    /// Creates an embedded instance for hosting inside `ARM`'s `Acquisition test` sub-tab.
+    pub fn new_subtab(initial_file: Option<PathBuf>) -> Self {
+        Self::create(&Context::default(), initial_file, Prefs::load(), true)
+    }
+
+    /// Keep dark-mode preference aligned with the host tab without clobbering host visuals.
+    pub fn sync_theme_pref(&mut self, dark: bool) {
+        if self.prefs.dark != dark {
+            self.prefs.dark = dark;
+            self.prefs.save();
+        }
     }
 
     pub fn apply_tab_style(&self, ctx: &Context) {
@@ -305,7 +342,7 @@ impl ArmCurveApp {
         }
     }
 
-    pub(crate) fn open_file(&mut self, path: &Path) {
+    pub fn open_file(&mut self, path: &Path) {
         match load_dataset(path) {
             Ok(ds) => {
                 if let Some(parent) = path.parent() {
@@ -351,7 +388,7 @@ impl ArmCurveApp {
         }
     }
 
-    pub(crate) fn choose_and_open_file(&mut self) {
+    pub fn choose_and_open_file(&mut self) {
         if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
             return;
         }
@@ -366,7 +403,7 @@ impl ArmCurveApp {
         }
     }
 
-    pub(crate) fn choose_and_open_folder(&mut self) {
+    pub fn choose_and_open_folder(&mut self) {
         if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
             return;
         }
@@ -379,13 +416,29 @@ impl ArmCurveApp {
         }
     }
 
-    fn reload_file(&mut self) {
+    pub fn reload_file(&mut self) {
         if let Some(path) = self.dataset.as_ref().map(|d| d.source_path.clone()) {
             self.open_file(&path);
         }
     }
 
-    fn export_csv_dialog(&mut self) {
+    /// Unloads the current acquisition/demag dataset without altering the folder tree.
+    pub fn clear_dataset(&mut self) {
+        self.dataset = None;
+        self.checked_specimens.clear();
+        self.active_specimen = None;
+        self.selected_step_idx = None;
+        self.specimen_colors.clear();
+        self.analyses.clear();
+        self.x_steps_text.clear();
+        self.field_drafts.clear();
+        self.plot_state.selected_step = None;
+        self.plot_state.bounds = None;
+        self.error_banner = None;
+        self.status_msg = "Closed acquisition dataset.".to_string();
+    }
+
+    pub fn export_csv_dialog(&mut self) {
         if std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_some() {
             return;
         }
@@ -453,7 +506,7 @@ impl ArmCurveApp {
         }
     }
 
-    fn select_specimen_by_offset(&mut self, delta: isize) {
+    pub fn select_specimen_by_offset(&mut self, delta: isize) {
         let Some(ds) = self.dataset.as_ref() else {
             return;
         };
@@ -1113,9 +1166,80 @@ impl eframe::App for ArmCurveApp {
 }
 
 impl ArmCurveApp {
+    /// Returns the currently selected curve analysis mode (`Auto`, `DcLinearity`, `AcSaturation`, `AfDemag`).
+    pub fn curve_view(&self) -> AnalysisMode {
+        self.analysis_mode
+    }
+
+    /// Switches the curve analysis view (`DC acquisition`, `AC acquisition`, `Demag curve`, or `Auto`),
+    /// aligning the X unit and applying a step-count-matched preset when step tags were not auto-parsed.
+    pub fn switch_curve_view(&mut self, mode: AnalysisMode) {
+        self.analysis_mode = mode;
+        let desired_unit = match mode {
+            AnalysisMode::DcLinearity => Some(XUnit::MicroTesla),
+            AnalysisMode::AcSaturation | AnalysisMode::AfDemag => Some(XUnit::MilliTesla),
+            AnalysisMode::Auto => self
+                .dataset
+                .as_ref()
+                .map(|d| XUnit::from_str_unit(&d.suggested_x_unit)),
+        };
+        if let (Some(ds), Some(act)) = (self.dataset.as_ref(), self.active_specimen.as_ref()) {
+            let auto_parsed = ds.x_source_note.starts_with("Auto-parsed");
+            if !auto_parsed {
+                let n_steps = ds.specimens.get(act).map_or(0, Vec::len);
+                let target_unit_str = match mode {
+                    AnalysisMode::DcLinearity => Some("µT"),
+                    AnalysisMode::AcSaturation | AnalysisMode::AfDemag => Some("mT"),
+                    AnalysisMode::Auto => None,
+                };
+                if let Some(ustr) = target_unit_str {
+                    let matched_idx = X_PRESETS.iter().enumerate().find_map(|(i, p)| {
+                        let vals = p.values?;
+                        if p.unit != ustr || vals.len() != n_steps {
+                            return None;
+                        }
+                        let name_ok = match mode {
+                            AnalysisMode::AcSaturation => p.name.contains("AC"),
+                            AnalysisMode::AfDemag => p.name.contains("AFD"),
+                            _ => true,
+                        };
+                        name_ok.then_some(i)
+                    });
+                    if let Some(i) = matched_idx {
+                        let all_match = !self.sync_x_all
+                            || ds.specimen_order.iter().all(|name| {
+                                ds.specimens
+                                    .get(name)
+                                    .is_some_and(|s| s.len() == n_steps)
+                            });
+                        if all_match {
+                            self.preset_idx = i;
+                            self.apply_preset(i);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(u) = desired_unit {
+            self.plot_state.x_unit = u;
+        }
+        self.recompute_analyses(true);
+    }
+
+    /// Renders the standalone or shell-level tab (including its own top menu bar).
     pub fn ui_tab(&mut self, ui: &mut Ui) {
+        self.ui_contents(ui, true);
+    }
+
+    /// Renders only the acquisition workspace panes without a duplicate top menu bar (for embedding inside ARM's sub-tabs).
+    pub fn ui_subtab(&mut self, ui: &mut Ui) {
+        self.ui_contents(ui, false);
+    }
+
+    fn ui_contents(&mut self, ui: &mut Ui, show_menu: bool) {
         let ctx = ui.ctx().clone();
-        if !self.embedded {
+        if show_menu && !self.embedded {
             if !self.update_started {
                 self.update_started = true;
                 if self.prefs.update_check
@@ -1129,7 +1253,8 @@ impl ArmCurveApp {
         self.handle_shortcuts(&ctx);
 
         // ---- Top Menu Bar ----
-        egui::Panel::top("curve_menu_bar").show(ui, |ui| {
+        if show_menu {
+            egui::Panel::top("curve_menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open .jr6 / .txt...   (Ctrl+O)").clicked() {
@@ -1213,12 +1338,15 @@ impl ArmCurveApp {
                     self.update_indicator(ui);
                 }
             });
-        });
+            });
+        }
 
-        if !self.embedded {
+        if show_menu && !self.embedded {
             self.update_window(&ctx);
         }
-        self.about_window(&ctx);
+        if show_menu {
+            self.about_window(&ctx);
+        }
 
         // ---- Bottom Status Bar ----
         egui::Panel::bottom("curve_status_bar").show(ui, |ui| {
@@ -1415,22 +1543,22 @@ impl ArmCurveApp {
 
                         ui.horizontal(|ui| {
                             ui.label("Analysis:");
+                            let mut picked_mode = self.analysis_mode;
                             egui::ComboBox::from_id_salt("analysis_mode")
                                 .selected_text(self.analysis_mode.label())
                                 .show_ui(ui, |ui| {
                                     for am in AnalysisMode::ALL {
                                         if ui
-                                            .selectable_value(
-                                                &mut self.analysis_mode,
-                                                am,
-                                                am.label(),
-                                            )
+                                            .selectable_value(&mut picked_mode, am, am.label())
                                             .changed()
                                         {
-                                            reset_needed = true;
+                                            // Defer switch until after ComboBox closure drops borrows.
                                         }
                                     }
                                 });
+                            if picked_mode != self.analysis_mode {
+                                self.switch_curve_view(picked_mode);
+                            }
                         });
 
                         ui.horizontal(|ui| {
@@ -2205,9 +2333,38 @@ impl ArmCurveApp {
 
         // ---- Center Plot Area ----
         egui::CentralPanel::default().show(ui, |ui| {
+            if !show_menu {
+                if let Some(err) = self.error_banner.clone() {
+                    let pal = ui_palette(ui);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(pal.bad, format!("⚠ {err}"));
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error_banner = None;
+                        }
+                    });
+                }
+            }
             let plotted = self.build_plotted_specimens();
 
             ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Curve:").strong());
+                let mut picked_view = None;
+                for &(mode, label, tip) in CURVE_VIEWS {
+                    if ui
+                        .add(egui::Button::selectable(
+                            self.analysis_mode == mode,
+                            label,
+                        ))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        picked_view = Some(mode);
+                    }
+                }
+                if let Some(mode) = picked_view {
+                    self.switch_curve_view(mode);
+                }
+                ui.separator();
                 if ui.button("Reset Zoom").clicked() {
                     self.plot_state.bounds =
                         Some(compute_auto_bounds(&plotted, &self.plot_state));
