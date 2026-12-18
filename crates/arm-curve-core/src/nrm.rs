@@ -15,6 +15,8 @@ pub struct Run {
     pub file: String,
     pub source_name: String,
     pub selected: bool,
+    #[serde(default)]
+    pub manual: bool,
     #[serde(skip)]
     pub points: Vec<(f64, f64)>,
 }
@@ -151,6 +153,54 @@ impl Project {
     pub fn nrm_folder(&self) -> Option<PathBuf> {
         self.nrm.folder.as_ref().map(|s| self.root.join(s))
     }
+    /// Offer the valid runs from one explicitly chosen file. Never guess a replacement.
+    pub fn offer_nrm_file(&mut self, id: &str, specimen: &str, path: &Path) -> Result<(), String> {
+        let root = self.nrm_folder().ok_or("Choose an NRM folder first.")?;
+        if !path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("jr6"))
+        {
+            return Err("Choose a .jr6 file.".into());
+        }
+        let full = path.canonicalize().map_err(|e| e.to_string())?;
+        if self
+            .data
+            .values()
+            .any(|d| d.source_path.canonicalize().is_ok_and(|f| f == full))
+        {
+            return Err("That file is already an ARM measurement. Choose an NRM file.".into());
+        }
+        let ds = load_dataset(path).map_err(|e| e.to_string())?;
+        let file = portable(path.strip_prefix(&root).unwrap_or(path));
+        let mut found = false;
+        for (name, steps) in &ds.specimens {
+            let points = coordinates(steps);
+            if points.is_empty() {
+                continue;
+            }
+            found = true;
+            if let Some(old) = self.nrm.runs.iter_mut().find(|r| {
+                r.id == id && r.specimen == specimen && r.file == file && r.source_name == *name
+            }) {
+                old.points = points;
+                continue;
+            }
+            self.nrm.runs.push(Run {
+                id: id.into(),
+                specimen: specimen.into(),
+                file: file.clone(),
+                source_name: name.clone(),
+                points,
+                selected: false,
+                manual: true,
+            });
+        }
+        if !found {
+            return Err("No usable AF demagnetisation steps in this file.".into());
+        }
+        Ok(())
+    }
+
     pub fn discover_nrm(&mut self) {
         if self.nrm.folder.is_none() {
             let parent = self.root.parent().unwrap_or(&self.root);
@@ -234,6 +284,7 @@ impl Project {
                             file: file.clone(),
                             source_name: name.clone(),
                             selected,
+                            manual: false,
                             points,
                         });
                     }
@@ -243,6 +294,19 @@ impl Project {
                         "{file} — no matching subspecimen with labelled AF steps"
                     ))
                 }
+            }
+        }
+        // Explicit choices can be outside the scan folder or use a different specimen label.
+        for old in self.nrm.runs.iter().filter(|r| r.manual && r.selected) {
+            if keys.contains(&(&old.id, &old.specimen))
+                && !runs.iter().any(|r| {
+                    r.id == old.id
+                        && r.specimen == old.specimen
+                        && r.file == old.file
+                        && r.source_name == old.source_name
+                })
+            {
+                runs.push(old.clone());
             }
         }
         runs.sort_by_key(|r| {
@@ -282,12 +346,13 @@ impl Project {
             if path
                 .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("jr6"))
-                && matches(
-                    Path::new(&run.file),
-                    &run.source_name,
-                    &run.id,
-                    &run.specimen,
-                )
+                && (run.manual
+                    || matches(
+                        Path::new(&run.file),
+                        &run.source_name,
+                        &run.id,
+                        &run.specimen,
+                    ))
             {
                 if let Ok(ds) = load_dataset(&path) {
                     if let Some(steps) = ds.specimens.get(&run.source_name) {
@@ -352,6 +417,21 @@ mod tests {
         assert_eq!(run.scaled(2., Some(0.06)).unwrap().0, Some(0.1));
         assert_eq!(run.scaled(2., None).unwrap().0, Some(0.006));
         assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+        let alternate = tmp.path().join("different.JR6");
+        fs::write(&alternate, row("OTHER", "AD0") + &row("OTHER", "AD200")).unwrap();
+        p.offer_nrm_file("ER26PB012", "A11", &alternate).unwrap();
+        assert!(!p.nrm.runs[1].selected);
+        p.nrm.runs[1].selected = true;
+        p.save().unwrap();
+        let mut review = Project::open(&p.path()).unwrap();
+        review.discover_nrm();
+        assert_eq!(review.nrm.runs.len(), 2);
+        assert!(review
+            .nrm
+            .runs
+            .iter()
+            .all(|r| r.selected && r.points.len() == 2));
+        assert_eq!(review.nrm.runs[1].source_name, "OTHER");
         fs::write(&file, row("002_A11", "AD0") + &row("002_A11", "AD160")).unwrap();
         let restored = Project::open(&p.path()).unwrap();
         assert!(restored.nrm.runs[0].residual().is_none());

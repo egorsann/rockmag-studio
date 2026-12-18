@@ -76,6 +76,8 @@ fn fmt_readable(val: f64) -> String {
 
 
 pub struct ArmCurveApp {
+    setup: Option<specimen::Setup>,
+    ask_later: bool,
     projects: project::Workspace,
     inspector_open: bool,
     pub(crate) dataset: Option<Dataset>,
@@ -232,10 +234,7 @@ impl ArmCurveApp {
                 return app;
             }
         }
-        let default_cand = home_dl.join("ER26PB002.jr6");
-        if default_cand.exists() {
-            app.open_file(&default_cand);
-        } else if app.last_dir.is_dir() {
+        if app.last_dir.is_dir() {
             let d = app.last_dir.clone();
             app.sync_tree_dir(d, false);
         }
@@ -244,6 +243,8 @@ impl ArmCurveApp {
 
     fn empty(prefs: Prefs, embedded: bool, last_dir: PathBuf) -> Self {
         Self {
+            setup: None,
+            ask_later: false,
             projects: Default::default(),
             inspector_open: false,
             dataset: None,
@@ -1386,6 +1387,7 @@ impl ArmCurveApp {
         }
         if show_menu {
             self.about_window(&ctx);
+            self.specimen_setup(ui, true);
         }
 
         // ---- Bottom Status Bar ----
@@ -1759,6 +1761,9 @@ impl ArmCurveApp {
 
                     // 4. Volume Correction (REMA6W)
                     group_fold(ui, "Volume Correction (REMA6W)", "volume", |ui| {
+                        if ui.button("Specimen type and volume…").clicked() {
+                            self.edit_specimen();
+                        }
                         let mut vol_changed = false;
                         if ui
                             .checkbox(&mut self.vol_corr_enabled, "Scale M by V_assumed / V_actual")
@@ -1793,12 +1798,14 @@ impl ArmCurveApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.small_button("15mm (3.375)").clicked() {
+                            if ui.small_button("15 mm cube").clicked() {
+                                self.prefs.specimen_kind = "Cube".into();
                                 self.vol_actual = 3.375;
                                 self.vol_corr_enabled = true;
                                 vol_changed = true;
                             }
-                            if ui.small_button("20mm (8)").clicked() {
+                            if ui.small_button("20 mm cube").clicked() {
+                                self.prefs.specimen_kind = "Cube".into();
                                 self.vol_actual = 8.0;
                                 self.vol_corr_enabled = true;
                                 vol_changed = true;
@@ -1833,7 +1840,7 @@ impl ArmCurveApp {
                         );
 
                         if vol_changed {
-                            self.recompute_analyses(true);
+                            self.commit_volume(ui.ctx());
                         }
                     });
 
@@ -2719,3 +2726,4 @@ mod tests {
     }
 }
 mod project;
+mod specimen;

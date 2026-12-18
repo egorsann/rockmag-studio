@@ -660,6 +660,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cylinder_axis_from_jr6_frontal_plane_dip_direction() {
+        use crate::orient::{Orientation, OrientParams};
+        let mut text = String::new();
+        for (tag, [x, y, z]) in [
+            ("C1", [1.2, 0., 0.]), ("C2", [-1.2, 0., 0.]),
+            ("C3", [0., 1., 0.]), ("C4", [0., -1., 0.]),
+            ("C5", [0., 0., 1.5]), ("C6", [0., 0., -1.5]),
+        ] {
+            text += &format!("CYL01     {tag:<8}{x:6.2}{y:6.2}{z:6.2}   0  35  25   0   0   0   0  6 90  6  0   0\n");
+        }
+        let rows = crate::jr6::parse_rows(&text).unwrap();
+        assert_eq!(anisotropy_specimens(&rows), vec!["CYL01"]);
+        let t = &tensors_from_rows(&rows)[0];
+        let r = &rows[0];
+        let p = r.params.unwrap();
+        assert_eq!(p, [6, 90, 6, 0]);
+        let o = Orientation {
+            params: OrientParams { p },
+            spec: Some((r.az, r.dip)),
+            ..Default::default()
+        };
+        let axis = mat_vec(&o.geo_matrix().unwrap(), t.vecs[0]);
+        let expected = from_di(215., 25.);
+        assert!((0..3).all(|i| (axis[i] - expected[i]).abs() < 1e-7));
+    }
+
+    #[test]
     fn recovers_a_known_tensor() {
         let k: M3 = [[1.2, 0.05, -0.02], [0.05, 1.0, 0.03], [-0.02, 0.03, 0.8]];
         let mut rows = vec![];

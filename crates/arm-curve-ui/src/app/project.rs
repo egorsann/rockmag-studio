@@ -100,10 +100,21 @@ impl Wizard {
         let mut finished = None;
         ui.set_width(660.0_f32.min(ctx.content_rect().width() * 0.86));
         let p = &mut self.draft;
-        ui.weak(format!(
-            "ARM acquisition testing   /   {} of 7",
-            self.page + 1
-        ));
+        let pal = ui_palette(ui);
+        ui.spacing_mut().item_spacing.y = 6.;
+        ui.colored_label(
+            pal.accent,
+            RichText::new(format!(
+                "ARM acquisition testing   /   {} of 7",
+                self.page + 1
+            ))
+            .strong(),
+        );
+        ui.add(
+            egui::ProgressBar::new((self.page + 1) as f32 / 7.)
+                .fill(pal.accent)
+                .desired_height(4.),
+        );
         ui.add_space(6.);
         match self.page {
             0 => {
@@ -122,7 +133,7 @@ impl Wizard {
                     }
                 }
                 ui.label(p.root.display().to_string());
-                ui.weak("The project JSON lives here. Your measurements stay where they are.");
+                ui.label("The project JSON lives here. Your measurements stay where they are.");
             }
             2 => {
                 ui.heading("How did you save the three stages?");
@@ -139,11 +150,11 @@ impl Wizard {
                 ] {
                     ui.radio_value(&mut p.layout, key.into(), label);
                 }
-                ui.weak("We’ll check the treatment tags in every file either way.");
+                ui.label("We’ll check the treatment tags in every file either way.");
             }
             3 => review(ui, p),
             4 => duplicates(ui, p),
-            5 => nrm_page(ui, p),
+            5 => nrm_page(ui, p, &mut self.error),
             _ => {
                 ui.heading("Do these links look right?");
                 ui.horizontal_wrapped(|ui| {
@@ -157,24 +168,37 @@ impl Wizard {
                     }
                 });
                 ui.label(p.path().display().to_string());
-                ui.weak("A dash means that stage is missing. You can rescan when the next run is ready.");
+                ui.label("A dash means that stage is missing. You can rescan when the next run is ready.");
                 ScrollArea::both()
                     .max_height(ctx.content_rect().height() * 0.39)
                     .show(ui, |ui| {
                         for warning in &p.warnings {
-                            ui.colored_label(Color32::YELLOW, warning);
+                            ui.colored_label(ui_palette(ui).warn, warning);
                         }
                         for (id, name) in specimens(p) {
-                            ui.strong(format!("{id}   /   {name}"));
+                            ui.colored_label(
+                                pal.accent,
+                                RichText::new(format!("{id}   /   {name}")).strong(),
+                            );
                             if let Some(r) = p
                                 .nrm
                                 .runs
                                 .iter()
                                 .find(|r| r.selected && r.id == id && r.specimen == name)
                             {
-                                ui.label(format!("NRM    {}   ·   {}", r.file, r.source_name));
+                                if r.points.is_empty() {
+                                    ui.colored_label(
+                                        pal.bad,
+                                        format!("NRM unavailable    {}", r.file),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        pal.good,
+                                        format!("✓ NRM    {}   ·   {}", r.file, r.source_name),
+                                    );
+                                }
                             } else {
-                                ui.weak("NRM    Not linked");
+                                ui.label("NRM    Not linked");
                             }
                             for phase in Phase::ALL {
                                 let file = p
@@ -195,7 +219,17 @@ impl Wizard {
                                         )
                                     })
                                     .unwrap_or_else(|| "—".into());
-                                ui.label(format!("{}    {file}", phase.label()));
+                                if file == "—" {
+                                    ui.colored_label(
+                                        pal.warn,
+                                        format!("— {} missing", phase.label()),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        pal.good,
+                                        format!("✓ {}    {file}", phase.label()),
+                                    );
+                                }
                             }
                             ui.separator();
                         }
@@ -203,7 +237,7 @@ impl Wizard {
             }
         }
         if !self.error.is_empty() {
-            ui.colored_label(Color32::LIGHT_RED, &self.error);
+            ui.colored_label(pal.bad, &self.error);
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -224,16 +258,20 @@ impl Wizard {
                 }
             }
             let save = self.page == 6;
+            let action = if save {
+                "Yes, save & compare"
+            } else if self.page == 5 {
+                "Review links"
+            } else if self.page == 2 {
+                "Find measurements"
+            } else {
+                "Next"
+            };
             if ui
-                .button(if save {
-                    "Yes, save & compare"
-                } else if self.page == 5 {
-                    "Review links"
-                } else if self.page == 2 {
-                    "Find measurements"
-                } else {
-                    "Next"
-                })
+                .add(
+                    egui::Button::new(RichText::new(action).color(Color32::WHITE).strong())
+                        .fill(pal.btn_primary),
+                )
                 .clicked()
             {
                 self.error.clear();
@@ -248,12 +286,13 @@ impl Wizard {
     }
 }
 
-fn nrm_page(ui: &mut Ui, p: &mut Project) {
+fn nrm_page(ui: &mut Ui, p: &mut Project, error: &mut String) {
+    let pal = ui_palette(ui);
     ui.heading("Are these the right NRM runs?");
     ui.label(
-        "Choose one run per subspecimen or leave it unlinked. Nothing changes until you save.",
+        "Choose a run for each subspecimen. To replace just one, browse for a file and select its run.",
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Choose NRM folder…").clicked()
             && std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_none()
         {
@@ -269,7 +308,7 @@ fn nrm_page(ui: &mut Ui, p: &mut Project) {
         }
     });
     if let Some(dir) = p.nrm_folder() {
-        ui.weak(dir.display().to_string());
+        ui.label(dir.display().to_string());
     }
     ui.label("Only a measured 200 mT step adds a reference line. Check flagged runs before linking them.");
     let count = p.nrm.runs.iter().filter(|r| r.selected).count();
@@ -278,6 +317,38 @@ fn nrm_page(ui: &mut Ui, p: &mut Project) {
         .max_height(ui.ctx().content_rect().height() * 0.35)
         .show(ui, |ui| {
             for (id, name) in specimens(p) {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(pal.accent, RichText::new(format!("{id} / {name}")).strong());
+                    if ui.button("Browse .jr6…").clicked()
+                        && std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_none()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_directory(p.nrm_folder().unwrap_or_else(|| p.root.clone()))
+                            .add_filter("JR6", &["jr6", "JR6"])
+                            .pick_file()
+                        {
+                            *error = p
+                                .offer_nrm_file(&id, &name, &path)
+                                .err()
+                                .unwrap_or_default();
+                        }
+                    }
+                    if let Some(r) = p
+                        .nrm
+                        .runs
+                        .iter()
+                        .find(|r| r.id == id && r.specimen == name && r.selected)
+                    {
+                        if r.points.is_empty() {
+                            ui.colored_label(pal.bad, "File unavailable");
+                        } else {
+                            ui.colored_label(pal.good, "✓ Linked");
+                        }
+                    } else {
+                        ui.colored_label(pal.warn, "Unlinked");
+                    }
+                });
                 let runs: Vec<_> = p
                     .nrm
                     .runs
@@ -287,10 +358,8 @@ fn nrm_page(ui: &mut Ui, p: &mut Project) {
                     .map(|(i, _)| i)
                     .collect();
                 if runs.is_empty() {
-                    ui.weak(format!("{id} / {name}    No matching NRM run"));
                     continue;
                 }
-                ui.strong(format!("{id} / {name}"));
                 let none = !runs.iter().any(|&i| p.nrm.runs[i].selected);
                 if ui.radio(none, "None of these — leave unlinked").clicked() {
                     for &i in &runs {
@@ -309,7 +378,23 @@ fn nrm_page(ui: &mut Ui, p: &mut Project) {
                     } else {
                         ""
                     };
-                    let label = format!("{flag}{}  ·  {}  ·  {detail}", r.file, r.source_name);
+                    let manual = if r.manual {
+                        "Manual match – check ID  ·  "
+                    } else {
+                        ""
+                    };
+                    let color = if r.flagged() || r.manual || r.points.is_empty() {
+                        pal.warn
+                    } else if r.selected {
+                        pal.good
+                    } else {
+                        pal.text
+                    };
+                    let label = RichText::new(format!(
+                        "{manual}{flag}{}  ·  {}  ·  {detail}",
+                        r.file, r.source_name
+                    ))
+                    .color(color);
                     if ui.radio(r.selected, label).clicked() {
                         for &j in &runs {
                             p.nrm.runs[j].selected = i == j
@@ -318,7 +403,7 @@ fn nrm_page(ui: &mut Ui, p: &mut Project) {
                 }
             }
             for note in &p.nrm.notes {
-                ui.weak(note);
+                ui.label(note);
             }
         });
 }
@@ -343,25 +428,28 @@ fn review(ui: &mut Ui, p: &mut Project) {
     ));
     if (combined && p.layout == "separate") || (!combined && p.layout == "combined") {
         ui.colored_label(
-            Color32::YELLOW,
+            ui_palette(ui).warn,
             "The tags suggest a different layout. Check the stage boundaries below.",
         );
     }
-    ui.weak("Repeated ARM tags suggest DC bias steps. Rising ARM tags suggest AC acquisition. AD or AF tags indicate demagnetisation. Click a run to check or split its steps.");
-    ui.weak("DC runs with a fixed tag use the M3Ore 8- or 11-step preset when the count matches. Other unknown fields use step numbers.");
+    ui.label("Repeated ARM tags suggest DC bias steps. Rising ARM tags suggest AC acquisition. AD or AF tags indicate demagnetisation. Click a run to check or split its steps.");
+    ui.label("DC runs with a fixed tag use the M3Ore 8- or 11-step preset when the count matches. Other unknown fields use step numbers.");
     let mut split = None;
     ScrollArea::vertical()
         .max_height(ui.ctx().content_rect().height() * 0.44)
         .show(ui, |ui| {
             for warning in &p.warnings {
-                ui.colored_label(Color32::YELLOW, warning);
+                ui.colored_label(ui_palette(ui).warn, warning);
             }
             let mut prev = PathBuf::new();
             let mut previous_specimen = String::new();
             for (i, l) in p.links.iter_mut().enumerate() {
                 if prev != l.path {
                     ui.separator();
-                    ui.strong(l.path.display().to_string());
+                    ui.colored_label(
+                        ui_palette(ui).accent,
+                        RichText::new(l.path.display().to_string()).strong(),
+                    );
                     prev = l.path.clone();
                     previous_specimen.clear();
                 }
@@ -375,6 +463,12 @@ fn review(ui: &mut Ui, p: &mut Project) {
                 previous_specimen = l.specimen.clone();
                 ui.push_id(i, |ui| {
                     ui.horizontal(|ui| {
+                        let pal = ui_palette(ui);
+                        match l.phase {
+                            Phase::Unknown => ui.colored_label(pal.warn, "?"),
+                            Phase::Skip => ui.label("—"),
+                            _ => ui.colored_label(pal.good, "✓"),
+                        };
                         egui::ComboBox::from_id_salt("stage")
                             .width(162.)
                             .selected_text(l.phase.label())
@@ -457,7 +551,17 @@ fn duplicates(ui: &mut Ui, p: &mut Project) {
                     continue;
                 }
                 ui.separator();
-                ui.strong(format!("{id}   /   {s}   ·   {}", phase.label()));
+                let pal = ui_palette(ui);
+                let (color, status) = if idx.iter().filter(|&&i| p.links[i].selected).count() == 1 {
+                    (pal.good, "✓")
+                } else {
+                    (pal.warn, "Choose a file")
+                };
+                ui.colored_label(
+                    color,
+                    RichText::new(format!("{status}   {id}   /   {s}   ·   {}", phase.label()))
+                        .strong(),
+                );
                 for &i in &idx {
                     let l = &p.links[i];
                     if ui
@@ -485,6 +589,15 @@ fn specimens(p: &Project) -> BTreeSet<(String, String)> {
 }
 
 impl Workspace {
+    pub(super) fn sync_volume(&mut self, prefs: &Prefs) {
+        for view in self.views.values_mut() {
+            view.vol_actual = prefs.vol_actual;
+            view.vol_assumed = prefs.vol_assumed;
+            view.vol_corr_enabled = prefs.vol_corr_enabled;
+            view.recompute_analyses(true);
+        }
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.setup.is_some()
     }
@@ -890,6 +1003,7 @@ mod tests {
                 tags: vec!["AD0".into()],
             });
             p.nrm.runs.push(arm_curve_core::nrm::Run {
+                manual: false,
                 id: "AB12CD001".into(),
                 specimen: specimen.into(),
                 source_name: specimen.into(),

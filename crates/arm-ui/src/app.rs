@@ -1536,6 +1536,9 @@ impl App {
                         self.tools.open_ged(None, Default::default());
                     }
                 });
+                if item(ui, "Specimen type and volume…", "", true) {
+                    self.curve.edit_specimen();
+                }
                 if item(ui, "Open ...", "Ctrl+O", true) {
                     self.menu_open();
                 }
@@ -1929,6 +1932,9 @@ impl App {
                 self.open_paths(dropped);
             }
         }
+        let empty = self.pv_specs.is_empty() && self.aniso.tensors.is_empty()
+            && self.group.specs.is_empty() && self.group.items.is_empty();
+        self.curve.specimen_setup(ui, empty);
         // Keep the leftmost filetree visible on every ARM page except Acquisition test (which provides its own Files tree).
         if self.mode != Mode::Acquisition {
             self.trees(ui);

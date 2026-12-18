@@ -12,6 +12,7 @@ pub struct Prefs {
     pub last_file: Option<PathBuf>,
     pub file_tree_open: bool,
     pub file_tree_w: f32,
+    pub specimen_kind: String,
     pub vol_corr_enabled: bool,
     pub vol_assumed: f64,
     pub vol_actual: f64,
@@ -30,7 +31,8 @@ impl Default for Prefs {
             last_file: None,
             file_tree_open: true,
             file_tree_w: 245.0,
-            vol_corr_enabled: true,
+            specimen_kind: String::new(),
+            vol_corr_enabled: false,
             vol_assumed: 10.0,
             vol_actual: 3.375,
             win: None,
@@ -84,6 +86,7 @@ impl Prefs {
                 "last_file" => p.last_file = pb(),
                 "file_tree_open" => p.file_tree_open = b(),
                 "file_tree_w" => p.file_tree_w = f().unwrap_or(245.0) as f32,
+                "specimen_kind" if matches!(v, "Cube" | "Cylinder" | "Other") => p.specimen_kind = v.into(),
                 "vol_corr_enabled" => p.vol_corr_enabled = b(),
                 "vol_assumed" => p.vol_assumed = f().filter(|&x| x > 0.0).unwrap_or(p.vol_assumed),
                 "vol_actual" => p.vol_actual = f().filter(|&x| x > 0.0).unwrap_or(p.vol_actual),
@@ -110,6 +113,7 @@ impl Prefs {
         t += &format!("last_file={}\n", ps(&self.last_file));
         t += &format!("file_tree_open={}\n", b(self.file_tree_open));
         t += &format!("file_tree_w={:.1}\n", self.file_tree_w);
+        t += &format!("specimen_kind={}\n", self.specimen_kind);
         t += &format!("vol_corr_enabled={}\n", b(self.vol_corr_enabled));
         t += &format!("vol_assumed={:.6}\n", self.vol_assumed);
         t += &format!("vol_actual={:.6}\n", self.vol_actual);
@@ -130,7 +134,8 @@ mod tests {
     fn default_prefs_match_v04_expectations() {
         let p = Prefs::default();
         assert!(p.update_check);
-        assert!(p.vol_corr_enabled);
+        assert!(!p.vol_corr_enabled);
+        assert!(p.specimen_kind.is_empty());
         assert!((p.vol_assumed - 10.0).abs() < 1e-9);
         assert!((p.vol_actual - 3.375).abs() < 1e-9);
         assert!(p.last_file.is_none());

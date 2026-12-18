@@ -9,6 +9,10 @@ Unified pure-Rust desktop suite (`eframe` / `egui`) combining four rock-magnetic
 
 > Built with respect for [AGICO](https://www.agico.com/) instruments and reference software (Anisoft 6, Remasoft 3.0, CurEval 8).
 
+## ARM specimen setup
+
+Open **ARM** with no data loaded to choose Cube, Cylinder or Other. **Ask later** skips the question for this session. Revisit the saved choice under **ARM → File → Specimen type and volume**. Volume correction starts off for new users. If the instrument assumed a different volume, enter that volume and either the measured volume in cm³ or the dimensions in mm. The correction scales absolute magnetisation across all ARM curves. Use a common volume only for specimens of the same volume. Tensor orientation still depends on measurement positions and orientation metadata.
+
 ## Comparing ARM acquisition tests
 
 In **ARM → Acquisition test**, choose **New acquisition project**. Enter a prefix such as `ER26PB` or a full specimen ID such as `ER26PB002`. Choose the common data folder. The scanner checks all its subfolders for matching JR6 files and reads each subspecimen’s treatment tags in recording order.
@@ -18,6 +22,8 @@ Review each proposed stage before saving. Repeated `ARM180` tags suggest a DC sw
 **Save & compare** writes `ER26PB_ARM_rockmag_dependancy.json` alongside the data. The links are relative to that folder. Each range counts records for one subspecimen from a zero-based start to an exclusive end. The review screen displays one-based step numbers. The project records links and choices. Interactive fit and field edits last for the current session. Export a CSV to keep analysis results.
 
 Select a subspecimen to see all three curves. Use **Q** and **E** to move through the filtered list. Select a phase to expand it and **All three** to return. Click a point or **Step data & fit** to inspect the values. Choose **Manage / rescan** when new measurements arrive. Other ARM pages with a subspecimen sidebar also offer **All specimens** for browsing across the current folder.
+
+Use **Link NRM → Browse .jr6** beside a subspecimen to add alternative runs for that row. Select the source run explicitly, especially when the identifiers differ. Review the links and save. Files outside the NRM folder may be linked by absolute path. Green checks show assigned stages and links. Check the physical interpretation before fitting.
 
 AMS specimen and setup files now end in `_rockmag_dependancy.json`. RockMag recognises the old names on access and renames them in place when possible. Existing new files take precedence. Source measurements stay in their original locations.
 
