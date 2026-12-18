@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = "3"
 ams-core = { path = "../ams-core" }
 ams-ui = { path = "../ams-ui" }
 arm-core = { path = "../arm-core" }

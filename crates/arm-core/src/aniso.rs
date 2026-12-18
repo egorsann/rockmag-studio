@@ -445,7 +445,11 @@ pub fn read_ams_file(path: &std::path::Path) -> Result<Vec<AmsSpecimen>, String>
         }
     }
 
-    let mut json_candidates = vec![geo_dir.join(format!("{}_dependancy.json", geo_dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))];
+    let geo_name = geo_dir.file_name().unwrap_or_default().to_string_lossy();
+    let mut json_candidates = vec![
+        geo_dir.join(format!("{geo_name}_rockmag_dependancy.json")),
+        geo_dir.join(format!("{geo_name}_dependancy.json")),
+    ];
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();

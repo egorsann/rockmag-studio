@@ -198,6 +198,8 @@ pub struct App {
     pub br_expanded: std::collections::HashSet<PathBuf>,
     pub br_active_file: Option<PathBuf>,
     pub br_error: Option<String>,
+    /// Source path and cube name for the optional folder-wide sidebar.
+    pub all_cubes: Option<Vec<(PathBuf, String)>>,
     pub edit_dirty: bool,
 
     // record selection of the current specimen (indices into records)
@@ -573,6 +575,7 @@ impl App {
             br_expanded: Default::default(),
             br_active_file: None,
             br_error: None,
+            all_cubes: None,
             edit_dirty: false,
             sel: vec![],
             net_press: None,
@@ -693,7 +696,7 @@ impl App {
                 .extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rmg") || e.eq_ignore_ascii_case("rsy"));
-            if is_acq {
+            if is_acq || arm_curve_ui::project_filename(&p) {
                 acq.push(p);
             } else if p.is_dir() {
                 self.set_browser_dir(p);
@@ -965,6 +968,7 @@ impl App {
                 }
             }
         }
+        self.all_cubes = None;
         self.br_subdirs.clear();
         self.br_files.clear();
         if let Ok(rd) = std::fs::read_dir(&d) {
@@ -1038,6 +1042,33 @@ impl App {
             self.br_active_file = Some(c.clone());
             self.br_cur = self.br_files.iter().position(|f| *f == c);
         }
+    }
+
+    pub fn index_folder_cubes(&mut self) {
+        let mut files = Vec::new();
+        if let Some(tree) = &self.br_tree {
+            crate::trees::collect_all_files(tree, &mut files);
+        } else {
+            files = self.br_files.clone();
+        }
+        let mut cubes = vec![];
+        for path in files {
+            if is_rs3(&path) {
+                if let Ok(specimen) = arm_core::rs3::read_file(&path) {
+                    cubes.push((path, specimen.header.name));
+                }
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(rows) = arm_core::jr6::parse_rows(&arm_core::rs3::decode_text(&bytes)) {
+                    let an = arm_core::aniso::anisotropy_specimens(&rows);
+                    let rows: Vec<_> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
+                    let specs = arm_core::jr6::make_specimens(&rows, &self.prefs.sym);
+                    if an.is_empty() || an.len() < specs.len() {
+                        cubes.extend(specs.into_iter().map(|sp| (path.clone(), sp.header.name)));
+                    }
+                }
+            }
+        }
+        self.all_cubes = Some(cubes);
     }
 
     /// Selects a file from the left collection tree (at root or any nested subfolder) and persists it.

@@ -301,6 +301,52 @@ pub fn sub_specimen_tree(app: &mut App, ui: &mut egui::Ui) {
             app.cube_filter.clear();
         }
     });
+    if app.br_tree.is_some() {
+        let mut all = app.all_cubes.is_some();
+        if ui.checkbox(&mut all, "All specimens").on_hover_text("Browse subspecimens across this folder and its subfolders").changed() {
+            if all {
+                app.index_folder_cubes();
+            } else {
+                app.all_cubes = None;
+            }
+        }
+    }
+    if let Some(cubes) = &app.all_cubes {
+        let mut pick = None;
+        let mut rows: Vec<_> = cubes.iter().filter(|(p, name)| {
+            crate::collection::matches(name, &app.cube_filter)
+                || crate::collection::matches(&file_name(p), &app.cube_filter)
+        }).collect();
+        rows.sort_by_cached_key(|(p, name)| (name.to_lowercase(), p.clone()));
+        if app.cube_rev {
+            rows.reverse();
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("folder_cubes").show(ui, |ui| {
+            for (path, name) in rows {
+                let current = app.br_active_file.as_ref() == Some(path)
+                    && app.pv_specs.get(app.pv_cur).is_some_and(|s| s.header.name == *name);
+                let label = format!("{}   ·   {}", name, file_name(path));
+                if ui.add(egui::Button::selectable(current, label).truncate()).on_hover_text(path.display().to_string()).clicked() {
+                    pick = Some((path.clone(), name.clone()));
+                }
+            }
+        });
+        if let Some((path, name)) = pick {
+            if app.edit_dirty {
+                app.warn("Save your edits before switching specimens.");
+            } else {
+                if app.br_active_file.as_ref() != Some(&path) || app.pv_files.len() != 1 {
+                    app.sel_cubes.clear();
+                    app.select_file_path(path);
+                }
+                if let Some(k) = app.pv_specs.iter().position(|sp| sp.header.name == name) {
+                    app.set_cur_cube(k);
+                }
+            }
+        }
+        return;
+    }
     ui.checkbox(&mut app.cube_sel_only, "Selected only").on_hover_text("Hide the cubes that are not in the selection (ctrl-click adds one)");
     ui.separator();
     let rows = app.cube_rows();

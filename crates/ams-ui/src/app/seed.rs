@@ -4,7 +4,7 @@
 //! When two computers have the same data in a synced folder (the same paths below a common parent, for example a
 //! `SynologyDrive` folder), one of them writes its setup into the folder of the specimens: next to the `.ams` files of a
 //! folder that holds them all, or at the parent level of the specimen folders (the folder that is opened with *Open
-//! Folder of Specimens*) as `AMS_STUDIO_SETUP_dependancy.json` (`ams-studio --write-setup`). The other computer takes it
+//! Folder of Specimens*) as `AMS_STUDIO_SETUP_rockmag_dependancy.json` (`ams-studio --write-setup`). The other computer takes it
 //! over **once**, the next time it opens that folder (at start the folders of its last session are looked at), if
 //!
 //! * the file sits in the opened folder or in one of its three parents,
@@ -20,7 +20,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub const FILE: &str = "AMS_STUDIO_SETUP_dependancy.json";
+pub const FILE: &str = "AMS_STUDIO_SETUP_rockmag_dependancy.json";
 pub const BASE: &str = "{BASE}";
 pub const SYNO: &str = "{SYNO}";
 const SYNC_DIR: &str = "SynologyDrive";
@@ -64,7 +64,7 @@ pub fn find_in(dirs: &[PathBuf], is_file: &dyn Fn(&Path) -> bool) -> Vec<PathBuf
         let mut cur = Some(d.as_path());
         for _ in 0..4 {
             let Some(c) = cur else { break };
-            let f = c.join(FILE);
+            let f = ams_core::depjson::dependency_path(c, "AMS_STUDIO_SETUP");
             if is_file(&f) && !out.contains(&f) {
                 out.push(f);
             }
@@ -198,7 +198,7 @@ pub fn take_over(cfg: &Path, dirs: &[PathBuf], host: &str) -> Taken {
     Taken::No
 }
 
-/// `ams-studio --write-setup [folder] [--force]`: this computer's setup as `AMS_STUDIO_SETUP_dependancy.json` in `folder`
+/// `ams-studio --write-setup [folder] [--force]`: this computer's setup as `AMS_STUDIO_SETUP_rockmag_dependancy.json` in `folder`
 /// (default: the folder of specimens of the last session, else the folder of the last file). Returns what to tell the user.
 pub fn write_setup(cfg: &Path, folder: Option<&Path>, force: bool, written: &str) -> Result<String, String> {
     let state = std::fs::read_to_string(cfg.join("state.txt")).map_err(|e| format!("No preferences to write ({}: {e}). Start AMS Studio once and set it up first.", cfg.join("state.txt").display()))?;
@@ -210,7 +210,7 @@ pub fn write_setup(cfg: &Path, folder: Option<&Path>, force: bool, written: &str
     if !dir.is_dir() {
         return Err(format!("{} is not a folder.", dir.display()));
     }
-    let file = dir.join(FILE);
+    let file = ams_core::depjson::dependency_path(&dir, "AMS_STUDIO_SETUP");
     if file.is_file() && !force {
         return Err(format!("{} exists already. A setup is applied once per computer; to write a new one that other computers take over again, use --write-setup --force.", file.display()));
     }

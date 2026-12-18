@@ -88,7 +88,6 @@ pub fn exe_path() -> Option<PathBuf> {
 pub fn clean_leftovers() {
     if let Some(exe) = exe_path() {
         let _ = std::fs::remove_file(old_path(&exe));
-        let _ = std::fs::remove_file(new_path(&exe));
     }
 }
 
@@ -98,15 +97,12 @@ fn old_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn new_path(exe: &Path) -> PathBuf {
-    let mut s = exe.as_os_str().to_owned();
-    s.push(".new");
-    PathBuf::from(s)
-}
-
 impl Updater {
     pub fn check(&mut self, ctx: &egui::Context, manual: bool) {
-        if matches!(self.state, State::Checking | State::Downloading) {
+        if matches!(
+            self.state,
+            State::Checking | State::Downloading | State::Ready(_)
+        ) {
             return;
         }
         self.state = State::Checking;
@@ -140,9 +136,10 @@ impl Updater {
         });
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self, ctx: &egui::Context, auto_install: bool) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Msg::Checked(Ok(Some(r))) if auto_install && !self.manual => self.install(ctx, r),
                 Msg::Checked(Ok(Some(r))) => self.state = State::Available(r),
                 Msg::Checked(Ok(None)) => self.state = State::UpToDate,
                 Msg::Checked(Err(e)) => self.state = State::Offline(e),
@@ -196,8 +193,7 @@ pub fn parse_release(json: &str, current: &str, asset: &str) -> Result<Option<Re
     let (Some(new), Some(cur)) = (parse_version(tag), parse_version(current)) else {
         return Err(format!("Cannot read version '{tag}'."));
     };
-    if new <= cur || v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true)
-    {
+    if new <= cur || v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
         return Ok(None);
     }
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
@@ -209,12 +205,22 @@ pub fn parse_release(json: &str, current: &str, asset: &str) -> Result<Option<Re
         .as_str()
         .ok_or("The release file has no download link.")?
         .to_string();
+    let expected = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
+    if url != expected
+        || !tag
+            .trim_start_matches(['v', 'V'])
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err("Unexpected release URL or version tag.".into());
+    }
     let digest = a["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(|d| d.to_ascii_lowercase());
     let sha_url = find(&format!("{asset}.sha256"))
         .and_then(|s| s["browser_download_url"].as_str())
+        .filter(|u| *u == format!("{expected}.sha256"))
         .map(|s| s.to_string());
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
@@ -253,11 +259,7 @@ pub fn looks_like_executable(head: &[u8]) -> bool {
     }
 }
 
-fn download_and_replace(
-    rel: &Release,
-    done: &AtomicU64,
-    total: &AtomicU64,
-) -> Result<(), String> {
+fn download_and_replace(rel: &Release, done: &AtomicU64, total: &AtomicU64) -> Result<(), String> {
     let exe = exe_path().ok_or("Cannot find where the program is located.")?;
     let want = match (&rel.sha_url, &rel.digest) {
         (Some(u), _) => {
@@ -276,7 +278,15 @@ fn download_and_replace(
         }
     };
 
-    let tmp = new_path(&exe);
+    if rel.digest.as_ref().is_some_and(|digest| digest != &want) {
+        return Err("GitHub and release checksums disagree. Update cancelled.".into());
+    }
+    // Stage on the same volume. Concurrent launches must never share a download.
+    let dir = tempfile::Builder::new()
+        .prefix(".rockmag-update-")
+        .tempdir_in(exe.parent().ok_or("Missing application directory.")?)
+        .map_err(|e| format!("Cannot stage update in the application directory ({e})."))?;
+    let tmp = dir.path().join(asset_name());
     let got = save_checked(rel, &tmp, done, total);
     let sum = match got {
         Ok(s) => s,
@@ -301,7 +311,8 @@ fn download_and_replace(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Cannot make update executable ({e})."))?;
     }
     swap(&exe, &tmp).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -339,7 +350,7 @@ fn save_checked(
         done.fetch_add(n as u64, Ordering::Relaxed);
     }
     out.flush().map_err(|e| e.to_string())?;
-    out.sync_all().ok();
+    out.sync_all().map_err(|e| e.to_string())?;
     Ok(hex(&hash.finalize()))
 }
 
@@ -365,4 +376,70 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
 
 pub fn mb(n: u64) -> String {
     format!("{:.1} MB", n as f64 / 1_048_576.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> serde_json::Value {
+        let url = format!(
+            "https://github.com/{REPO}/releases/download/v0.1.10/{}",
+            asset_name()
+        );
+        serde_json::json!({
+            "tag_name": "v0.1.10",
+            "assets": [
+                {"name":asset_name(), "browser_download_url":url},
+                {"name":format!("{}.sha256",asset_name()), "browser_download_url":format!("{url}.sha256")}
+            ]
+        })
+    }
+
+    #[test]
+    fn only_new_stable_repository_assets_qualify() {
+        let mut release = fixture();
+        let parse = |v: &serde_json::Value| parse_release(&v.to_string(), "0.1.9", asset_name());
+        assert!(parse(&release).unwrap().unwrap().sha_url.is_some());
+        assert!(parse_release(&release.to_string(), "0.1.10", asset_name())
+            .unwrap()
+            .is_none());
+        release["prerelease"] = true.into();
+        assert!(parse(&release).unwrap().is_none());
+        release["prerelease"] = false.into();
+        release["assets"][0]["browser_download_url"] = "https://example.org/test".into();
+        assert!(parse(&release).is_err());
+    }
+
+    #[test]
+    fn only_enabled_startup_installs_and_missing_checksum_stops_it() {
+        let ctx = egui::Context::default();
+        let mut release = parse_release(&fixture().to_string(), "0.1.9", asset_name())
+            .unwrap()
+            .unwrap();
+        release.sha_url = None;
+        for (manual, enabled) in [(true, true), (false, false), (false, true)] {
+            let mut updater = Updater {
+                manual,
+                ..Default::default()
+            };
+            updater
+                .tx
+                .send(Msg::Checked(Ok(Some(release.clone()))))
+                .unwrap();
+            updater.poll(&ctx, enabled);
+            if manual || !enabled {
+                assert!(matches!(updater.state, State::Available(_)));
+            } else {
+                if matches!(updater.state, State::Downloading) {
+                    let result = updater.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    updater.tx.send(result).unwrap();
+                    updater.poll(&ctx, enabled);
+                }
+                assert!(
+                    matches!(updater.state, State::Failed(ref reason) if reason.contains("SHA-256"))
+                );
+            }
+        }
+    }
 }

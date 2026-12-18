@@ -1,5 +1,5 @@
 //! Where a specimen was taken: the `location` section of the specimen's dependency file
-//! (`<specimen folder>_geo/<specimen folder>_geo_dependancy.json`, see `ams_core::depjson`), kept with the data like
+//! (`<specimen folder>_geo/<specimen folder>_geo_rockmag_dependancy.json`, see `ams_core::depjson`), kept with the data like
 //! the core viewer link and the stereonet planes. The `.ams` record has no field for a position (its free bytes are
 //! used by the Owens block, and a position belongs to the specimen, not to each record), and the source files are
 //! never written.

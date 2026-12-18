@@ -435,7 +435,7 @@ impl App {
                 egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.5, warn)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     tools_ui::fill_width(ui, 900.0);
                     ui.label(RichText::new(format!("Drill core reorientation (n={n_core})")).strong().color(warn));
-                    ui.label(format!("The dip direction, plunge, orientation-line offsets, face and arrow do not fit into an .ams record. Saving creates the file  {first}  (named after the destination folder + _dependancy.json) in the destination folder. It holds this information, and the geographic view of the _geo file is computed from it: keep it next to the _geo file."));
+                    ui.label(format!("The dip direction, plunge, orientation-line offsets, face and arrow do not fit into an .ams record. Saving creates the file  {first}  (named after the destination folder + _rockmag_dependancy.json) in the destination folder. It holds this information, and the geographic view of the _geo file is computed from it: keep it next to the _geo file."));
                     if ex.confirm_dep {
                         ui.label(RichText::new("Press the button again to create it and save.").strong());
                     }

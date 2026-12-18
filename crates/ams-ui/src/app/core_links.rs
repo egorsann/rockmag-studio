@@ -1,5 +1,5 @@
 //! The link between a specimen and its cube photo folder, kept in the `core_viewer` section of the specimen's
-//! dependency file (`<specimen folder>_geo/<specimen folder>_geo_dependancy.json`, see `ams_core::depjson`): with the
+//! dependency file (`<specimen folder>_geo/<specimen folder>_geo_rockmag_dependancy.json`, see `ams_core::depjson`): with the
 //! data, so it is synced with them and not lost with the program's own settings.
 //!
 //! ```json
@@ -110,10 +110,10 @@ mod tests {
         let moved = std::env::temp_dir().join(format!("cv-links-moved-{}", std::process::id()));
         std::fs::rename(&base, &moved).unwrap();
         let geo2 = moved.join("AMS").join("DC26AB002_AMS").join("DC26AB002_AMS_geo");
-        let l2 = read(&geo2.join("DC26AB002_AMS_geo_dependancy.json")).unwrap();
+        let l2 = read(&geo2.join("DC26AB002_AMS_geo_rockmag_dependancy.json")).unwrap();
         assert!(l2.resolve(&geo2).unwrap().is_dir() && !l2.dir.is_dir());
-        write(&geo2.join("DC26AB002_AMS_geo_dependancy.json"), None).unwrap();
-        assert!(!geo2.join("DC26AB002_AMS_geo_dependancy.json").exists());
+        write(&geo2.join("DC26AB002_AMS_geo_rockmag_dependancy.json"), None).unwrap();
+        assert!(!geo2.join("DC26AB002_AMS_geo_rockmag_dependancy.json").exists());
         let _ = std::fs::remove_dir_all(&moved);
     }
 

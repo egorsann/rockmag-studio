@@ -875,7 +875,7 @@ pub fn demo_tree(dir: &Path) {
     selftest::write_data(dir)
 }
 
-/// `ams-studio --write-setup [folder] [--force]`: this computer's setup as `AMS_STUDIO_SETUP_dependancy.json` in the folder of
+/// `ams-studio --write-setup [folder] [--force]`: this computer's setup as `AMS_STUDIO_SETUP_rockmag_dependancy.json` in the folder of
 /// the specimens (see `app/seed.rs`). Returns the text to show.
 pub fn write_setup_cli(folder: Option<PathBuf>, force: bool) -> Result<String, String> {
     seed::write_setup(&config_dir().join("ams-studio"), folder.as_deref(), force, &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string())

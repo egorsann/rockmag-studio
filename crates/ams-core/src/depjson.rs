@@ -1,4 +1,4 @@
-//! The dependency file of a `_geo` folder: `<specimen folder>_geo_dependancy.json`.
+//! The dependency file of a `_geo` folder: `<specimen folder>_geo_rockmag_dependancy.json`.
 //!
 //! The drill core reorientation (survey, the offset of the orientation line of every record, which face holds the
 //! arrow and which way it points) does not fit into the `.ams` record: Anisoft's own fields take the arrow positions
@@ -40,7 +40,7 @@ const NOTE: &str = "AMS Studio dependency file of this _geo folder; keep it with
 /// The sections other than `files`.
 const SECTIONS: [&str; 7] = ["core_viewer", "stereonet", "location", "view", "specimens", "cube_size", "alteration"];
 
-/// `<specimen folder>_geo/<specimen folder>_geo_dependancy.json` for any file of a specimen: the source file in the
+/// `<specimen folder>_geo/<specimen folder>_geo_rockmag_dependancy.json` for any file of a specimen: the source file in the
 /// specimen folder, or its copy in the `_geo` folder.
 pub fn for_source(file: &Path) -> PathBuf {
     let dir = file.parent().unwrap_or(Path::new("."));
@@ -247,11 +247,38 @@ pub fn write_view(json_path: &Path, cs: crate::coords::CoordSys) -> std::io::Res
     write_section(json_path, "view", Some(json!({ "coordinates": cs.token() })))
 }
 
-/// `<dir>/<dir name>_dependancy.json` for any `.ams` file of a `_geo` folder (`DC26AB002_AMS_geo/DC26AB002_AMS_geo_dependancy.json`).
+/// `<dir>/<dir name>_rockmag_dependancy.json` for any `.ams` file of a `_geo` folder (`DC26AB002_AMS_geo/DC26AB002_AMS_geo_rockmag_dependancy.json`).
 pub fn path_for(ams_file: &Path) -> PathBuf {
     let dir = ams_file.parent().unwrap_or(Path::new("."));
     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "_geo".to_string());
-    dir.join(format!("{name}_dependancy.json"))
+    dependency_path(dir, &name)
+}
+
+/// Keep the JSON in the same directory so relative photo and data links still work.
+/// Publish without replacing an existing file, even during concurrent discovery.
+/// If the directory is read-only, keep using the original name.
+pub fn dependency_path(dir: &Path, stem: &str) -> PathBuf {
+    let current = dir.join(format!("{stem}_rockmag_dependancy.json"));
+    if current.exists() {
+        return current;
+    }
+    for suffix in ["_dependancy.json", "_DEPENDANCY.JSON", "_dependency.json"] {
+        let old = dir.join(format!("{stem}{suffix}"));
+        if !old.is_file() || old.is_symlink() {
+            continue;
+        }
+        let valid = std::fs::read(&old).ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v.is_object());
+        if valid && std::fs::hard_link(&old, &current).is_ok() {
+            if std::fs::remove_file(&old).is_ok() {
+                return current;
+            }
+            let _ = std::fs::remove_file(&current);
+        }
+        return if current.is_file() { current } else { old };
+    }
+    current
 }
 
 fn load(json_path: &Path) -> Value {
@@ -386,11 +413,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_links_survive_migration_and_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("LAB_geo");
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("LAB_geo_dependancy.json");
+        let bytes = br#"{"core_viewer":{"photo_folder":"../photos"},"other":42}"#;
+        std::fs::write(&old, bytes).unwrap();
+        let new = path_for(&dir.join("A.ams"));
+        assert_eq!(new, dir.join("LAB_geo_rockmag_dependancy.json"));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&new).unwrap(), bytes);
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(read_section(&path_for(&dir.join("A.ams")), "core_viewer").unwrap()["photo_folder"], "../photos");
+        assert!(old.exists());
+    }
+
+    #[test]
     fn the_file_is_named_after_the_geo_folder_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("depjson-test-{}", std::process::id())).join("DC26AB002_AMS_geo");
         std::fs::create_dir_all(&dir).unwrap();
         let ams = dir.join("DC26AB002_use_geo.ams");
-        assert!(path_for(&ams).ends_with("DC26AB002_AMS_geo_dependancy.json"));
+        assert!(path_for(&ams).ends_with("DC26AB002_AMS_geo_rockmag_dependancy.json"));
         assert!(read(&ams).is_empty());
         let a = CoreSetup { dip_dir: 316.135, plunge: 67.0, offset: 356.0, face: Face::Left, arrow: Arrow::Down };
         write(&ams, &[("C1".into(), Some(a)), ("D!8".into(), None)]).unwrap();
@@ -417,8 +461,8 @@ mod tests {
         write_section(&path_for(&ams), "core_viewer", None).unwrap();
         assert!(!path_for(&ams).exists());
         // the dependency file of a specimen, from its source file or from its _geo copy
-        assert_eq!(for_source(Path::new("/d/DC26AB002_AMS/DC26AB002_use.ams")), PathBuf::from("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_AMS_geo_dependancy.json"));
-        assert_eq!(for_source(Path::new("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_use_geo.ams")), PathBuf::from("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_AMS_geo_dependancy.json"));
+        assert_eq!(for_source(Path::new("/d/DC26AB002_AMS/DC26AB002_use.ams")), PathBuf::from("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_AMS_geo_rockmag_dependancy.json"));
+        assert_eq!(for_source(Path::new("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_use_geo.ams")), PathBuf::from("/d/DC26AB002_AMS/DC26AB002_AMS_geo/DC26AB002_AMS_geo_rockmag_dependancy.json"));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

@@ -16,7 +16,7 @@ mod veins;
 
 fn main() -> eframe::Result {
     crash::install();
-    // `--write-setup [folder] [--force]`: writes this computer's setup as AMS_STUDIO_SETUP_dependancy.json into the folder of the
+    // `--write-setup [folder] [--force]`: writes this computer's setup as AMS_STUDIO_SETUP_rockmag_dependancy.json into the folder of the
     // specimens, for another computer with the same data to take over once
     {
         let a: Vec<String> = std::env::args().collect();

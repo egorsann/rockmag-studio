@@ -632,7 +632,7 @@ mod tests {
         let s = StPlane::new(1, Some("DC26AB002".into()));
         assert!(!json.exists());
         write_file(&json, Some(std::slice::from_ref(&g)), Some(std::slice::from_ref(&s))).unwrap();
-        assert!(json.is_file() && json.ends_with(std::path::Path::new("DC26AB002_AMS_geo").join("DC26AB002_AMS_geo_dependancy.json")));
+        assert!(json.is_file() && json.ends_with(std::path::Path::new("DC26AB002_AMS_geo").join("DC26AB002_AMS_geo_rockmag_dependancy.json")));
         let (rg, rs) = read_file(&json, "DC26AB002").unwrap();
         assert_eq!(rg, vec![g.clone()]);
         assert_eq!(rs, vec![s.clone()]);

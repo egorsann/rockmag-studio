@@ -130,7 +130,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("BOH offset to enter");
                 ui.add(egui::DragValue::new(&mut st.setup.offset).range(0.0..=360.0).speed(0.5).max_decimals(1).suffix(" \u{b0}"));
-                info_icon(ui, "The clockwise turn, looking down the hole, that brings the orientation line (the line along the core that marks the bottom of the hole, the BOH mark) to the blue arrow. This is the BOH_ROTA of the AMS dashboard; enter the turn, not the position of the line: a BOH mark that lies a° to the left of the arrow (looking down the hole) is 360 - a, one that lies a° to the right is a, and 0 when the arrow is on the BOH mark.\nThe offsets and everything else of the drill core reorientation are kept in a dependency file, <specimen folder>_geo_dependancy.json, that Save as .ams creates in the destination (_geo) folder.");
+                info_icon(ui, "The clockwise turn, looking down the hole, that brings the orientation line (the line along the core that marks the bottom of the hole, the BOH mark) to the blue arrow. This is the BOH_ROTA of the AMS dashboard; enter the turn, not the position of the line: a BOH mark that lies a° to the left of the arrow (looking down the hole) is 360 - a, one that lies a° to the right is a, and 0 when the arrow is on the BOH mark.\nThe offsets and everything else of the drill core reorientation are kept in a dependency file, <specimen folder>_geo_rockmag_dependancy.json, that Save as .ams creates in the destination (_geo) folder.");
             });
 
             // 4b. separate offsets for intervals of the core (only when ticked)
@@ -214,7 +214,7 @@ impl App {
             let jobs = core_jobs(&st.setup, st.intervals_on.then_some((st.by_slice, st.intervals.as_slice())), &names, st.first - 1..st.last);
             match self.rotate_doc(&jobs) {
                 Ok(()) => {
-                    st.msg = format!("The reorientation of {} record(s) is held; the geographic view (F6) shows it and the specimen coordinates stay as measured. Nothing is saved yet: File > Save as .ams writes the _geo copy and, next to it, the dependency file <specimen folder>_geo_dependancy.json that holds the drill core reorientation.", jobs.len());
+                    st.msg = format!("The reorientation of {} record(s) is held; the geographic view (F6) shows it and the specimen coordinates stay as measured. Nothing is saved yet: File > Save as .ams writes the _geo copy and, next to it, the dependency file <specimen folder>_geo_rockmag_dependancy.json that holds the drill core reorientation.", jobs.len());
                     if let (Some(loc), Some(path)) = (collar, self.doc.as_ref().map(|d| d.path.clone())) {
                         match gis_loc::write_for(&path, Some(&loc)) {
                             Ok(()) => {

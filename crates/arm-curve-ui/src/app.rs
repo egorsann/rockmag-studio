@@ -76,6 +76,8 @@ fn fmt_readable(val: f64) -> String {
 
 
 pub struct ArmCurveApp {
+    projects: project::Workspace,
+    inspector_open: bool,
     pub(crate) dataset: Option<Dataset>,
     checked_specimens: HashSet<String>,
     active_specimen: Option<String>,
@@ -184,7 +186,7 @@ impl ArmCurveApp {
     pub fn open_dropped(&mut self, p: PathBuf) {
         if p.is_dir() {
             self.open_folder(p);
-        } else if crate::tree::is_openable_file(&p) {
+        } else if crate::tree::is_openable_file(&p) || crate::project_filename(&p) {
             self.open_file(&p);
         }
     }
@@ -214,7 +216,36 @@ impl ArmCurveApp {
             .filter(|d| d.exists())
             .unwrap_or_else(|| home_dl.clone());
 
-        let mut app = Self {
+        let mut app = Self::empty(prefs, embedded, last_dir);
+        if let Some(p) = initial_file {
+            if p.is_dir() {
+                app.open_folder(p);
+                return app;
+            } else if p.exists() {
+                app.open_file(&p);
+                return app;
+            }
+        }
+        if let Some(ref p) = app.prefs.last_file.clone() {
+            if p.is_file() {
+                app.open_file(p);
+                return app;
+            }
+        }
+        let default_cand = home_dl.join("ER26PB002.jr6");
+        if default_cand.exists() {
+            app.open_file(&default_cand);
+        } else if app.last_dir.is_dir() {
+            let d = app.last_dir.clone();
+            app.sync_tree_dir(d, false);
+        }
+        app
+    }
+
+    fn empty(prefs: Prefs, embedded: bool, last_dir: PathBuf) -> Self {
+        Self {
+            projects: Default::default(),
+            inspector_open: false,
             dataset: None,
             checked_specimens: HashSet::new(),
             active_specimen: None,
@@ -249,31 +280,7 @@ impl ArmCurveApp {
             update_started: embedded,
             about_open: false,
             embedded,
-        };
-
-        if let Some(p) = initial_file {
-            if p.is_dir() {
-                app.open_folder(p);
-                return app;
-            } else if p.exists() {
-                app.open_file(&p);
-                return app;
-            }
         }
-        if let Some(ref p) = app.prefs.last_file.clone() {
-            if p.is_file() {
-                app.open_file(p);
-                return app;
-            }
-        }
-        let default_cand = home_dl.join("ER26PB002.jr6");
-        if default_cand.exists() {
-            app.open_file(&default_cand);
-        } else if app.last_dir.is_dir() {
-            let d = app.last_dir.clone();
-            app.sync_tree_dir(d, false);
-        }
-        app
     }
 
     fn volume_scale(&self) -> f64 {
@@ -323,6 +330,7 @@ impl ArmCurveApp {
         if !dir.is_dir() {
             return;
         }
+        self.projects = Default::default();
         self.sync_tree_dir(dir.clone(), true);
         self.prefs.save();
         let cur_in_dir = self
@@ -343,8 +351,13 @@ impl ArmCurveApp {
     }
 
     pub fn open_file(&mut self, path: &Path) {
+        if crate::project_filename(path) {
+            self.projects.open(path);
+            return;
+        }
         match load_dataset(path) {
             Ok(ds) => {
+                self.projects = Default::default();
                 if let Some(parent) = path.parent() {
                     let keep_root = self.last_dir.is_dir() && path.starts_with(&self.last_dir);
                     if !keep_root {
@@ -417,6 +430,10 @@ impl ArmCurveApp {
     }
 
     pub fn reload_file(&mut self) {
+        if let Some(path) = self.projects.path() {
+            self.projects.open(&path);
+            return;
+        }
         if let Some(path) = self.dataset.as_ref().map(|d| d.source_path.clone()) {
             self.open_file(&path);
         }
@@ -424,6 +441,8 @@ impl ArmCurveApp {
 
     /// Unloads the current acquisition/demag dataset without altering the folder tree.
     pub fn clear_dataset(&mut self) {
+        self.projects = Default::default();
+        self.inspector_open = false;
         self.dataset = None;
         self.checked_specimens.clear();
         self.active_specimen = None;
@@ -507,6 +526,9 @@ impl ArmCurveApp {
     }
 
     pub fn select_specimen_by_offset(&mut self, delta: isize) {
+        if self.projects.step(delta) {
+            return;
+        }
         let Some(ds) = self.dataset.as_ref() else {
             return;
         };
@@ -1250,7 +1272,25 @@ impl ArmCurveApp {
             }
             self.up.poll();
         }
-        self.handle_shortcuts(&ctx);
+        let was_project = self.projects.path().is_some();
+        if self.projects.path().is_some() && !self.projects.editing()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R)) {
+            self.reload_file();
+        }
+        if self.projects.ui(ui, &self.last_dir, &self.prefs) {
+            if self.prefs.last_file != self.projects.path() {
+                self.prefs.last_file = self.projects.path();
+                self.prefs.save();
+            }
+            return;
+        }
+        if was_project {
+            self.prefs.last_file = self.dataset.as_ref().map(|ds| ds.source_path.clone());
+            self.prefs.save();
+        }
+        if !self.projects.editing() {
+            self.handle_shortcuts(&ctx);
+        }
 
         // ---- Top Menu Bar ----
         if show_menu {
@@ -1868,11 +1908,87 @@ impl ArmCurveApp {
                 });
             });
 
-        // ---- Right Sidebar ----
-        egui::Panel::right("curve_right_sidebar")
-            .default_size(535.0)
-            .size_range(420.0..=720.0)
-            .show(ui, |ui| {
+        self.inspector(&ctx, "Step data & fit");
+
+        // ---- Center Plot Area ----
+        egui::CentralPanel::default().show(ui, |ui| {
+            if !show_menu {
+                if let Some(err) = self.error_banner.clone() {
+                    let pal = ui_palette(ui);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(pal.bad, format!("⚠ {err}"));
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error_banner = None;
+                        }
+                    });
+                }
+            }
+            let plotted = self.build_plotted_specimens();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Curve:").strong());
+                let mut picked_view = None;
+                for &(mode, label, tip) in CURVE_VIEWS {
+                    if ui
+                        .add(egui::Button::selectable(
+                            self.analysis_mode == mode,
+                            label,
+                        ))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        picked_view = Some(mode);
+                    }
+                }
+                if let Some(mode) = picked_view {
+                    self.switch_curve_view(mode);
+                }
+                ui.separator();
+                ui.toggle_value(&mut self.inspector_open, "Step data & fit");
+                if ui.button("Reset Zoom").clicked() {
+                    self.plot_state.bounds =
+                        Some(compute_auto_bounds(&plotted, &self.plot_state));
+                }
+                ui.toggle_value(&mut self.plot_state.box_zoom_mode, "Box Zoom");
+                ui.separator();
+                if ui.button("◀ Prev (Q)").clicked() {
+                    self.select_specimen_by_offset(-1);
+                }
+                if ui.button("Next (E) ▶").clicked() {
+                    self.select_specimen_by_offset(1);
+                }
+                ui.add_space(6.0);
+                ui.colored_label(
+                    ui_palette(ui).muted,
+                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click / Esc: Reset • Alt: X Cursor")
+                        .size(11.0),
+                );
+            });
+
+            ui.add_space(4.0);
+            let interaction = render_plot(ui, &plotted, &mut self.plot_state);
+            self.plot_state.last_alt_readout = Some(interaction.alt_status_text);
+
+            if let Some((spec_name, step_idx)) = interaction.selected_point {
+                self.selected_step_idx = Some(step_idx);
+                self.inspector_open = true;
+                if self.active_specimen.as_ref() != Some(&spec_name) {
+                    self.active_specimen = Some(spec_name);
+                    self.sync_x_textbox_and_drafts();
+                    self.recompute_analyses(false);
+                }
+            }
+        });
+    }
+
+    fn inspector(&mut self, ctx: &Context, title: &str) {
+        let mut open = self.inspector_open;
+        egui::Window::new(title)
+            .id(egui::Id::unique("arm_curve_inspector"))
+            .open(&mut open)
+            .default_size([610.0, 560.0])
+            .resizable(true)
+            .show(ctx, |ui| {
                 // 1. Analysis Suggestion & Fit Range
                 group_fold(ui, "Analysis Suggestion & Fit Range", "suggestion", |ui| {
                     info_tip(
@@ -2149,7 +2265,7 @@ impl ArmCurveApp {
                         });
                     });
 
-                // 3. Step Data Table (fills remaining middle of right sidebar)
+                // 3. Step Data Table (scrolls within the inspector)
                 group_frame(
                     ui,
                     "Step Data Table (Active Specimen — Edit Field Cells Live)",
@@ -2332,73 +2448,7 @@ impl ArmCurveApp {
                 );
             });
 
-        // ---- Center Plot Area ----
-        egui::CentralPanel::default().show(ui, |ui| {
-            if !show_menu {
-                if let Some(err) = self.error_banner.clone() {
-                    let pal = ui_palette(ui);
-                    ui.horizontal(|ui| {
-                        ui.colored_label(pal.bad, format!("⚠ {err}"));
-                        if ui.small_button("Dismiss").clicked() {
-                            self.error_banner = None;
-                        }
-                    });
-                }
-            }
-            let plotted = self.build_plotted_specimens();
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Curve:").strong());
-                let mut picked_view = None;
-                for &(mode, label, tip) in CURVE_VIEWS {
-                    if ui
-                        .add(egui::Button::selectable(
-                            self.analysis_mode == mode,
-                            label,
-                        ))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        picked_view = Some(mode);
-                    }
-                }
-                if let Some(mode) = picked_view {
-                    self.switch_curve_view(mode);
-                }
-                ui.separator();
-                if ui.button("Reset Zoom").clicked() {
-                    self.plot_state.bounds =
-                        Some(compute_auto_bounds(&plotted, &self.plot_state));
-                }
-                ui.toggle_value(&mut self.plot_state.box_zoom_mode, "Box Zoom");
-                ui.separator();
-                if ui.button("◀ Prev (Q)").clicked() {
-                    self.select_specimen_by_offset(-1);
-                }
-                if ui.button("Next (E) ▶").clicked() {
-                    self.select_specimen_by_offset(1);
-                }
-                ui.add_space(6.0);
-                ui.colored_label(
-                    ui_palette(ui).muted,
-                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click / Esc: Reset • Alt: X Cursor")
-                        .size(11.0),
-                );
-            });
-
-            ui.add_space(4.0);
-            let interaction = render_plot(ui, &plotted, &mut self.plot_state);
-            self.plot_state.last_alt_readout = Some(interaction.alt_status_text);
-
-            if let Some((spec_name, step_idx)) = interaction.selected_point {
-                self.selected_step_idx = Some(step_idx);
-                if self.active_specimen.as_ref() != Some(&spec_name) {
-                    self.active_specimen = Some(spec_name);
-                    self.sync_x_textbox_and_drafts();
-                    self.recompute_analyses(false);
-                }
-            }
-        });
+        self.inspector_open = open;
     }
 }
 
@@ -2668,3 +2718,4 @@ mod tests {
         assert_eq!(format_sub_positions(&[]), "");
     }
 }
+mod project;

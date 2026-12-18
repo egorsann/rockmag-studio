@@ -52,6 +52,9 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
 /// The tab a single dropped file belongs to when its extension names one unambiguously. Folders are not routed from
 /// here: the tabs in front know more about what a folder may hold (a GIS project, an empty folder, ...).
 fn route_for_file(path: &std::path::Path) -> Option<StudioTab> {
+    if arm_curve_core::project::project_filename(path) {
+        return Some(StudioTab::Arm);
+    }
     match path
         .extension()
         .and_then(|x| x.to_str())
@@ -452,7 +455,7 @@ impl RockMagStudio {
         // A dropped file that belongs to another tab is routed there instead of being ignored.
         self.route_dropped_files(&ctx);
 
-        self.updater.poll();
+        self.updater.poll(&ctx, self.prefs.update_check);
 
         let active = self.prefs.active_tab;
         let visuals = ctx.global_style().visuals.clone();
@@ -513,7 +516,7 @@ impl RockMagStudio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("Settings", |ui| {
                             if ui
-                                .checkbox(&mut self.prefs.update_check, "Look for a new version at start")
+                                .checkbox(&mut self.prefs.update_check, "Install updates automatically at startup")
                                 .changed()
                             {
                                 self.prefs.save();
@@ -558,6 +561,16 @@ impl RockMagStudio {
                                     .on_hover_text("Open update installer")
                                     .clicked()
                                 {
+                                    self.updater.window = true;
+                                }
+                            }
+                            UpdateState::Downloading | UpdateState::Ready(_) | UpdateState::Failed(_) => {
+                                let label = match &self.updater.state {
+                                    UpdateState::Ready(_) => "Restart to finish update",
+                                    UpdateState::Downloading => "Updating…",
+                                    _ => "Update failed",
+                                };
+                                if ui.link(label).clicked() {
                                     self.updater.window = true;
                                 }
                             }
@@ -688,6 +701,7 @@ impl RockMagStudio {
                                 egui::Color32::from_rgb(0x22, 0xc5, 0x5e),
                                 format!("v{v} installed!"),
                             );
+                            ui.label("The new version will run next time you open RockMag Studio.");
                             if ui.button("Restart now").clicked() {
                                 self.updater.restart_on_exit = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

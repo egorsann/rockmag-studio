@@ -111,7 +111,18 @@ pub struct ViewBounds {
     pub sub_y_max: f64,
 }
 
+pub const NRM_COLOR: Color32 = Color32::from_rgb(206, 122, 249);
+
+#[derive(Default, PartialEq)]
+pub struct NrmOverlay {
+    pub residual: Option<f64>,
+    pub points: Vec<(f64, f64)>,
+}
+
 pub struct PlotState {
+    pub nrm: NrmOverlay,
+    pub title: String,
+    pub fullscreen: bool,
     pub x_unit: XUnit,
     pub y_metric: YMetric,
     pub log_y: bool,
@@ -131,6 +142,9 @@ pub struct PlotState {
 impl Default for PlotState {
     fn default() -> Self {
         Self {
+            nrm: NrmOverlay::default(),
+            title: String::new(),
+            fullscreen: false,
             x_unit: XUnit::MicroTesla,
             y_metric: YMetric::NormalizedM,
             log_y: false,
@@ -361,6 +375,18 @@ pub fn compute_auto_bounds(specimens: &[PlottedSpecimen], state: &PlotState) -> 
         }
     }
 
+    for &(x, _) in &state.nrm.points {
+        if let Some(sx) = forward_scale(x, x_mode) {
+            xmin = xmin.min(sx);
+            xmax = xmax.max(sx);
+        }
+    }
+    for y in state.nrm.points.iter().map(|p| p.1).chain(state.nrm.residual) {
+        if let Some(sy) = forward_scale(y, y_mode) {
+            ymin = ymin.min(sy);
+            ymax = ymax.max(sy);
+        }
+    }
     if !xmin.is_finite() || !xmax.is_finite() {
         xmin = 0.0;
         xmax = 1.0;
@@ -474,6 +500,46 @@ pub fn render_plot(
     specimens: &[PlottedSpecimen],
     state: &mut PlotState,
 ) -> PlotInteraction {
+    let shortcut = |ui: &Ui| ui.input_mut(|i| {
+        i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space)
+    });
+    if ui.rect_contains_pointer(ui.available_rect_before_wrap()) && shortcut(ui) {
+        state.fullscreen = !state.fullscreen;
+    }
+    if !state.fullscreen {
+        return draw_plot(ui, specimens, state);
+    }
+    let title = if state.title.is_empty() {
+        format!("Acquisition test  /  {}", specimens.iter().find(|s| s.is_active).map_or("", |s| &s.name))
+    } else {
+        state.title.clone()
+    };
+    let mut dock = ui.button("Return plot to pane").clicked();
+    let viewport = egui::ViewportId::from_hash_of(("arm-plot", ui.scope_id()));
+    let builder = egui::ViewportBuilder::default().with_title(&title).with_fullscreen(true);
+    let interaction = ui.ctx().show_viewport_immediate(viewport, builder, |child, _| {
+        dock |= child.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
+            || shortcut(child);
+        egui::CentralPanel::default().show(child, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(&title);
+                if ui.button("Return to pane  ·  Esc").clicked() { dock = true; }
+                if ui.button("Reset zoom").clicked() { state.bounds = None; }
+                if let Some(y) = state.nrm.residual {
+                    ui.colored_label(NRM_COLOR, format!("NRM at 200 mT   {y:.5}"));
+                }
+            });
+            draw_plot(ui, specimens, state)
+        }).inner
+    });
+    if dock {
+        state.fullscreen = false;
+        ui.ctx().request_repaint();
+    }
+    interaction
+}
+
+fn draw_plot(ui: &mut Ui, specimens: &[PlottedSpecimen], state: &mut PlotState) -> PlotInteraction {
     let mut out = PlotInteraction {
         selected_point: None,
         alt_status_text: "Alt Cursor: hold Alt over plot".to_string(),
@@ -1013,6 +1079,21 @@ pub fn render_plot(
         }
     }
 
+    // References never participate in ARM fits, point selection or CSV export.
+    let screen = |x, y| Some(to_screen(main_rect, forward_scale(x, x_mode)?,
+        forward_scale(y, y_mode)?, bounds.x_min, bounds.x_max, bounds.y_min, bounds.y_max));
+    if let Some(p) = state.nrm.residual.and_then(|y| screen(0.0, y)) {
+        draw_dashed_polyline(&main_painter, &[Pos2::new(main_rect.left(), p.y),
+            Pos2::new(main_rect.right(), p.y)], Stroke::new(1.6, NRM_COLOR));
+    }
+    let nrm: Vec<_> = state.nrm.points.iter().filter_map(|&(x,y)| screen(x,y)).collect();
+    for pair in nrm.windows(2) {
+        main_painter.line_segment([pair[0], pair[1]], Stroke::new(1.7, NRM_COLOR));
+    }
+    for point in nrm {
+        main_painter.circle_stroke(point, 3.2, Stroke::new(1.5, NRM_COLOR));
+    }
+
     for sp in specimens {
         let lw = if sp.is_active { 2.4 } else { 1.5 };
         let alpha = if sp.is_active { 255 } else { 195 };
@@ -1296,11 +1377,13 @@ pub fn render_plot(
         Pos2::new(main_rect.right() - badge_size.x - 10.0, main_rect.top() + 10.0),
         badge_size,
     );
-    painter.rect_filled(badge_rect, 5.0, badge_bg);
-    painter.rect_stroke(badge_rect, 5.0, Stroke::new(1.2, badge_fg), StrokeKind::Inside);
-    painter.galley(badge_rect.min + Vec2::new(8.0, 4.0), galley, badge_fg);
+    if badge_rect.left() > full_rect.left() + 152.0 {
+        painter.rect_filled(badge_rect, 5.0, badge_bg);
+        painter.rect_stroke(badge_rect, 5.0, Stroke::new(1.2, badge_fg), StrokeKind::Inside);
+        painter.galley(badge_rect.min + Vec2::new(8.0, 4.0), galley, badge_fg);
+    }
 
-    if !legend_items.is_empty() {
+    if !legend_items.is_empty() && (legend_items.len() > 1 || main_rect.width() > 430.0) {
         let row_h = 16.0_f32;
         let max_rows = legend_items.len().min(8);
         let leg_w = 155.0_f32;

@@ -150,6 +150,7 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
     ui.label("RockMag Studio \u{2014} ARM Curve tab shortcuts:");
     ui.separator();
     for (key, desc) in &[
+        ("Ctrl+Shift+Space", "Toggle fullscreen for the acquisition plot under the pointer"),
         ("Ctrl+O", "Open .jr6 / .txt \u{2026}"),
         ("Ctrl+R", "Reload current file"),
         ("Ctrl+E", "Export CSV \u{2026}"),

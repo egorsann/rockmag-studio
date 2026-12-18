@@ -9,11 +9,23 @@ Unified pure-Rust desktop suite (`eframe` / `egui`) combining four rock-magnetic
 
 > Built with respect for [AGICO](https://www.agico.com/) instruments and reference software (Anisoft 6, Remasoft 3.0, CurEval 8).
 
+## Comparing ARM acquisition tests
+
+In **ARM → Acquisition test**, choose **New acquisition project**. Enter a prefix such as `ER26PB` or a full specimen ID such as `ER26PB002`. Choose the common data folder. The scanner checks all its subfolders for matching JR6 files and reads each subspecimen’s treatment tags in recording order.
+
+Review each proposed stage before saving. Repeated `ARM180` tags suggest a DC sweep at a fixed AC field. The DC bias values are inferred from the M3Ore 8- or 11-step preset when the count matches. Check that preset against the lab protocol. Varying ARM tags indicate AC acquisition and AD/AF tags indicate demagnetisation. Expand a run to split at a step, join adjacent runs or change their stage. When several versions match, choose a filename marker such as `_corrected` or select individual runs.
+
+**Save & compare** writes `ER26PB_ARM_rockmag_dependancy.json` alongside the data. The links are relative to that folder. Each range counts records for one subspecimen from a zero-based start to an exclusive end. The review screen displays one-based step numbers. The project records links and choices. Interactive fit and field edits last for the current session. Export a CSV to keep analysis results.
+
+Select a subspecimen to see all three curves. Use **Q** and **E** to move through the filtered list. Select a phase to expand it and **All three** to return. Click a point or **Step data & fit** to inspect the values. Choose **Manage / rescan** when new measurements arrive. Other ARM pages with a subspecimen sidebar also offer **All specimens** for browsing across the current folder.
+
+AMS specimen and setup files now end in `_rockmag_dependancy.json`. RockMag recognises the old names on access and renames them in place when possible. Existing new files take precedence. Source measurements stay in their original locations.
+
 ## Downloads & Installation
 
 Prebuilt single-file executables for Linux (`rockmag-studio-linux-x64`) and Windows (`rockmag-studio-windows-x64.exe`, with SHA-256 checksums) are published on the [Releases](https://github.com/egorsann/rockmag-studio/releases/latest) page.
 
-RockMag Studio includes a built-in update checker under **Settings → Check for updates now** (and at startup if enabled).
+Starting with v0.1.10, RockMag Studio downloads newer stable GitHub releases at startup, verifies SHA-256 and installs the matching x64 executable in the background. Restart when convenient to use it. The installation folder must be writable. Disable this under **Settings → Install updates automatically at startup**. **Check for updates now** still lets you review an update before installing. Earlier versions need one manual update to enable this behaviour.
 
 ## Building from Source
 

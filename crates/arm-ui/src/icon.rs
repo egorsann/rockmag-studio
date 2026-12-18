@@ -147,6 +147,7 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
     ui.label("RockMag Studio \u{2014} ARM tab shortcuts:");
     ui.separator();
     for (key, desc) in &[
+        ("Ctrl+Shift+Space", "Toggle fullscreen for the acquisition plot under the pointer"),
         ("Ctrl+O", "Open \u{2026}"),
         ("Ctrl+B", "Browser page"),
         ("Ctrl+G", "Group view"),
