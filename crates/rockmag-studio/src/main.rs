@@ -3,6 +3,7 @@
 mod crash;
 mod icon;
 mod prefs;
+mod tab_shortcut;
 mod update;
 
 use ams_ui::AmsApp;
@@ -439,7 +440,12 @@ impl RockMagStudio {
             }
         }
 
-        // Ctrl+1..3 sheet switching shortcuts; held back while a text field has the keyboard so typing never jumps tabs
+        if let Some(reverse) = tab_shortcut::consume(&ctx) {
+            let index = StudioTab::ALL.iter().position(|tab| *tab == self.prefs.active_tab).unwrap_or(0);
+            let next = if reverse { (index + StudioTab::ALL.len() - 1) % StudioTab::ALL.len() } else { (index + 1) % StudioTab::ALL.len() };
+            self.switch_tab(&ctx, StudioTab::ALL[next]);
+        }
+        // Ctrl+1..3 are held back while a widget has keyboard focus.
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
                 self.switch_tab(&ctx, StudioTab::Ams);
@@ -732,6 +738,7 @@ impl RockMagStudio {
                     ui.label(format!("Repository: github.com/{}", update::REPO));
                     ui.separator();
                     ui.label("Modules (Ctrl+1..3):");
+                    ui.label("Cycle modules: Ctrl+Tab / Ctrl+Shift+Tab");
                     for (idx, tab) in StudioTab::ALL.iter().enumerate() {
                         ui.label(format!("  {} — {} (Ctrl+{})", tab.label(), tab.subtitle(), idx + 1));
                     }
@@ -1743,6 +1750,23 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_tab_cycles_main_modules() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_tab_cycle"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        let mut time = 0.0;
+        for (shift, expected) in [(false, StudioTab::Arm), (false, StudioTab::Tx), (false, StudioTab::Ams), (true, StudioTab::Tx), (true, StudioTab::Arm), (true, StudioTab::Ams)] {
+            time += 0.1;
+            let mods = if shift { egui::Modifiers::CTRL | egui::Modifiers::SHIFT } else { egui::Modifiers::CTRL };
+            let events = vec![egui::Event::ModifiersChanged(mods), egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: mods }];
+            frame_events(&mut app, &ctx, time, events);
+            assert_eq!(app.prefs.active_tab, expected);
+        }
+    }
+
+    #[test]
     fn ctrl_shortcuts_switch_tabs_and_respect_keyboard_focus() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
@@ -1794,6 +1818,11 @@ mod tests {
         // Give a text input focus first, then send Ctrl+2: it must NOT switch tabs while editing text.
         step(&mut app, &ctx, vec![], true);
         step(&mut app, &ctx, vec![key_event(egui::Key::Num2)], true);
+        assert_eq!(app.prefs.active_tab, StudioTab::Ams);
+        let mods = egui::Modifiers::CTRL;
+        step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(mods), egui::Event::Key {
+            key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: mods,
+        }], true);
         assert_eq!(app.prefs.active_tab, StudioTab::Ams);
     }
 

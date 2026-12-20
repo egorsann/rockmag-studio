@@ -6,6 +6,7 @@ pub mod selftest;
 pub mod shot;
 
 mod aniso_ui;
+mod aniso_project;
 mod collection;
 pub mod fdialog;
 mod group;

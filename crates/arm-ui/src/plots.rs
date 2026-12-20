@@ -108,13 +108,17 @@ pub fn label_box(p: &Painter, bounds: Rect, at: Pos2, text: String, pal: &Pal) {
 }
 
 pub fn marker(p: &Painter, c: Pos2, r: f32, m: Marker, col: Color32, filled: bool, bg: Color32, sel: bool) {
+    marker_with_outline(p, c, r, m, col, filled, bg, sel, if sel { Color32::from_rgb(255, 140, 0) } else { col }, if sel { 2.6 } else { 1.3 });
+}
+
+pub fn marker_with_outline(p: &Painter, c: Pos2, r: f32, m: Marker, col: Color32, filled: bool, bg: Color32, sel: bool, outline: Color32, outline_width: f32) {
     // a selected marker is filled bright yellow with a wider orange border (the AMS Studio scheme)
-    let (r, st_w, fill) = if sel {
-        (r * 1.35, 2.6, Color32::from_rgb(255, 235, 0))
+    let (r, fill) = if sel {
+        (r * 1.35, Color32::from_rgb(255, 235, 0))
     } else {
-        (r, 1.3, if filled { col } else { bg })
+        (r, if filled { col } else { bg })
     };
-    let st = Stroke::new(st_w, if sel { Color32::from_rgb(255, 140, 0) } else { col });
+    let st = Stroke::new(outline_width, outline);
     match m {
         Marker::Circle => {
             p.circle(c, r, fill, st);

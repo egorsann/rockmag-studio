@@ -27,6 +27,10 @@ pub struct AmsSet {
 
 #[derive(Default)]
 pub struct Aniso {
+    pub project: crate::aniso_project::Workspace,
+    show_detail_overlay: bool,
+    show_table_overlay: bool,
+    plot_axes: Option<[[usize; 2]; 3]>,
     pub files: Vec<PathBuf>,
     pub tensors: Vec<RemTensor>,
     /// Unfiltered full-scheme tensors as loaded (used to toggle A-mode `U7..U18` without re-reading disk).
@@ -73,6 +77,25 @@ fn fname(p: &std::path::Path) -> String {
 }
 
 impl Aniso {
+    pub fn sync_project(&mut self, prefs: &Prefs) {
+        if !self.project.enabled { return; }
+        let core = self.project.core.clone();
+        let links = self.project.project.as_ref().map(|p| p.links.iter().filter(|l| l.core == core).cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let files: Vec<_> = links.iter().filter(|l| l.kind != crate::aniso_project::Kind::Ams).map(|l| l.path.clone()).collect();
+        if core != self.project.synced_core || self.files != files {
+            self.load(files, prefs);
+            self.msg = None;
+            self.ams_sets.clear(); self.file_ams.fill(None); self.notes.clear();
+            if let Some(ams) = links.iter().find(|l| l.kind == crate::aniso_project::Kind::Ams) { self.load_ams(ams.path.clone()); }
+            self.project.synced_core = core;
+        }
+        self.follow_names = self.project.visible_names();
+        self.follow_sel = self.follow_names.iter().position(|n| *n == self.project.cube).unwrap_or(0);
+        if !self.tensors.get(self.cur).is_some_and(|t| Self::canon_name(&t.name).eq_ignore_ascii_case(&self.project.cube)) {
+            if let Some(i) = self.tensor_of_name(&self.project.cube) { self.cur = i; }
+        }
+        self.follow_meas.clear();
+    }
     pub fn open_dialog(&mut self, prefs: &mut Prefs) {
         let mut dlg = crate::fdialog::FileDialog::new().set_title("Open remanence anisotropy data (JR6)").add_filter("JR6 file(s) (*.jr6)", &["jr6", "JR6"]).add_filter("All files", &["*"]);
         if let Some(d) = prefs.open_dir.clone() {
@@ -376,7 +399,7 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         // The open buttons fill this bar only while nothing is loaded; once a file is open the File menu at
         // the top carries Open ... (user decision 2026-12-17). Open AMS stays as long as one of the notes
         // asks for it, because re-pairing the AMS of an open JR6 lives nowhere else.
-        if a.files.is_empty() {
+        if a.files.is_empty() && !a.project.enabled {
             ui.label("Open the JR6 file of the AIRM / AARM measurement, then the .ams file of the same specimens.");
             ui.horizontal(|ui| {
                 if ui.button("Open JR6 ...").clicked() {
@@ -397,9 +420,9 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         ui.separator();
         // The list follows the specimen bar: the cubes of the file it points at. With no file selected it
         // falls back to the loaded tensors (the old behaviour).
-        let following = !a.follow_names.is_empty();
+        let following = a.project.enabled || !a.follow_names.is_empty();
         let rows_n = if following { a.follow_names.len() } else { a.tensors.len() };
-        ui.label(RichText::new(format!("Specimens (n={rows_n})")).strong());
+        ui.label(RichText::new(format!("Subspecimens (n={rows_n})")).strong());
         let base: Vec<String> = (0..rows_n)
             .map(|i| if following { a.follow_names[i].clone() } else { a.label(i).to_string() })
             .collect();
@@ -420,8 +443,9 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
                     Some(t) => (format!(" (n={})", a.tensors[t].n_positions), "", "No AMS record with this name"),
                     None => (String::new(), "", "No remanence tensor for this cube"),
                 };
-                let label = RichText::new(format!("{:<wn$}{tail}{mark}", base[i])).monospace();
-                let sel = if following { i == a.follow_sel } else { i == a.cur };
+                let project_flags = a.project.project.as_ref().filter(|_| a.project.enabled).and_then(|p| p.cubes.get(&a.project.core)).and_then(|c| c.get(&base[i])).map(|c| format!("{}{}{}", if a.project.show[0] && c.aarm.is_some() { " AARM" } else { "" }, if a.project.show[1] && c.airm.is_some() { " AIRM" } else { "" }, if a.project.show[2] && c.ams.is_some() { " AMS" } else { "" }));
+                let label = if let Some(flags) = project_flags { RichText::new(format!("{}{flags}", base[i])).monospace() } else { RichText::new(format!("{:<wn$}{tail}{mark}", base[i])).monospace() };
+                let sel = if a.project.enabled { a.project.selected_cubes.contains(&(a.project.core.clone(), base[i].clone())) } else if following { i == a.follow_sel } else { i == a.cur };
                 let resp = ui.add(egui::Button::selectable(sel, label).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).on_hover_text(tip);
                 if sel && a.scroll_cur {
                     resp.scroll_to_me(None);
@@ -433,7 +457,9 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             }
         });
         if let Some((i, ti)) = pick {
-            if following {
+            if a.project.enabled {
+                if let Some(name) = base.get(i) { a.project.select_cube(name, ui.input(|input| input.modifiers)); }
+            } else if following {
                 a.follow_sel = i;
                 a.picked_ext = Some(i);
             }
@@ -442,19 +468,36 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             }
         }
     });
-    // Put the table across the bottom before the right detail panel so all 13 columns have room.
-    egui::Panel::bottom("an_table").resizable(true).default_size(165.0).min_size(90.0).show(ui, |ui| table(a, ui));
-    egui::Panel::right("an_detail").resizable(true).default_size(330.0).min_size(260.0).show(ui, |ui| detail(a, ui, pal));
+    let ctx = ui.ctx().clone();
+    if a.show_detail_overlay {
+        let mut open = a.show_detail_overlay;
+        egui::Window::new("Specimen details").id(egui::Id::unique("an_detail_overlay")).open(&mut open).resizable(true).default_width(430.0).show(&ctx, |ui| detail(a, ui, pal));
+        a.show_detail_overlay = open;
+    }
+    if a.show_table_overlay {
+        let mut open = a.show_table_overlay;
+        egui::Window::new("Anisotropy table").id(egui::Id::unique("an_table_overlay")).open(&mut open).resizable(true).default_size(Vec2::new(900.0, 300.0)).show(&ctx, |ui| table(a, ui));
+        a.show_table_overlay = open;
+    }
     let mut out = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(4.0).fill(ui.visuals().panel_fill)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.menu_button("Tables", |ui| {
+                ui.checkbox(&mut a.show_detail_overlay, "Specimen details");
+                ui.checkbox(&mut a.show_table_overlay, "Anisotropy table");
+            });
             ui.radio_value(&mut a.geo, false, "Specimen");
-            let has_geo = (0..a.tensors.len()).any(|i| a.ams_of(i).and_then(|s| s.georot).is_some() || a.orient.get(i).copied().flatten().map_or(false, |o| o.available(Coord::Geo)));
+            let project_geo = a.project.project.as_ref().filter(|_| a.project.enabled).and_then(|p| p.cubes.get(&a.project.core)).is_some_and(|cubes| cubes.values().any(|c| c.ams.as_ref().and_then(|s| s.georot).is_some() || c.aarm_orient.or(c.airm_orient).is_some_and(|o| o.available(Coord::Geo))));
+            let has_geo = project_geo || (0..a.tensors.len()).any(|i| a.ams_of(i).and_then(|s| s.georot).is_some() || a.orient.get(i).copied().flatten().map_or(false, |o| o.available(Coord::Geo)));
             ui.add_enabled_ui(has_geo, |ui| ui.radio_value(&mut a.geo, true, "Geographic"));
             info_icon(ui, "Geographic axes use the drill-core / Owens reorientation from the paired AMS _geo file when present, else the orientation in the JR6 lines. Both the remanence and the AMS axes are rotated together.");
             ui.separator();
-            ui.checkbox(&mut a.all, "All specimens");
-            ui.checkbox(&mut a.hide_ams, "Hide AMS");
+            if !a.project.enabled { ui.checkbox(&mut a.all, "All specimens"); }
+            if a.project.enabled {
+                for (i, label) in ["AARM", "AIRM", "AMS"].iter().enumerate() {
+                    if ui.selectable_label(a.project.show[i], *label).clicked() { a.project.show[i] = !a.project.show[i]; }
+                }
+            } else { ui.checkbox(&mut a.hide_ams, "Hide AMS"); }
             ui.separator();
             phase_buttons(a, ui, prefs);
             ui.separator();
@@ -468,8 +511,16 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             }
         });
         let rect = ui.available_rect_before_wrap();
-        out = Some(rect);
-        net(a, ui, rect, prefs, pal, zoom);
+        if a.project.enabled && rect.width() > 440.0 && rect.height() > 280.0 {
+            let gap = 5.0;
+            let mid = rect.center();
+            let nets = Rect::from_min_max(rect.min, egui::pos2(mid.x - gap, mid.y - gap));
+            let panels = [Rect::from_min_max(egui::pos2(mid.x + gap, rect.top()), egui::pos2(rect.right(), mid.y-gap)), Rect::from_min_max(egui::pos2(rect.left(),mid.y+gap), egui::pos2(mid.x-gap,rect.bottom())), Rect::from_min_max(egui::pos2(mid.x+gap,mid.y+gap),rect.max)];
+            out = Some(nets); net(a, ui, nets, prefs, pal, zoom);
+            for (index, rect) in panels.into_iter().enumerate() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("an_plot", index)), |ui| project_scatter(a, ui, rect, index, pal));
+            }
+        } else { out = Some(rect); net(a, ui, rect, prefs, pal, zoom); }
     });
     out
 }
@@ -543,7 +594,7 @@ pub(crate) fn draw_net_headless(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Pref
 
 fn net(a: &mut Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &mut plots::NetView) {
     let hits = draw_net_inner(a, ui, rect, prefs, pal, zoom, true);
-    if a.tensors.is_empty() {
+    if a.tensors.is_empty() && !a.project.enabled {
         return;
     }
     let p = ui.painter_at(rect);
@@ -589,7 +640,12 @@ fn net(a: &mut Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &
             }
         }
     }
-    if mods.alt {
+    if mods.alt && a.project.enabled {
+        if let Some(pointer) = hover {
+            let project_net = plots::net_in_rect(net_rect, prefs.proj, zoom);
+            if let Some((pos, label)) = project_hover(a, &project_net, pointer) { plots::label_box(&p, rect, pos, label, pal); }
+        }
+    } else if mods.alt {
         if let Some(nearest) = crate::app::nearest_hit(&hits, hover) {
             let text = match nearest.1 {
                 4 => format!("{}  K{} AMS ({})", a.label(nearest.2), nearest.3 + 1, if a.out_phase { "out-of-phase" } else { "in-phase" }),
@@ -613,6 +669,9 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
     net.frame(&p, pal, if a.geo { ["N", "E", "S", "W"] } else { ["+X", "+Y", "-X", "-Y"] });
     plots::text_bold(&p, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, if a.geo { "GEO" } else { "SPEC" }, 12.5, pal.fg);
     plots::text(&p, rect.left_top() + Vec2::new(10.0, 28.0), Align2::LEFT_TOP, format!("{}, lower hemisphere", prefs.proj.label()), 11.5, pal.weak);
+    if a.project.enabled {
+        return draw_project_net(a, &p, &net, rect, pal);
+    }
     // legend
     let mut y = rect.top() + 12.0;
     for k in 0..3 {
@@ -694,7 +753,152 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
     hits
 }
 
+const ARM_PARAMETERS: [&str; 20] = ["Mean tensor M (A/m)", "P", "Pj", "T", "L", "F", "Misfit (%)", "Positions (n)", "K1 remanence (A/m)", "K2 remanence (A/m)", "K3 remanence (A/m)", "K1 / mean", "K2 / mean", "K3 / mean", "K1 declination (°)", "K1 inclination (°)", "K2 declination (°)", "K2 inclination (°)", "K3 declination (°)", "K3 inclination (°)"];
+fn arm_parameter_label(index: usize) -> String { ARM_PARAMETERS[index % ARM_PARAMETERS.len()].to_string() }
+fn arm_parameter(cube: &crate::aniso_project::Cube, index: usize, kind: usize, geo: bool, a_mode: bool, out_phase: bool) -> Option<f64> {
+    let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
+    let t = raw.map(|r| if a_mode { r.a_mode_tensor().unwrap_or_else(|| r.clone()) } else { r.clone() });
+    let ams = if kind == 2 { let s = cube.ams.as_ref()?; if out_phase && !s.has_out_phase() { return None; } Some(s.axes_of(out_phase)) } else { None };
+    let k = if let Some(ref t) = t { t.k } else { ams.as_ref()?.0 };
+    let axes = if let Some(ref t) = t { t.vecs } else { ams.as_ref()?.1 };
+    let mean = (k[0] + k[1] + k[2]) / 3.0;
+    let param = index % ARM_PARAMETERS.len();
+    let value = match param {
+        0 => t.as_ref()?.mean, 1 => k[0]/k[2], 2 => aniso::pj(k), 3 => aniso::shape_t(k), 4 => k[0]/k[1], 5 => k[1]/k[2], 6 => 100.0*t.as_ref()?.misfit, 7 => t.as_ref()?.n_positions as f64,
+        8..=10 => t.as_ref()?.k[param - 8], 11..=13 => k[param - 11] / mean,
+        _ => {
+            let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
+            let rotation = if geo { cube.ams.as_ref().and_then(|s| s.georot).or_else(|| orient.and_then(|o| o.matrix(Coord::Geo)))? } else { I3 };
+            let (d, i) = to_di(lower(mat_vec(&rotation, axes[(param - 14) / 2])));
+            if param % 2 == 0 { d } else { i }
+        }
+    };
+    value.is_finite().then_some(value)
+}
+fn project_plot_points(a: &Aniso, axes: [usize; 2]) -> Vec<(String, String, f64, f64, bool, usize)> {
+    let Some(project) = &a.project.project else { return Vec::new(); };
+    let mut points = Vec::new();
+    for kind in [2,1,0] { if !a.project.show[kind] { continue; }
+        for (core,cubes) in &project.cubes { if !a.project.selected_cores.contains(core) { continue; } for (name,cube) in cubes {
+            let selected = a.project.selected_cubes.contains(&(core.clone(),name.clone()));
+            if let (Some(x),Some(y)) = (arm_parameter(cube,axes[0],kind,a.geo,a.a_mode,a.out_phase),arm_parameter(cube,axes[1],kind,a.geo,a.a_mode,a.out_phase)) { points.push((core.clone(),name.clone(),x,y,selected,kind)); }
+        } }
+    }
+    points
+}
+fn project_scatter(a: &mut Aniso, ui: &mut Ui, rect: Rect, panel: usize, pal: &Pal) {
+    let mut axes = a.plot_axes.unwrap_or([[0,2], [2,3], [1,5]])[panel];
+    let colors = [Color32::from_rgb(160,55,40), Color32::from_rgb(80,155,230), Color32::from_rgb(180,110,210)];
+    ui.horizontal_wrapped(|ui| { for (axis, label) in [(0,"X"),(1,"Y")] {
+        egui::ComboBox::from_id_salt(("aniso_axis",panel,axis)).width(38.0).selected_text(label).show_ui(ui, |ui| {
+            for n in 0..ARM_PARAMETERS.len() { ui.selectable_value(&mut axes[axis], n, arm_parameter_label(n)); }
+        });
+    }
+        for (kind, label) in ["AARM", "AIRM", "AMS"].into_iter().enumerate() { if a.project.show[kind] { ui.colored_label(colors[kind], label); } }
+    });
+    a.plot_axes.get_or_insert([[0,2], [2,3], [1,5]])[panel] = axes;
+    let plot = Rect::from_min_max(egui::pos2(rect.left()+74.0, ui.cursor().top()+22.0), egui::pos2(rect.right()-16.0, rect.bottom()-45.0));
+    if plot.width() < 20.0 || plot.height() < 20.0 { return; }
+    let points = project_plot_points(a, axes);
+    let painter = ui.painter(); painter.rect_filled(plot, 0.0, pal.bg);
+    painter.rect_stroke(plot, 0.0, Stroke::new(1.0,pal.grid), egui::StrokeKind::Inside);
+    painter.text(egui::pos2(plot.center().x,rect.bottom()-3.0),Align2::CENTER_BOTTOM,arm_parameter_label(axes[0]),egui::FontId::proportional(12.0),pal.fg);
+    painter.text(egui::pos2(rect.left()+2.0,plot.top()-2.0),Align2::LEFT_BOTTOM,format!("Y: {}",arm_parameter_label(axes[1])),egui::FontId::proportional(12.0),pal.fg);
+    if points.is_empty() { painter.text(plot.center(),Align2::CENTER_CENTER,"No data for these parameters and visible types",egui::FontId::proportional(12.0),pal.weak); return; }
+    let range = |v: Vec<f64>| { let min=v.iter().copied().fold(f64::INFINITY,f64::min); let max=v.iter().copied().fold(f64::NEG_INFINITY,f64::max); let pad=if max>min { (max-min)*0.08 } else { max.abs().max(1e-12)*0.05 }; (min-pad,max+pad) };
+    let (xmin,xmax)=range(points.iter().map(|p|p.2).collect()); let (ymin,ymax)=range(points.iter().map(|p|p.3).collect());
+    let resp = ui.interact(plot,ui.scope_id().with(("scatter",panel)),egui::Sense::click());
+    let mut closest: Option<(f32,String,String,f64,f64,usize)> = None;
+    for (core,name,x,y,selected,kind) in points {
+        let q=egui::pos2(plot.left()+plot.width()*((x-xmin)/(xmax-xmin)) as f32,plot.bottom()-plot.height()*((y-ymin)/(ymax-ymin)) as f32);
+        painter.circle_filled(q,if selected { 4.5 } else { 3.0 },if selected { SEL_YELLOW } else { colors[kind] });
+        if let Some(pointer)=resp.hover_pos() { let d=pointer.distance(q); if d<12.0 && closest.as_ref().is_none_or(|c| d<=c.0) { closest=Some((d,core,name,x,y,kind)); } }
+    }
+    for (pos,text,align) in [(plot.left_bottom(),format!("{xmin:.3e}"),Align2::LEFT_TOP),(plot.right_bottom(),format!("{xmax:.3e}"),Align2::RIGHT_TOP),(plot.left_bottom(),format!("{ymin:.3e}"),Align2::RIGHT_BOTTOM),(plot.left_top(),format!("{ymax:.3e}"),Align2::RIGHT_TOP)] { painter.text(pos,align,text,egui::FontId::proportional(10.0),pal.weak); }
+    if let Some((_,core,name,x,y,kind)) = closest { let clicked=resp.clicked(); resp.on_hover_text(format!("{core} / {name} · {}\n{}: {x:.4}\n{}: {y:.4}",["AARM","AIRM","AMS"][kind],arm_parameter_label(axes[0]),arm_parameter_label(axes[1]))); if clicked { let mods=ui.input(|i|i.modifiers); a.project.core=core; a.project.select_cube(&name,mods); } }
+}
+
+fn project_hover(a: &Aniso, net: &plots::Net, pointer: egui::Pos2) -> Option<(egui::Pos2, String)> {
+    let project = a.project.project.as_ref()?;
+    let mut best: Option<(f32, egui::Pos2, String)> = None;
+    for kind in [2, 1, 0] {
+        if !a.project.show[kind] { continue; }
+        for (core, cubes) in &project.cubes {
+            if !a.project.selected_cores.contains(core) { continue; }
+            for (name, cube) in cubes {
+                let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
+                let tensor = raw.map(|t| if a.a_mode { t.a_mode_tensor().unwrap_or_else(|| t.clone()) } else { t.clone() });
+                let axes = if kind == 2 { cube.ams.as_ref().and_then(|s| if a.out_phase && !s.has_out_phase() { None } else { Some(s.axes_of(a.out_phase).1) }) } else { tensor.as_ref().map(|t| t.vecs) };
+                let Some(axes) = axes else { continue; };
+                let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
+                let rotation = if a.geo { let Some(m) = cube.ams.as_ref().and_then(|s| s.georot).or_else(|| orient.and_then(|o| o.matrix(Coord::Geo))) else { continue; }; m } else { I3 };
+                for (axis, vector) in axes.iter().enumerate() {
+                    let (pos, _) = net.pos(lower(mat_vec(&rotation, *vector)));
+                    let distance = pos.distance(pointer);
+                    if distance <= 12.0 && best.as_ref().is_none_or(|x| distance <= x.0) {
+                        best = Some((distance, pos, format!("{core} / {name}   {} K{}", ["AARM", "AIRM", "AMS"][kind], axis + 1)));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p, label)| (p, label))
+}
+
+fn draw_project_net(a: &Aniso, painter: &egui::Painter, net: &plots::Net, rect: Rect, pal: &Pal) -> Vec<(egui::Pos2, u8, usize, usize)> {
+    let mut hits = Vec::new();
+    let Some(project) = &a.project.project else { return hits; };
+    let mut missing_geo = 0usize;
+    let shades = [
+        [Color32::from_rgb(160, 20, 20), Color32::from_rgb(15, 105, 35), Color32::from_rgb(20, 55, 160)],
+        [Color32::from_rgb(215, 45, 45), Color32::from_rgb(35, 165, 65), Color32::from_rgb(40, 105, 220)],
+        [Color32::from_rgb(255, 120, 120), Color32::from_rgb(115, 235, 140), Color32::from_rgb(120, 180, 255)],
+    ];
+    let outlines = [Color32::WHITE, Color32::BLACK, Color32::BLACK];
+    let outline_widths = [0.9, 2.0, 1.3];
+    let legend = rect.right_top() + Vec2::new(-150.0, 12.0);
+    for (row, kind) in [2, 1, 0].into_iter().enumerate() {
+        let y = legend.y + row as f32 * 17.0;
+        plots::text(painter, egui::pos2(legend.x, y), Align2::LEFT_CENTER, ["AARM", "AIRM", "AMS"][kind], 11.0, pal.fg);
+        for k in 0..3 { plots::marker_with_outline(painter, egui::pos2(legend.x + 66.0 + k as f32 * 22.0, y), 4.0, K_MARK[k], shades[kind][k], true, pal.bg, false, outlines[kind], outline_widths[kind]); }
+    }
+    plots::text(painter, egui::pos2(legend.x + 60.0, legend.y + 51.0), Align2::LEFT_CENTER, "K1   K2   K3", 10.0, pal.weak);
+    for kind in [2, 1, 0] {
+    for (core, cubes) in &project.cubes {
+    for (name, cube) in cubes {
+        let selected = a.project.selected_cubes.contains(&(core.clone(), name.clone()));
+        if !a.project.selected_cores.contains(core) { continue; }
+        let ams_rotation = cube.ams.as_ref().and_then(|s| s.georot);
+            if !a.project.show[kind] { continue; }
+            let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
+            let tensor = raw.map(|t| if a.a_mode { t.a_mode_tensor().unwrap_or_else(|| t.clone()) } else { t.clone() });
+            let axes = if kind == 2 { cube.ams.as_ref().and_then(|s| if a.out_phase && !s.has_out_phase() { None } else { Some(s.axes_of(a.out_phase).1) }) } else { tensor.as_ref().map(|t| t.vecs) };
+            let Some(axes) = axes else { continue; };
+            let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
+            let rotation = if a.geo {
+                let Some(rotation) = ams_rotation.or_else(|| orient.and_then(|o| o.matrix(Coord::Geo))) else { missing_geo += 1; continue; };
+                rotation
+            } else { I3 };
+            let source_kind = if kind == 0 { crate::aniso_project::Kind::Aarm } else { crate::aniso_project::Kind::Airm };
+            let tensor_index = project.links.iter().find(|l| l.core == *core && l.kind == source_kind).and_then(|l| a.files.iter().position(|f| *f == l.path)).and_then(|fi| a.tensors.iter().enumerate().find(|(i,t)| a.src.get(*i) == Some(&fi) && Aniso::canon_name(&t.name).eq_ignore_ascii_case(name)).map(|(i,_)| i));
+            for k in 0..3 {
+                let (q, _) = net.pos(lower(mat_vec(&rotation, axes[k])));
+                let r = [4.0, 5.5, 7.0][kind] + if selected { 1.0 } else { 0.0 };
+                plots::marker_with_outline(painter, q, r, K_MARK[k], shades[kind][k], true, pal.bg, selected || tensor_index.is_some_and(|i| a.picked.contains(&i)), outlines[kind], outline_widths[kind]);
+                if let Some(i) = tensor_index { hits.push((q, if kind == 2 { 4 } else { 1 }, i, k)); }
+            }
+        }
+    }
+    }
+    if missing_geo > 0 { plots::text(painter, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No geographic orientation for n={missing_geo} datasets; those markers are hidden"), 11.5, pal.weak); }
+    hits
+}
+
 fn detail(a: &Aniso, ui: &mut Ui, pal: &Pal) {
+    if a.project.enabled && a.tensor_of_name(&a.project.cube).is_none() {
+        ui.label(format!("{}: no fitted remanence tensor", a.project.cube));
+        return;
+    }
     let Some(t) = a.tensors.get(a.cur) else {
         ui.label(RichText::new("No specimen.").weak());
         return;
@@ -824,12 +1028,95 @@ fn table(a: &mut Aniso, ui: &mut Ui) {
     });
     if let Some(i) = pick {
         a.cur = i;
+        if a.project.enabled {
+            if let Some(t) = a.tensors.get(i) { let name = Aniso::canon_name(&t.name).to_uppercase(); a.project.select_cube(&name, ui.input(|input| input.modifiers)); }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_marker_buttons_filter_selected_and_all_specimens() {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!("arm-project-marker-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        arm_core::demo::write_all(&dir).unwrap();
+        let source = dir.join("demo_AIRM.jr6");
+        let links = vec![Link { core: "CORE001".into(), kind: Kind::Aarm, path: source.clone() }, Link { core: "CORE001".into(), kind: Kind::Airm, path: source }, Link { core: "CORE001".into(), kind: Kind::Ams, path: dir.join("demo_AMS.ams") }];
+        let project = Project::load(dir.join("project.json"), links, [12,0,12,90]).unwrap();
+        let name = project.cubes["CORE001"].iter().find(|(_, c)| c.aarm.is_some() && c.airm.is_some() && c.ams.is_some()).unwrap().0.clone();
+        let mut a = Aniso::default(); a.project.activate(project); a.project.cube = name; a.sync_project(&Prefs::default());
+        let ctx = egui::Context::default();
+        let mut count = 0;
+        let mut run = |a: &Aniso| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), Vec2::splat(600.));
+                let net = plots::net_in_rect(rect, Prefs::default().proj, &plots::NetView::default());
+                count = draw_project_net(a, ui.painter(), &net, rect, &Pal::new(true)).len();
+            }); out.textures_delta.clear(); count
+        };
+        let all = run(&a); assert!(all > 9);
+        a.project.selected_cubes.clear(); assert_eq!(run(&a), all);
+        let all_points = project_plot_points(&a, [2, 3]);
+        assert!(all_points.iter().any(|p| p.5 == 0) && all_points.iter().any(|p| p.5 == 1) && all_points.iter().any(|p| p.5 == 2));
+        assert!(all_points.iter().all(|p| !p.4));
+        a.project.show = [true, false, false]; let aarm = run(&a); assert!(aarm >= 3);
+        assert!(project_plot_points(&a, [2, 3]).iter().all(|p| p.5 == 0));
+        a.project.show = [false, true, false]; let airm = run(&a); assert!(airm >= 3);
+        a.project.show = [false, false, true]; let ams = run(&a); assert!(ams >= 3);
+        assert_eq!(all, aarm + airm + ams);
+        a.project.show = [false, false, false]; assert_eq!(run(&a), 0);
+    }
+
+    #[test]
+    fn project_core_change_keeps_each_cores_files_separate() {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!("arm-project-core-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        arm_core::demo::write_all(&dir).unwrap();
+        let first = dir.join("one.jr6"); let second = dir.join("two.jr6");
+        std::fs::copy(dir.join("demo_AIRM.jr6"), &first).unwrap(); std::fs::copy(&first, &second).unwrap();
+        let links = vec![Link { core: "ONE".into(), kind: Kind::Aarm, path: first.clone() }, Link { core: "TWO".into(), kind: Kind::Airm, path: second.clone() }];
+        let project = Project::load(dir.join("project.json"), links, [12,0,12,90]).unwrap();
+        let mut a = Aniso::default(); a.project.activate(project); let prefs = Prefs::default();
+        a.sync_project(&prefs); assert_eq!(a.files, vec![first]);
+        a.project.core = "TWO".into(); a.sync_project(&prefs); assert_eq!(a.files, vec![second]);
+        assert_eq!(a.project.synced_core, "TWO");
+    }
+    #[test]
+    fn project_hover_finds_ams_only_cubes_even_if_not_selected() {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!("arm-hover-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        arm_core::demo::write_all(&dir).unwrap();
+        let links = vec![Link { core: "CORE".into(), kind: Kind::Ams, path: dir.join("demo_AMS.ams") }];
+        let mut project = Project::load(dir.join("p.json"), links, [12,0,12,90]).unwrap();
+        let (name, cube) = project.cubes["CORE"].iter().find(|(_,c)| c.ams.is_some()).unwrap();
+        let name = name.clone(); let axis = cube.ams.as_ref().unwrap().axes().1[0];
+        project.cubes.get_mut("CORE").unwrap().retain(|n, _| *n == name);
+        let mut a = Aniso::default(); a.project.activate(project); a.project.selected_cubes.clear();
+        a.project.show = [false, false, true];
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(600.0));
+        let net = plots::net_in_rect(rect, Prefs::default().proj, &plots::NetView::default());
+        let (point, _) = net.pos(lower(axis));
+        let (_, label) = project_hover(&a, &net, point).expect("AMS-only cube must be hoverable");
+        assert!(label.contains(&name) && label.contains("AMS"));
+    }
+
+    #[test]
+    fn plot_parameters_follow_the_chosen_remanence_source() {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!("arm-project-params-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        arm_core::demo::write_all(&dir).unwrap();
+        let source = dir.join("demo_AIRM.jr6");
+        let links = vec![Link { core: "ONE".into(), kind: Kind::Aarm, path: source.clone() }, Link { core: "ONE".into(), kind: Kind::Airm, path: source }];
+        let mut project = Project::load(dir.join("p.json"), links, [12,0,12,90]).unwrap();
+        let cube = project.cubes.get_mut("ONE").unwrap().values_mut().find(|c| c.aarm.is_some() && c.airm.is_some()).unwrap();
+        cube.aarm.as_mut().unwrap().k[0] *= 2.0;
+        assert_ne!(arm_parameter(cube, 8, 0, false, false, false), arm_parameter(cube, 8, 1, false, false, false));
+        assert!(arm_parameter(cube, 17, 0, false, false, false).is_some());
+        assert!(arm_parameter(cube, 0, 2, false, false, false).is_none());
+    }
 
     #[test]
     fn a_mode_toggle_switches_between_p15_and_a12() {

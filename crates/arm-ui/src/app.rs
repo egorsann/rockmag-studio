@@ -679,6 +679,18 @@ impl App {
             app.tab = t;
             app.coord = c;
         }
+        if app.prefs.aniso_project.is_none() && !app.prefs.aniso_project_discovery_done {
+            if let Some(path) = app.prefs.browser_dir.as_deref().and_then(crate::aniso_project::discover_project) {
+                app.prefs.aniso_project = Some(path);
+                app.prefs.aniso_project_discovery_done = true;
+            }
+        }
+        if let Some(path) = app.prefs.aniso_project.clone() {
+            match crate::aniso_project::Project::read(&path, app.prefs.sym.default_params) {
+                Ok(p) => { app.aniso.project.activate(p); let prefs = app.prefs.clone(); app.aniso.sync_project(&prefs); }
+                Err(e) => app.aniso.project.message = format!("Could not reopen project: {e}"),
+            }
+        }
         app.prefs_saved = app.prefs.clone();
         app
     }
@@ -1851,7 +1863,12 @@ impl App {
                 .default_size(self.prefs.browser_w.clamp(150.0, 480.0))
                 .min_size(150.0)
                 .max_size(480.0)
-                .show(ui, |ui| crate::trees::collection_tree(self, ui));
+                .show(ui, |ui| {
+                    if self.mode == Mode::Aniso {
+                        self.aniso.project.sidebar(ui, self.prefs.sym.default_params);
+                        if !self.aniso.project.enabled { ui.separator(); crate::trees::collection_tree(self, ui); }
+                    } else { crate::trees::collection_tree(self, ui); }
+                });
             let w = r.response.rect.width().round();
             if (w - self.prefs.browser_w).abs() > 1.0 {
                 self.prefs.browser_w = w;
@@ -1950,6 +1967,13 @@ impl App {
             }
             Mode::Aniso => {
                 let pal = self.pal();
+                if self.aniso.project.enabled {
+                    self.prefs.aniso_project = self.aniso.project.project.as_ref().map(|p| p.path.clone());
+                    self.prefs.aniso_project_discovery_done = true;
+                    let prefs = self.prefs.clone(); self.aniso.sync_project(&prefs);
+                } else {
+                    if self.prefs.aniso_project.is_some() { self.prefs.aniso_project_discovery_done = true; }
+                    self.prefs.aniso_project = None;
                 // the Specimens list follows whatever file the specimen bar points at (user decision 2026-12-17)
                 self.aniso.follow_names = self.pv_specs.iter().map(|s| s.header.name.clone()).collect();
                 if !self.pv_specs.is_empty() {
@@ -1960,13 +1984,18 @@ impl App {
                     .get(self.aniso.follow_sel)
                     .map(|sp| sp.records.iter().map(|r| r.dir).collect())
                     .unwrap_or_default();
+                }
                 let r = crate::aniso_ui::page(&mut self.aniso, ui, &mut self.prefs, &pal, &mut self.aniso_zoom);
                 if let Some(k) = self.aniso.picked_ext.take() {
+                    if self.aniso.project.enabled {
+                        if let Some(name) = self.aniso.follow_names.get(k) { self.aniso.project.cube = name.clone(); }
+                    } else {
                     // a row click mirrors into the cube selection exactly like a sub-specimen tree click
                     if k < self.pv_specs.len() {
                         self.sel_cubes.clear();
                         self.sel_cubes.push(k);
                         self.set_cur_cube(k);
+                    }
                     }
                 }
                 self.shot_rect = r;
