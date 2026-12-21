@@ -34,6 +34,8 @@ pub struct Prefs {
     pub page: Option<String>,
     /// fat red outline around the Out-of-phase AMS button while the out-of-phase AMS is shown
     pub oop_highlight: bool,
+    /// Show the Group statistics tab in the ARM tab strip (hidden by default).
+    pub show_group_tab: bool,
     pub update_check: bool,
 }
 
@@ -62,6 +64,7 @@ impl Default for Prefs {
             aniso_project_discovery_done: false,
             page: None,
             oop_highlight: true,
+            show_group_tab: false,
             update_check: true,
         }
     }
@@ -70,6 +73,11 @@ impl Default for Prefs {
 pub fn config_dir() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(x).join("arm-studio");
+    }
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join(format!("arm_studio_unit_cfg_{}", std::process::id()))
+            .join("arm-studio");
     }
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
@@ -124,6 +132,7 @@ impl Prefs {
                 "group_dir" => p.group_dir = pb(),
                 "browser_open" => p.browser_open = b(),
                 "oop_highlight" => p.oop_highlight = b(),
+                "show_group_tab" => p.show_group_tab = b(),
                 "update_check" => p.update_check = b(),
                 "browser_w" => p.browser_w = f().unwrap_or(230.0) as f32,
                 "tree2_w" => p.tree2_w = f().unwrap_or(200.0) as f32,
@@ -156,7 +165,7 @@ impl Prefs {
         t += &format!("default_op={} {} {} {}\n", s.default_params[0], s.default_params[1], s.default_params[2], s.default_params[3]);
         t += &format!("site_lat={}\nsite_lon={}\nshow_tips={}\ndark={}\n", self.site_lat, self.site_lon, b(self.show_tips), b(self.dark));
         t += &format!("browser_dir={}\nopen_dir={}\nout_dir={}\ngroup_dir={}\n", ps(&self.browser_dir), ps(&self.open_dir), ps(&self.out_dir), ps(&self.group_dir));
-        t += &format!("browser_open={}\nbrowser_w={}\ntree2_w={}\ntree2_open={}\noop_highlight={}\nupdate_check={}\n", b(self.browser_open), self.browser_w, self.tree2_w, b(self.tree2_open), b(self.oop_highlight), b(self.update_check));
+        t += &format!("browser_open={}\nbrowser_w={}\ntree2_w={}\ntree2_open={}\noop_highlight={}\nshow_group_tab={}\nupdate_check={}\n", b(self.browser_open), self.browser_w, self.tree2_w, b(self.tree2_open), b(self.oop_highlight), b(self.show_group_tab), b(self.update_check));
         if let Some(w) = self.win {
             t += &format!("win={} {}\n", w[0], w[1]);
         }

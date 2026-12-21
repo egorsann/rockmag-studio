@@ -45,6 +45,11 @@ pub fn config_dir() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(x).join("arm-curve-studio");
     }
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join(format!("arm_curve_unit_cfg_{}", std::process::id()))
+            .join("arm-curve-studio");
+    }
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
             return PathBuf::from(a).join("arm-curve-studio");

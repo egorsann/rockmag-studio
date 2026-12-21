@@ -63,7 +63,10 @@ pub fn step(app: &mut App, ctx: &egui::Context) {
         "file" => app.select_file(arg.parse().unwrap_or(0)),
         "mode" => {
             app.mode = match arg {
-                "preview" => Mode::Preview,
+                "preview" => {
+                    app.tab = Tab::Overview;
+                    Mode::Browser
+                }
                 "group" => Mode::Group,
                 "aniso" => Mode::Aniso,
                 _ => Mode::Browser,

@@ -15,7 +15,16 @@ use std::sync::Arc;
 use tx_ui::TxApp;
 use update::{State as UpdateState, Updater};
 
+fn is_aniso_project_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_anisotropy_rockmag_dependancy.json"))
+}
+
 fn tab_from_path(path: &std::path::Path) -> StudioTab {
+    if is_aniso_project_file(path) {
+        return StudioTab::Ams;
+    }
     if path.is_dir() {
         let has_ext = |exts: &[&str]| {
             std::fs::read_dir(path)
@@ -53,6 +62,9 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
 /// The tab a single dropped file belongs to when its extension names one unambiguously. Folders are not routed from
 /// here: the tabs in front know more about what a folder may hold (a GIS project, an empty folder, ...).
 fn route_for_file(path: &std::path::Path) -> Option<StudioTab> {
+    if is_aniso_project_file(path) {
+        return Some(StudioTab::Ams);
+    }
     if arm_curve_core::project::project_filename(path) {
         return Some(StudioTab::Arm);
     }
@@ -118,7 +130,7 @@ fn parse_startup_args(args: &[String]) -> StartupArgs {
 
 struct RockMagStudio {
     prefs: Prefs,
-    ams: Option<AmsApp>,
+    ams: Option<Arc<std::sync::Mutex<AmsApp>>>,
     arm: Option<ArmApp>,
     tx: Option<TxApp>,
     updater: Updater,
@@ -221,16 +233,14 @@ impl RockMagStudio {
         match tab {
             StudioTab::Ams => {
                 if self.ams.is_none() {
-                    let app = AmsApp::new_embedded(ctx, self.startup_for(StudioTab::Ams));
-                    self.ams = Some(app);
+                    let mut app = AmsApp::new_embedded(ctx, self.startup_for(StudioTab::Ams));
                     if let Some(th) = self.prefs.theme {
-                        if let Some(a) = self.ams.as_mut() {
-                            a.set_global_theme(ctx, th.is_dark());
-                        }
+                        app.set_global_theme(ctx, th.is_dark());
                     }
+                    self.ams = Some(Arc::new(std::sync::Mutex::new(app)));
                 }
                 if let Some(a) = &self.ams {
-                    a.apply_tab_style(ctx);
+                    a.lock().unwrap_or_else(|e| e.into_inner()).apply_tab_style(ctx);
                 }
             }
             StudioTab::Arm => {
@@ -243,6 +253,10 @@ impl RockMagStudio {
                             a.set_global_theme(ctx, th.is_dark());
                         }
                     }
+                }
+                if let (Some(ams), Some(arm)) = (&self.ams, self.arm.as_mut()) {
+                    let shared = ams.lock().unwrap_or_else(|e| e.into_inner()).aniso_project_path();
+                    arm.set_shared_aniso_project(shared);
                 }
                 if let Some(a) = &self.arm {
                     a.apply_tab_style(ctx);
@@ -316,8 +330,8 @@ impl RockMagStudio {
             }
             match target {
                 StudioTab::Ams => {
-                    if let Some(a) = self.ams.as_mut() {
-                        a.open_dropped(ctx, p.clone());
+                    if let Some(a) = &self.ams {
+                        a.lock().unwrap_or_else(|e| e.into_inner()).open_dropped(ctx, p.clone());
                     }
                 }
                 StudioTab::Arm => {
@@ -348,8 +362,8 @@ impl RockMagStudio {
 impl eframe::App for RockMagStudio {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if !self.ams_render_init {
-            if let Some(ref mut a) = self.ams {
-                a.set_render_info(frame);
+            if let Some(ref a) = self.ams {
+                a.lock().unwrap_or_else(|e| e.into_inner()).set_render_info(frame);
                 self.ams_render_init = true;
             }
         }
@@ -358,8 +372,8 @@ impl eframe::App for RockMagStudio {
 
     fn on_exit(&mut self) {
         self.prefs.save();
-        if let Some(ref mut a) = self.ams {
-            a.save_on_exit();
+        if let Some(ref a) = self.ams {
+            a.lock().unwrap_or_else(|e| e.into_inner()).save_on_exit();
         }
         if let Some(ref mut a) = self.arm {
             a.save_on_exit();
@@ -380,8 +394,8 @@ impl RockMagStudio {
     fn apply_global_theme(&mut self, ctx: &egui::Context, dark: bool) {
         self.prefs.theme = Some(if dark { GlobalTheme::Dark } else { GlobalTheme::Light });
         self.prefs.save();
-        if let Some(a) = self.ams.as_mut() {
-            a.set_global_theme(ctx, dark);
+        if let Some(a) = &self.ams {
+            a.lock().unwrap_or_else(|e| e.into_inner()).set_global_theme(ctx, dark);
         }
         if let Some(r) = self.arm.as_mut() {
             r.set_global_theme(ctx, dark);
@@ -402,7 +416,7 @@ impl RockMagStudio {
         self.frames += 1;
         if self.frames == 2 {
             if let Some(w) = std::env::var("ROCKMAG_QA_WINDOW").ok().filter(|w| !w.is_empty()) {
-                if let Some(a) = self.ams.as_mut() { a.qa_open(&w); }
+                if let Some(a) = &self.ams { a.lock().unwrap_or_else(|e| e.into_inner()).qa_open(&w); }
             }
         }
 
@@ -626,14 +640,14 @@ impl RockMagStudio {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.prefs.active_tab {
                 StudioTab::Ams => {
-                    if let Some(ref mut a) = self.ams {
+                    if let Some(a) = self.ams.clone() {
                         if !self.ams_render_init {
                             if let Some(f) = frame {
-                                a.set_render_info(f);
+                                a.lock().unwrap_or_else(|e| e.into_inner()).set_render_info(f);
                                 self.ams_render_init = true;
                             }
                         }
-                        a.ui_tab(ui);
+                        AmsApp::ui_tab_shared(&a, ui);
                     }
                 }
                 StudioTab::Arm => {
@@ -749,8 +763,8 @@ impl RockMagStudio {
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
             // every tab that keeps edits in memory until they are saved is asked about, not just AMS
             let mut tabs: Vec<String> = vec![];
-            if self.ams.as_ref().is_some_and(|a| a.has_unsaved()) {
-                tabs.push("AMS".to_string());
+            if self.ams.as_ref().is_some_and(|a| a.lock().unwrap_or_else(|e| e.into_inner()).has_unsaved()) {
+                tabs.push("Anisotropy".to_string());
             }
             if self.arm.as_ref().is_some_and(|a| a.has_unsaved()) {
                 tabs.push("ARM".to_string());
@@ -1916,6 +1930,33 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(m, _)| m.contains("notes.pdf")),
             "expected drop notice naming the unsupported file"
+        );
+    }
+
+    #[test]
+    fn anisotropy_project_routes_to_ams_and_arm_omits_anisotropy_subtab() {
+        let p = std::path::Path::new("data/ER26PB_anisotropy_rockmag_dependancy.json");
+        assert_eq!(tab_from_path(p), StudioTab::Ams);
+        assert_eq!(route_for_file(p), Some(StudioTab::Ams));
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ROCKMAG_STUDIO_NO_UPDATE_CHECK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &tmp_dir("cfg_arm_no_aniso"));
+        let ctx = egui::Context::default();
+        let mut app = RockMagStudio::build(&ctx, Vec::new(), None, None, None);
+        app.switch_tab(&ctx, StudioTab::Arm);
+        let mut clock = 0.1f64;
+        let frame = frame_events(&mut app, &ctx, { clock += 0.05; clock }, vec![]);
+        assert!(!find_text_rects(&frame, "Anisotropy").is_empty(), "major tab bar must show Anisotropy");
+        assert!(!find_text_rects(&frame, "Set plots").is_empty(), "ARM must show Set plots");
+        assert!(!find_text_rects(&frame, "Acquisition test").is_empty(), "ARM must show Acquisition test");
+        assert!(
+            arm_ui::app::MODE_TABS.iter().all(|(_, l)| *l != "Anisotropy"),
+            "ARM MODE_TABS must omit Anisotropy after merge"
+        );
+        assert!(
+            find_text_rects(&frame, "Anisotropy").iter().all(|r| r.min.y < 36.0),
+            "ARM sub-tab strip must omit Anisotropy after merge"
         );
     }
 }

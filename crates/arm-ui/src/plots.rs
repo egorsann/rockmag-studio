@@ -634,7 +634,17 @@ pub fn log_decades(vals: &[f64]) -> (f64, f64) {
 
 /// The rounded card frame of a plot pane, the look of the AMS Studio panes: fill plus a soft stroke.
 pub fn card_painter(p: &Painter, rect: Rect, pal: &Pal) {
-    p.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.grid), egui::StrokeKind::Inside);
+    let fill = if pal.dark {
+        Color32::from_rgb(0x11, 0x13, 0x17)
+    } else {
+        Color32::WHITE
+    };
+    let border = if pal.dark {
+        Color32::from_rgb(0x26, 0x2a, 0x31)
+    } else {
+        pal.grid
+    };
+    p.rect(rect, 8.0, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 }
 
 pub struct Series<'a> {

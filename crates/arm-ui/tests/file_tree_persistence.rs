@@ -136,25 +136,53 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
     ctx.begin_pass(RawInput::default());
     let mut app = App::new_embedded(&ctx, vec![]);
 
-    // 1. Open root folder -> nested .jr6 files are scanned & visible in left tree.
+    // 1. Open root folder -> nested .jr6 files are grouped by specimen ID in Specimens view (default) and indented in Folders view.
     app.set_browser_dir(root.clone());
     let out_folder = render_once(&ctx, &mut app);
     let mut texts = Vec::new();
     collect_texts(&out_folder.shapes, &mut texts);
     assert!(
-        texts.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
-        "left Files header missing in ARM"
+        texts.iter().any(|(t, r)| t.starts_with("Specimens (n=") && r.max.x < 350.0),
+        "left Specimens header missing in ARM"
     );
     assert!(
         texts.iter().any(|(t, r)| t == "Open Folder..." && r.max.x < 350.0),
         "Open Folder button missing in ARM tree"
     );
-    let dir_rect = texts
+    let group_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("sample") && t.contains("(n=2)") && r.max.x < 350.0)
+        .expect("specimen group header rendered")
+        .1;
+    let grouped_file_rect = texts
+        .iter()
+        .find(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0)
+        .expect("nested demag .jr6 rendered inside specimen group")
+        .1;
+    assert!(
+        grouped_file_rect.min.x > group_rect.min.x + 8.0,
+        "child file must be left-indented strictly inside specimen group: group={group_rect:?}, file={grouped_file_rect:?}"
+    );
+    assert!(
+        texts.iter().any(|(t, r)| t.contains("sample_airm.jr6") && r.max.x < 350.0),
+        "nested airm .jr6 should be auto-expanded and shown when folder is opened"
+    );
+
+    // Toggle to Folders view and verify directory nesting.
+    app.br_group_by_specimen = false;
+    let out_dirs = render_once(&ctx, &mut app);
+    let mut dir_texts = Vec::new();
+    collect_texts(&out_dirs.shapes, &mut dir_texts);
+    assert!(
+        dir_texts.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
+        "left Files header missing in ARM Folders view"
+    );
+    let dir_rect = dir_texts
         .iter()
         .find(|(t, r)| t.contains("demag_sub") && r.max.x < 350.0)
         .expect("demag_sub folder rendered")
         .1;
-    let file_rect = texts
+    let file_rect = dir_texts
         .iter()
         .find(|(t, r)| t.contains("sample_demag.jr6") && r.max.x < 350.0)
         .expect("nested demag .jr6 rendered")
@@ -163,10 +191,7 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         file_rect.min.x > dir_rect.min.x + 8.0,
         "child file must be left-indented strictly inside parent folder: dir={dir_rect:?}, file={file_rect:?}"
     );
-    assert!(
-        texts.iter().any(|(t, r)| t.contains("sample_airm.jr6") && r.max.x < 350.0),
-        "nested airm .jr6 should be auto-expanded and shown when folder is opened"
-    );
+    app.br_group_by_specimen = true;
 
     // 2. Open demag .jr6 via open_preview -> keeps ancestor root folder & persists last file across restart.
     app.open_preview(vec![demag_jr6.clone()]);
@@ -194,24 +219,31 @@ B28       NRM      0.20  0.00  0.00  -3   0   0   0  90   0   0   0  90\n";
         "reloaded file must appear in left filetree"
     );
 
-    // 3. Select anisotropy .jr6 -> tree stays visible in Mode::Aniso, no modal for stray B28, & persists across restart.
+    // 3. Select anisotropy .jr6 -> MUST stay on current tab (Set plots) while loading raw specimens
+    // and updating anisotropy tensors in the background.
     app_reloaded.select_file_path(aniso_jr6.clone());
-    assert_eq!(app_reloaded.mode, Mode::Aniso);
+    assert_eq!(
+        app_reloaded.mode,
+        Mode::Browser,
+        "selecting an anisotropy .jr6 in the sidebar must NOT auto-switch away from Set plots"
+    );
     assert!(
         !app_reloaded.pv_specs.is_empty(),
-        "the sub-specimen tree's source must follow an anisotropy selection too"
+        "Set plots must load all raw specimens of the selected .jr6 file"
     );
     assert!(
         app_reloaded.aniso.msg.is_none(),
         "skipped stray non-anisotropy specimen must NOT pop up a blocking modal: {:?}",
         app_reloaded.aniso.msg
     );
+    // User switches to the Anisotropy tab manually -> tree stays visible and tensors are ready.
+    app_reloaded.mode = Mode::Aniso;
     let out_aniso = render_once(&ctx2, &mut app_reloaded);
     let mut texts_aniso = Vec::new();
     collect_texts(&out_aniso.shapes, &mut texts_aniso);
     assert!(
-        texts_aniso.iter().any(|(t, r)| t == "Files" && r.max.x < 350.0),
-        "leftmost Files tree must stay visible on Mode::Aniso page"
+        texts_aniso.iter().any(|(t, r)| t.starts_with("Specimens (n=") && r.max.x < 350.0),
+        "leftmost Specimens tree must stay visible on Mode::Aniso page"
     );
     assert!(
         !texts_aniso.iter().any(|(t, _)| t == "Sub-specimens"),

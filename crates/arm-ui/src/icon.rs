@@ -147,16 +147,26 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
     ui.label("RockMag Studio \u{2014} ARM tab shortcuts:");
     ui.separator();
     for (key, desc) in &[
-        ("Ctrl+Shift+Space", "Toggle fullscreen for the acquisition plot under the pointer"),
+        ("Ctrl+Shift+Space", "Maximize / restore pane under pointer (Aniso & Acquisition)"),
         ("Ctrl+O", "Open \u{2026}"),
-        ("Ctrl+B", "Browser page"),
+        ("Ctrl+B", "Toggle sidebar (Aniso) / Browser page"),
+        ("Ctrl+R", "Reload project / file (Aniso)"),
         ("Ctrl+G", "Group view"),
         ("Ctrl+N", "New geological file"),
         ("Ctrl+I", "Convert specimen file(s)"),
+        ("Ctrl+C / Ctrl+F", "Copy graphics / Save graphics \u{2026} (Aniso)"),
         ("Ctrl+E", "Export graphics \u{2026} (PNG)"),
-        ("Q / E", "Previous / next specimen"),
-        ("Shift+Q / Shift+E", "Back / forward ten specimens"),
-        ("W", "Toggle out-of-phase AMS (aniso page)"),
+        ("Ctrl+A", "Select all visible subspecimens (Aniso)"),
+        ("Shift+Ins", "Invert selection (Aniso)"),
+        ("Ctrl+Shift+F12", "Clear selection (Aniso)"),
+        ("Q / E / \u{2191} / \u{2193}", "Previous / next subspecimen"),
+        ("Shift+Q / Shift+E", "Previous / next core (Aniso project) or \u{b1}10 specimens"),
+        ("F1 / F2", "Specimen details / Anisotropy table (Aniso)"),
+        ("F3 / F4 / W", "In-phase / out-of-phase AMS (Aniso)"),
+        ("F5 / F6", "Specimen / Geographic coordinates (Aniso)"),
+        ("1 / 2 / 3 (hold + drag)", "Filter drag-select to AARM / AIRM / AMS (Aniso project)"),
+        ("Ctrl / Alt / Shift (drag)", "Stereonet drag-select K1 / K2 / K3 only"),
+        ("Esc", "Close overlays \u{2192} clear selection \u{2192} reset zooms"),
         ("Ctrl+S", "Save group as \u{2026} (group view)"),
     ] {
         ui.horizontal(|ui| {
@@ -165,7 +175,7 @@ pub fn shortcut_rows(ui: &mut egui::Ui) {
         });
     }
     ui.separator();
-                    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 TX");
+    ui.label("Switch tabs: Ctrl+1 AMS, Ctrl+2 ARM, Ctrl+3 TX");
 }
 
 pub fn info_icon_texture(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {

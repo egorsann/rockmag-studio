@@ -52,10 +52,24 @@ pub fn axis_mask(m: Modifiers) -> [bool; 3] {
     }
 }
 
-/// Rubber-band state for a drag on `resp`: (rect while dragging, rect when released).
-pub(crate) fn band(ui: &mut Ui, resp: &Response, key: &str) -> (Option<Rect>, Option<Rect>) {
+/// Rubber-band state for a left- or right-button drag on `resp`: (rect while dragging, rect when released).
+/// Middle-button drag is reserved for panning and never starts, draws, or finishes a selection band.
+pub fn band(ui: &mut Ui, resp: &Response, key: &str) -> (Option<Rect>, Option<Rect>) {
     let id = resp.id.with(key);
-    if resp.drag_started() {
+    if resp.drag_started_by(egui::PointerButton::Middle)
+        || resp.dragged_by(egui::PointerButton::Middle)
+        || (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.middle_down()))
+    {
+        ui.memory_mut(|m| m.data.remove::<Pos2>(id));
+        return (None, None);
+    }
+    let sel_started = resp.drag_started_by(egui::PointerButton::Primary)
+        || resp.drag_started_by(egui::PointerButton::Secondary);
+    let sel_dragged = resp.dragged_by(egui::PointerButton::Primary)
+        || resp.dragged_by(egui::PointerButton::Secondary);
+    let sel_stopped = resp.drag_stopped_by(egui::PointerButton::Primary)
+        || resp.drag_stopped_by(egui::PointerButton::Secondary);
+    if sel_started {
         // where the button went down (the pointer has already moved on by the time a drag is detected)
         if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
             ui.memory_mut(|m| m.data.insert_temp(id, p));
@@ -64,8 +78,8 @@ pub(crate) fn band(ui: &mut Ui, resp: &Response, key: &str) -> (Option<Rect>, Op
     let start: Option<Pos2> = ui.memory(|m| m.data.get_temp(id));
     let cur = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
     let rect = |a: Pos2, b: Pos2| Rect::from_two_pos(a, b);
-    let live = if resp.dragged() { start.zip(cur).map(|(a, b)| rect(a, b)) } else { None };
-    let done = if resp.drag_stopped() {
+    let live = if sel_dragged { start.zip(cur).map(|(a, b)| rect(a, b)) } else { None };
+    let done = if sel_stopped {
         let r = start.zip(cur).map(|(a, b)| rect(a, b)).filter(|r| r.width() > 3.0 || r.height() > 3.0);
         ui.memory_mut(|m| m.data.remove::<Pos2>(id));
         r
@@ -75,7 +89,7 @@ pub(crate) fn band(ui: &mut Ui, resp: &Response, key: &str) -> (Option<Rect>, Op
     (live, done)
 }
 
-pub(crate) fn paint_band(ui: &Ui, clip: Rect, r: Rect, th: &Theme) {
+pub fn paint_band(ui: &Ui, clip: Rect, r: Rect, th: &Theme) {
     let pa = ui.painter_at(clip);
     pa.rect_filled(r, 0.0, th.accent.gamma_multiply(0.18));
     pa.rect_stroke(r, 0.0, Stroke::new(1.2, th.accent), egui::StrokeKind::Inside);
@@ -240,7 +254,7 @@ impl Theme {
     }
     /// Thin outline around markers.
     pub fn edge(&self) -> Color32 {
-        if self.dark { Color32::from_rgb(14, 16, 20) } else { Color32::from_gray(30) }
+        Color32::from_rgb(10, 10, 12)
     }
     /// Colour-coded markers are a little softer on the dark background.
     pub fn soft(&self, c: Color32) -> Color32 {
@@ -338,7 +352,7 @@ impl ZoomView {
     pub const MAX: f64 = 60.0;
 
     pub fn is_zoomed(&self) -> bool {
-        self.x.0 > 1e-9 || self.x.1 < 1.0 - 1e-9 || self.y.0 > 1e-9 || self.y.1 < 1.0 - 1e-9
+        self.x.0.abs() > 1e-9 || (self.x.1 - 1.0).abs() > 1e-9 || self.y.0.abs() > 1e-9 || (self.y.1 - 1.0).abs() > 1e-9
     }
 
     pub fn reset(&mut self) {
@@ -348,13 +362,16 @@ impl ZoomView {
     fn zoom_axis(a: (f64, f64), u: f64, factor: f64) -> (f64, f64) {
         let w = a.1 - a.0;
         let nw = (w / factor).clamp(1.0 / Self::MAX, 1.0);
-        let na = (a.0 + u * w - u * nw).clamp_safe(0.0, 1.0 - nw);
+        if factor < 1.0 && nw >= 1.0 - 1e-9 {
+            return (0.0, 1.0);
+        }
+        let na = (a.0 + u * w - u * nw).clamp_safe(-0.85, 1.85 - nw);
         (na, na + nw)
     }
 
     fn pan_axis(a: (f64, f64), d: f64) -> (f64, f64) {
         let w = a.1 - a.0;
-        let na = (a.0 + d * w).clamp_safe(0.0, 1.0 - w);
+        let na = (a.0 + d * w).clamp_safe(-0.85, 1.85 - w);
         (na, na + w)
     }
 
@@ -377,34 +394,92 @@ impl ZoomView {
     }
 }
 
-/// Ctrl + scroll (or a pinch) zooms about the pointer, scroll and middle-drag pan a zoomed plot.
-fn handle_zoom(ui: &Ui, resp: &Response, plot: Rect, view: &mut ZoomView) {
+/// Zoom factor for a pinch gesture or `Ctrl`/`Cmd` + scroll wheel event.
+/// Returns `None` for plain scroll (without `Ctrl`/`Cmd`), so plain wheel never zooms.
+pub fn ctrl_scroll_zoom_factor(ui: &Ui) -> Option<f32> {
+    ui.input(|i| {
+        let zd = i.zoom_delta();
+        if (zd - 1.0).abs() > 1e-4 {
+            return Some(zd.powf(0.7));
+        }
+        if i.modifiers.ctrl || i.modifiers.command {
+            let mut raw_y = 0.0f32;
+            for ev in &i.raw.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = ev {
+                    if modifiers.ctrl || modifiers.command || i.modifiers.ctrl || i.modifiers.command {
+                        let scale = match unit {
+                            egui::MouseWheelUnit::Point => 1.0,
+                            egui::MouseWheelUnit::Line => 40.0,
+                            egui::MouseWheelUnit::Page => 200.0,
+                        };
+                        raw_y += delta.y * scale;
+                    }
+                }
+            }
+            let sy = if raw_y.abs() > 1e-4 {
+                raw_y
+            } else {
+                i.smooth_scroll_delta.y
+            };
+            if sy.abs() > 1e-4 {
+                return Some((sy * 0.004).exp().clamp(0.5, 2.0));
+            }
+        }
+        None
+    })
+}
+
+/// Format the corner indicator text for a zoomed or panned [`ZoomView`].
+pub fn zoom_view_badge(view: &ZoomView) -> String {
+    let z = 1.0 / (view.x.1 - view.x.0).min(view.y.1 - view.y.0);
+    if z > 1.01 {
+        format!("zoom \u{d7}{z:.1}   Esc resets")
+    } else {
+        "panned   Esc resets".to_string()
+    }
+}
+
+/// Ctrl + scroll (or a pinch) zooms about the pointer, scroll pans when zoomed, middle-drag pans at any zoom level.
+pub fn handle_zoom(ui: &Ui, resp: &Response, plot: Rect, view: &mut ZoomView) {
     let mods = ui.input(|i| i.modifiers);
-    if resp.hovered() {
-        if let Some(h) = resp.hover_pos() {
-            let (zd, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-            if (zd - 1.0).abs() > 1e-4 {
-                let u = ((h.x - plot.min.x) / plot.width()).clamp(0.0, 1.0) as f64;
-                let v = ((plot.max.y - h.y) / plot.height()).clamp(0.0, 1.0) as f64;
-                view.zoom_about(u, v, (zd as f64).powf(0.7));
+    let hovered = resp.hovered() || ui.rect_contains_pointer(resp.rect);
+    if hovered {
+        let hover_pos = resp
+            .hover_pos()
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+            .filter(|p| resp.rect.contains(*p));
+        if let Some(h) = hover_pos {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            if let Some(factor) = ctrl_scroll_zoom_factor(ui) {
+                let u = ((h.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                let v = ((plot.max.y - h.y) / plot.height().max(1.0)).clamp(0.0, 1.0) as f64;
+                view.zoom_about(u, v, factor as f64);
             } else if view.is_zoomed() && scroll != Vec2::ZERO && !(mods.ctrl || mods.command) {
-                view.pan(-(scroll.x / plot.width()) as f64, (scroll.y / plot.height()) as f64);
+                view.pan(-(scroll.x / plot.width().max(1.0)) as f64, (scroll.y / plot.height().max(1.0)) as f64);
             }
         }
     }
-    if resp.dragged_by(egui::PointerButton::Middle) {
-        let d = resp.drag_delta();
-        view.pan(-(d.x / plot.width()) as f64, (d.y / plot.height()) as f64);
+    let mid_pan = resp.dragged_by(egui::PointerButton::Middle)
+        || (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.middle_down()));
+    if mid_pan {
+        let d = if resp.dragged_by(egui::PointerButton::Middle) {
+            resp.drag_delta()
+        } else {
+            ui.input(|i| i.pointer.delta())
+        };
+        if d != Vec2::ZERO {
+            view.pan(-(d.x / plot.width().max(1.0)) as f64, (d.y / plot.height().max(1.0)) as f64);
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 }
 
 /// A small label box next to a marker (Alt + hover), kept inside `bounds`.
-pub(crate) fn label_box(pa: &egui::Painter, bounds: Rect, at: Pos2, text: String, th: &Theme) {
+pub fn label_box(pa: &egui::Painter, bounds: Rect, at: Pos2, text: String, th: &Theme) {
     label_box_r(pa, bounds, at, 7.5, text, th);
 }
 
-pub(crate) fn label_box_r(pa: &egui::Painter, bounds: Rect, at: Pos2, ring_radius: f32, text: String, th: &Theme) {
+pub fn label_box_r(pa: &egui::Painter, bounds: Rect, at: Pos2, ring_radius: f32, text: String, th: &Theme) {
     let galley = pa.layout_no_wrap(text, FontId::proportional(12.5), th.ink());
     let size = galley.size() + Vec2::new(12.0, 6.0);
     let mut pos = at + Vec2::new(11.0, -size.y - 6.0);
@@ -416,14 +491,18 @@ pub(crate) fn label_box_r(pa: &egui::Painter, bounds: Rect, at: Pos2, ring_radiu
     pa.circle_stroke(at, ring_radius, Stroke::new(1.6, th.accent));
 }
 
-struct Frame2D {
-    plot: Rect,
+pub struct Frame2D {
+    pub plot: Rect,
     x: (f64, f64),
     y: (f64, f64),
 }
 
 impl Frame2D {
-    fn to_screen(&self, x: f64, y: f64) -> Pos2 {
+    pub fn new(plot: Rect, x: (f64, f64), y: (f64, f64)) -> Self {
+        Self { plot, x, y }
+    }
+
+    pub fn to_screen(&self, x: f64, y: f64) -> Pos2 {
         Pos2::new(
             self.plot.min.x + ((x - self.x.0) / (self.x.1 - self.x.0)) as f32 * self.plot.width(),
             self.plot.max.y - ((y - self.y.0) / (self.y.1 - self.y.0)) as f32 * self.plot.height(),
@@ -433,6 +512,14 @@ impl Frame2D {
 
 fn log_ticks(pa: &egui::Painter, lo: f64, hi: f64, mut draw: impl FnMut(f64, bool, Option<String>)) {
     let span = hi - lo;
+    // Near-unity anisotropy ratios often span less than one labelled log interval.
+    if span < 0.6 {
+        let (ticks, digits) = nice_ticks(10f64.powf(lo), 10f64.powf(hi), 4);
+        for value in ticks.into_iter().filter(|v| *v > 0.0) {
+            draw(value.log10(), true, Some(format!("{value:.digits$}")));
+        }
+        return;
+    }
     for k in (lo.floor() as i32)..=(hi.ceil() as i32) {
         for m in 1..=9 {
             let v = k as f64 + (m as f64).log10();
@@ -450,7 +537,7 @@ fn log_ticks(pa: &egui::Painter, lo: f64, hi: f64, mut draw: impl FnMut(f64, boo
     let _ = pa;
 }
 
-fn draw_axes(ui: &Ui, outer: Rect, x: (f64, f64), y: (f64, f64), xlabel: &str, ylabel: &str, th: &Theme, xlog: bool, ylog: bool) -> Frame2D {
+pub fn draw_axes(ui: &Ui, outer: Rect, x: (f64, f64), y: (f64, f64), xlabel: &str, ylabel: &str, th: &Theme, xlog: bool, ylog: bool) -> Frame2D {
     draw_axes_ex(ui, outer, x, y, xlabel, ylabel, th, xlog, ylog, false)
 }
 
@@ -505,13 +592,16 @@ fn draw_axes_ex(ui: &Ui, outer: Rect, x: (f64, f64), y: (f64, f64), xlabel: &str
     f
 }
 
+const SEL_RING_DARK: Color32 = Color32::from_rgb(255, 235, 40);
+const SEL_RING_LIGHT: Color32 = Color32::from_rgb(233, 142, 0);
+
 fn marker(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, selected: bool) {
-    marker_ex(pa, c, shape, size, fill, outline, 0.8, selected, false)
+    marker_ex(pa, c, shape, size, fill, outline, 0.8, selected, false, false)
 }
 
 /// [`marker`] with the width of the outline given.
 fn marker_w(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, width: f32, selected: bool) {
-    marker_ex(pa, c, shape, size, fill, outline, width, selected, false)
+    marker_ex(pa, c, shape, size, fill, outline, width, selected, false, false)
 }
 
 fn dashed_outline(th: &Theme) -> Color32 {
@@ -519,12 +609,17 @@ fn dashed_outline(th: &Theme) -> Color32 {
 }
 
 /// [`marker_w`] with an optional dashed outline (used when a marker fails an F or sub-F test).
-fn marker_ex(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, width: f32, selected: bool, dashed: bool) {
-    // a selected marker is filled bright yellow, with a wider orange border
-    let w = if selected { 2.6 } else if dashed { width.max(1.15) } else { width };
-    let st = Stroke::new(w, if selected { Color32::from_rgb(255, 140, 0) } else { outline });
-    let fill = if selected { Color32::from_rgb(255, 235, 0) } else { fill };
-    let s = if selected { size * 1.35 } else { size };
+/// Selected markers preserve their fill and outline and are encircled by a yellow/amber ring,
+/// matching the ARM Anisotropy stereonets.
+fn marker_ex(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, width: f32, selected: bool, dashed: bool, dark: bool) {
+    let w = if dashed { width.max(1.15) } else { width };
+    let st = Stroke::new(w, outline);
+    let s = if selected { size + 1.0 } else { size };
+    if selected {
+        let ring_col = if dark { SEL_RING_DARK } else { SEL_RING_LIGHT };
+        let ring_r = (s * 1.25).max(s + 2.7);
+        pa.circle_stroke(c, ring_r, Stroke::new(1.9, ring_col));
+    }
     let (dash, gap) = (2.6 * (s / 5.0).clamp(0.75, 1.5), 2.0 * (s / 5.0).clamp(0.75, 1.5));
     match shape {
         0 => {
@@ -857,6 +952,12 @@ pub fn plane_circle(dip_dir: f64, dip: f64) -> Vec<(f64, f64)> {
 }
 
 pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Theme, label: &str, view: &mut NetView) -> PlotOut {
+    stereonet_ex(ui, rect, pts, opts, th, label, view, true).0
+}
+
+/// [`stereonet`] that optionally yields click/hover/rubber-band ownership to the caller
+/// (while keeping zoom and middle-drag pan on the single underlying `Response`).
+pub fn stereonet_ex(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Theme, label: &str, view: &mut NetView, interactive: bool) -> (PlotOut, Response) {
     let resp = ui.interact(rect, ui.scope_id().with("stereo"), Sense::click_and_drag());
     let mods = ui.input(|i| i.modifiers);
     // keys 1 / 2 / 3 held: only K1 markers of those classes (when K1 is coloured by class)
@@ -874,24 +975,38 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
     let takes = |idx: usize, a: usize| a != 0 || class_keys.map_or(true, |k| class_of(idx).map_or(false, |c| k1_class_taken(c, k)));
     // key 4 held: only the cubes that fail F12 (disabled while SWIR zone keys are held, where 4 selects zone 4)
     let f12_key = swir_keys.is_none() && ui.input(|i| i.key_down(Key::Num4));
-    // zoom (Ctrl + scroll, or a pinch) about the pointer; plain scroll and middle-drag pan a zoomed net
-    if resp.hovered() {
-        if let Some(h) = resp.hover_pos() {
-            let (zd, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-            if (zd - 1.0).abs() > 1e-4 {
-                view.zoom_about(rect, h, zd.powf(0.7));
+    // zoom (Ctrl + scroll, or a pinch) about the pointer; plain scroll pans when zoomed; middle-drag pans at any zoom level
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    if hovered {
+        let hover_pos = resp
+            .hover_pos()
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+            .filter(|p| rect.contains(*p));
+        if let Some(h) = hover_pos {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            if let Some(factor) = ctrl_scroll_zoom_factor(ui) {
+                view.zoom_about(rect, h, factor);
             } else if view.is_zoomed() && scroll != Vec2::ZERO && !(mods.ctrl || mods.command) {
                 view.off += scroll;
                 view.clamp(rect);
             }
         }
     }
-    if resp.dragged_by(egui::PointerButton::Middle) {
-        view.off += resp.drag_delta();
-        view.clamp(rect);
+    let mid_pan = resp.dragged_by(egui::PointerButton::Middle)
+        || (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.middle_down()));
+    if mid_pan {
+        let d = if resp.dragged_by(egui::PointerButton::Middle) {
+            resp.drag_delta()
+        } else {
+            ui.input(|i| i.pointer.delta())
+        };
+        if d != Vec2::ZERO {
+            view.off += d;
+            view.clamp(rect);
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
-    let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { band(ui, &resp, "band") };
+    let (live, done) = if !interactive { (None, None) } else { band(ui, &resp, "band") };
     let pa = ui.painter_at(rect);
     let (c, r) = net_geometry(rect, view);
     pa.circle_filled(c, r, th.canvas());
@@ -1017,8 +1132,8 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
                 if opts.data || p.selected {
                     let fails = fails_f_or_sub_f(p, Some(a));
                     match styled {
-                        Some((f, o, w)) => marker_ex(&pa, s, 0, opts.size, f, o, w, p.selected, fails),
-                        None => marker_ex(&pa, s, a as u8, opts.size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, p.selected, fails),
+                        Some((f, o, w)) => marker_ex(&pa, s, 0, opts.size, f, o, w, p.selected, fails, th.dark),
+                        None => marker_ex(&pa, s, a as u8, opts.size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, p.selected, fails, th.dark),
                     }
                 }
                 if let Some(h) = hover {
@@ -1111,25 +1226,32 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
     }
     fit_info_icon(ui, &pa, rect, th, &format!("net-note-{label}"), note);
     if view.is_zoomed() {
+        let badge = if view.zoom > 1.0001 {
+            format!("zoom \u{d7}{:.1}   Esc resets", view.zoom)
+        } else {
+            "panned   Esc resets".to_string()
+        };
         pa.text(
             Pos2::new(rect.max.x - 30.0, rect.max.y - 8.0),
             Align2::RIGHT_BOTTOM,
-            format!("zoom \u{d7}{:.1}   Esc resets", view.zoom),
+            badge,
             FontId::proportional(11.0),
             th.faint(),
         );
     }
-    if let Some((_, pi, a)) = best {
-        let p = &pts[pi];
-        out.hover = Some(format!("Dec = {:5.1}   Inc = {:4.1}", p.di[a].0, p.di[a].1));
-        if !labelled {
-            resp.clone().on_hover_text(format!("{} K{}", p.name, a + 1));
-        }
-        if resp.clicked() {
-            pick(ui, &mut out, p.idx);
+    if interactive {
+        if let Some((_, pi, a)) = best {
+            let p = &pts[pi];
+            out.hover = Some(format!("Dec = {:5.1}   Inc = {:4.1}", p.di[a].0, p.di[a].1));
+            if !labelled {
+                resp.clone().on_hover_text(format!("{} K{}", p.name, a + 1));
+            }
+            if resp.clicked() {
+                pick(ui, &mut out, p.idx);
+            }
         }
     }
-    out
+    (out, resp)
 }
 
 /// Index of the deviatoric susceptibility K' in the parameter list.
@@ -1167,6 +1289,8 @@ fn axis_label(cfg: &AxisCfg, exp: i32) -> String {
 
 /// The pure minerals whose K' is near the K' values on this axis (inside their range and the two just below it), as
 /// (name, K' in SI, position on the axis). Empty unless the axis is K'. `scale` is the divisor of a linear axis.
+/// Pure mineral K' marks (used by `axis_marks_vals`).
+#[allow(dead_code)]
 fn mineral_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<(&'static str, f64, f64)> {
     if cfg.param != KPRIME {
         return vec![];
@@ -1180,29 +1304,41 @@ fn mineral_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<(&'static str, f6
 }
 
 /// One named reference line across a 2D plot axis.
-struct RefMark {
-    label: String,
-    at: f64,
-    strong: bool,
+pub struct RefMark {
+    pub label: String,
+    pub at: f64,
+    pub strong: bool,
 }
 
-/// Reference lines for one axis: pure-mineral K' marks on `K_prime*`, and the 1 deg threshold (Hrouda 2022) on `Phase_Angle*`.
-fn axis_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<RefMark> {
-    if cfg.param == KPRIME {
-        mineral_marks(cfg, pts, scale)
+/// Reference lines for one axis computed from raw finite values: pure-mineral K' marks on `K_prime*`,
+/// and the 1 deg threshold (Hrouda 2022) on `Phase_Angle*`.
+pub fn axis_marks_vals(param: usize, log: bool, vals: impl Iterator<Item = f64>, scale: f64) -> Vec<RefMark> {
+    if param == KPRIME {
+        let v: Vec<f64> = vals.filter(|x| x.is_finite() && *x > 0.0).collect();
+        let (lo, hi) = (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(0.0f64, f64::max));
+        ams_core::params::minerals_near(lo, hi, 2)
             .into_iter()
-            .map(|(name, k, at)| RefMark { label: format!("{name}  K' {k:.2E}"), at, strong: false })
+            .map(|(name, k)| RefMark {
+                label: format!("{name}  K' {k:.2E}"),
+                at: if log { k.log10() } else { k * scale },
+                strong: false,
+            })
             .collect()
-    } else if cfg.param == PHASE_ANGLE {
-        let at = if cfg.log { HROUDA_PHASE_ANGLE.log10() } else { HROUDA_PHASE_ANGLE * scale };
+    } else if param == PHASE_ANGLE {
+        let at = if log { HROUDA_PHASE_ANGLE.log10() } else { HROUDA_PHASE_ANGLE * scale };
         vec![RefMark { label: "1\u{00b0} (Hrouda 2022)".into(), at, strong: true }]
     } else {
         vec![]
     }
 }
 
+/// Reference lines for one axis: pure-mineral K' marks on `K_prime*`, and the 1 deg threshold (Hrouda 2022) on `Phase_Angle*`.
+fn axis_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<RefMark> {
+    axis_marks_vals(cfg.param, cfg.log, pts.iter().map(|p| p.vals[cfg.param]), scale)
+}
+
 /// Dashed reference lines across the plot, each labelled; `vertical` when the axis runs along x.
-fn ref_lines(pa: &egui::Painter, f: &Frame2D, th: &Theme, marks: &[RefMark], vertical: bool) {
+pub fn ref_lines(pa: &egui::Painter, f: &Frame2D, th: &Theme, marks: &[RefMark], vertical: bool) {
     let font = FontId::proportional(10.5);
     for (i, m) in marks.iter().enumerate() {
         let (a, b) = if vertical { (f.to_screen(m.at, f.y.0), f.to_screen(m.at, f.y.1)) } else { (f.to_screen(f.x.0, m.at), f.to_screen(f.x.1, m.at)) };
@@ -1534,7 +1670,7 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
             clip.add(Shape::line(pts2, egui::epaint::PathStroke::new(1.0, th.faint())));
         }
     }
-    let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { band(ui, &resp, "band") };
+    let (live, done) = band(ui, &resp, "band");
     let swir_keys = if !spec.gmm { spec.swir5.and_then(|sw| legend_zone_keys(ui, &sw.items)) } else { None };
     let f_key = f_test_band_filter(ui);
     let mut inside: Vec<usize> = vec![];
@@ -1550,7 +1686,7 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
             }
             let fails = fails_f_or_sub_f(&pts[*i], None);
             let fill = cluster.get(i).map(|&l| th.soft(CLUSTER_COL[l.min(CLUSTER_COL.len() - 1)])).or_else(|| pts[*i].color.map(|c| th.soft(c))).unwrap_or(th.accent);
-            marker_ex(&clip, s, 2, size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails);
+            marker_ex(&clip, s, 2, size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails, th.dark);
             if !swir_allows(spec.swir5, swir_keys.as_deref(), pts[*i].idx) || !f_test_allows(&pts[*i], f_key) {
                 continue;
             }
@@ -1575,7 +1711,7 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
         out.band = Some(inside);
     }
     if view.is_zoomed() {
-        pa.text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", 1.0 / (view.x.1 - view.x.0).min(view.y.1 - view.y.0)), FontId::proportional(11.0), th.faint());
+        pa.text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, zoom_view_badge(view), FontId::proportional(11.0), th.faint());
     }
     if xs.is_empty() {
         pa.text(f.plot.center(), Align2::CENTER_CENTER, "No specimens to show", FontId::proportional(13.0), th.faint());
@@ -1630,22 +1766,10 @@ pub fn polar_scale(max_pj: f64, log: bool) -> (Vec<f64>, f64) {
     }
 }
 
-/// The T / Pj plot as it is usually shown in publications: a wedge of +-45 degrees, T as the angle (T = +1, oblate,
-/// at the top end; T = -1, prolate, at the bottom end; T = 0 along the horizontal axis) and Pj (or P) as the radius
-/// starting at 1 in the corner, linear or logarithmic.
-pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, size: f32, th: &Theme, salt: &str, view: &mut ZoomView, swir5: Option<&SwirLegend>) -> PlotOut {
-    let pname = if p_param == 3 { "P" } else { "Pj" };
-    // (index, T, Pj): both have to be defined
-    let vals: Vec<(usize, f64, f64)> = pts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            let (t, v) = (p.vals[5], p.vals[p_param]);
-            (t.is_finite() && v.is_finite() && v > 0.0).then(|| (i, t.clamp(-1.0, 1.0), v.max(1.0)))
-        })
-        .collect();
-    let (ticks, rmax) = polar_scale(vals.iter().map(|v| v.2).fold(1.0, f64::max), log);
-    let rad = |v: f64| if log { v.log10() } else { v - 1.0 };
+/// Shared T versus P/Pj wedge. The projection takes T and the untransformed ratio.
+pub fn polar_axes(ui: &mut Ui, rect: Rect, max_p: f64, pname: &str, log: bool, th: &Theme, salt: &str, view: &mut ZoomView) -> (Response, Pos2, impl Fn(f64, f64) -> Pos2) {
+    let (ticks, rmax) = polar_scale(max_p, log);
+    let rad = move |v: f64| if log { v.log10() } else { v - 1.0 };
     let pa = ui.painter_at(rect);
     let resp = ui.interact(rect, ui.scope_id().with(salt), Sense::click_and_drag());
     // the wedge: the T = 0 axis is horizontal, the corner on the left; room left for the Pj labels, right for the T = 0 label
@@ -1658,13 +1782,14 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     let half = big * std::f32::consts::FRAC_1_SQRT_2;
     let full = Rect::from_min_max(Pos2::new(o0.x, o0.y - half), Pos2::new(o0.x + big, o0.y + half));
     handle_zoom(ui, &resp, full, view);
-    let zoom = |p: Pos2| -> Pos2 {
+    let view = *view;
+    let zoom = move |p: Pos2| -> Pos2 {
         let (u, v) = (((p.x - full.min.x) / full.width()) as f64, ((full.max.y - p.y) / full.height()) as f64);
         let (wx, wy) = ((view.x.1 - view.x.0).max(1e-9), (view.y.1 - view.y.0).max(1e-9));
         Pos2::new(full.min.x + (((u - view.x.0) / wx) as f32) * full.width(), full.max.y - (((v - view.y.0) / wy) as f32) * full.height())
     };
     let o = zoom(o0);
-    let at = |t: f64, r: f64| -> Pos2 {
+    let at = move |t: f64, r: f64| -> Pos2 {
         let (s, c) = (t * std::f64::consts::FRAC_PI_4).sin_cos();
         zoom(Pos2::new(o0.x + (r / rmax) as f32 * big * c as f32, o0.y - (r / rmax) as f32 * big * s as f32))
     };
@@ -1694,7 +1819,7 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     // beside the ends of the arc, so they stay clear of the Pj labels along the lower edge
     pa.text(at(1.0, rmax) + Vec2::new(8.0, -2.0), Align2::LEFT_BOTTOM, "T = +1 (Oblate)", f.clone(), th.ink());
     pa.text(at(-1.0, rmax) + Vec2::new(8.0, 2.0), Align2::LEFT_TOP, "T = -1 (Prolate)", f.clone(), th.ink());
-    pa.text(at(0.0, rmax) + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, "T = 0\n(Sphere)", f.clone(), th.ink());
+    pa.text(at(0.0, rmax) + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, "T = 0", f.clone(), th.ink());
     // the Pj values along the lower edge, 1 at the corner
     let label = |v: f64| if v < 10.0 { format!("{v:.2}") } else if v < 100.0 { format!("{v:.1}") } else { format!("{v:.0}") };
     pa.text(o + Vec2::new(-5.0, 3.0), Align2::RIGHT_TOP, label(1.0), f.clone(), th.faint());
@@ -1704,7 +1829,26 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     }
     pa.text(Pos2::new(rect.min.x + 8.0, rect.min.y + 6.0), Align2::LEFT_TOP, format!("T angle, {pname} radius{}", if log { " (log)" } else { "" }), f.clone(), th.faint());
 
-    let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { band(ui, &resp, "band") };
+    (resp, o + Vec2::new(big / 2.0, 0.0), move |t, v| at(t, rad(v)))
+}
+
+/// The T / Pj plot as it is usually shown in publications: a wedge of +-45 degrees, T as the angle (T = +1, oblate,
+/// at the top end; T = -1, prolate, at the bottom end; T = 0 along the horizontal axis) and Pj (or P) as the radius
+/// starting at 1 in the corner, linear or logarithmic.
+pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, size: f32, th: &Theme, salt: &str, view: &mut ZoomView, swir5: Option<&SwirLegend>) -> PlotOut {
+    let pname = if p_param == 3 { "P" } else { "Pj" };
+    // (index, T, Pj): both have to be defined
+    let vals: Vec<(usize, f64, f64)> = pts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let (t, v) = (p.vals[5], p.vals[p_param]);
+            (t.is_finite() && v.is_finite() && v > 0.0).then(|| (i, t.clamp(-1.0, 1.0), v.max(1.0)))
+        })
+        .collect();
+    let pa = ui.painter_at(rect);
+    let (resp, centre, position) = polar_axes(ui, rect, vals.iter().map(|v| v.2).fold(1.0, f64::max), pname, log, th, salt, view);
+    let (live, done) = band(ui, &resp, "band");
     let swir_keys = swir5.and_then(|sw| legend_zone_keys(ui, &sw.items));
     let f_key = f_test_band_filter(ui);
     let hover = resp.hover_pos();
@@ -1712,9 +1856,9 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     let mut best: Option<(f32, usize, Pos2)> = None;
     for pass in [false, true] {
         for (i, t, v) in vals.iter().filter(|(i, _, _)| pts[*i].selected == pass) {
-            let s = at(*t, rad(*v));
+            let s = position(*t, *v);
             let fails = fails_f_or_sub_f(&pts[*i], None);
-            marker_ex(&pa, s, 2, size, pts[*i].color.map(|c| th.soft(c)).unwrap_or(th.accent), if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails);
+            marker_ex(&pa, s, 2, size, pts[*i].color.map(|c| th.soft(c)).unwrap_or(th.accent), if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails, th.dark);
             if !swir_allows(swir5, swir_keys.as_deref(), pts[*i].idx) || !f_test_allows(&pts[*i], f_key) {
                 continue;
             }
@@ -1739,10 +1883,10 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
         out.band = Some(inside);
     }
     if view.is_zoomed() {
-        pa.text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", 1.0 / (view.x.1 - view.x.0).min(view.y.1 - view.y.0)), FontId::proportional(11.0), th.faint());
+        pa.text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, zoom_view_badge(view), FontId::proportional(11.0), th.faint());
     }
     if vals.is_empty() {
-        pa.text(o + Vec2::new(big / 2.0, 0.0), Align2::CENTER_CENTER, "No specimens to show", FontId::proportional(13.0), th.faint());
+        pa.text(centre, Align2::CENTER_CENTER, "No specimens to show", FontId::proportional(13.0), th.faint());
     }
     if let Some(sw) = swir5 {
         fit_info_icon(ui, &pa, rect, th, salt, sw.note.clone());
@@ -1943,7 +2087,7 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
     ref_lines(&pa, &f, th, &xm, true);
     ref_lines(&pa, &f, th, &ym, false);
     if view.is_zoomed() {
-        ui.painter_at(rect).text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", 1.0 / (view.x.1 - view.x.0).min(view.y.1 - view.y.0)), FontId::proportional(11.0), th.faint());
+        ui.painter_at(rect).text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, zoom_view_badge(view), FontId::proportional(11.0), th.faint());
     }
     if data.is_empty() {
         pa.text(f.plot.center(), Align2::CENTER_CENTER, "No specimens to show", FontId::proportional(13.0), th.faint());
@@ -1969,7 +2113,7 @@ impl NetView {
     pub const MAX_ZOOM: f32 = 60.0;
 
     pub fn is_zoomed(&self) -> bool {
-        self.zoom > 1.0001
+        self.zoom > 1.0001 || self.off.length_sq() > 0.25
     }
 
     pub fn reset(&mut self) {
@@ -1979,6 +2123,10 @@ impl NetView {
     /// Zooms by `factor`, keeping the point `p` (in screen coordinates) where it is.
     fn zoom_about(&mut self, rect: Rect, p: Pos2, factor: f32) {
         let new = (self.zoom * factor).clamp(1.0, Self::MAX_ZOOM);
+        if factor < 1.0 && new <= 1.0001 {
+            self.reset();
+            return;
+        }
         let k = new / self.zoom;
         let centre = rect.center();
         let c_old = centre + self.off;
@@ -1990,10 +2138,6 @@ impl NetView {
 
     /// Keeps the net from being pushed completely out of the plot.
     fn clamp(&mut self, rect: Rect) {
-        if !self.is_zoomed() {
-            self.reset();
-            return;
-        }
         let r = base_radius(rect) * self.zoom;
         self.off.x = self.off.x.clamp_safe(-r, r);
         self.off.y = self.off.y.clamp_safe(-r, r);
@@ -2746,6 +2890,99 @@ mod plane_tests {
                 });
                 assert!(!t.iter().any(|(_, _, txt)| txt == "1° (Hrouda 2022)"), "bar Sample X {tag} dark={dark}");
             }
+        }
+    }
+
+    #[test]
+    fn selected_markers_preserve_fill_and_draw_ring() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 420.0));
+        let solid_yellow = Color32::from_rgb(255, 235, 0);
+        let k_colors = [Color32::from_rgb(215, 45, 45), Color32::from_rgb(35, 165, 65), Color32::from_rgb(40, 105, 220)];
+        let mut vals = [f64::NAN; N_PARAMS];
+        vals[0] = 1.0;
+        vals[4] = 1.2;
+        vals[5] = 0.2;
+        let pts = vec![Pt {
+            idx: 0,
+            name: "S1".into(),
+            di: [(0.0, 45.0), (90.0, 30.0), (180.0, 20.0)],
+            vals,
+            sds: [0.0; 3],
+            selected: true,
+            color: None,
+        }];
+
+        fn collect(s: &Shape, out: &mut Vec<Shape>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                other => out.push(other.clone()),
+            }
+        }
+
+        let check = |name: &str, shapes: &[egui::epaint::ClippedShape], dark: bool, expected_rings: usize, expect_k_fills: bool| {
+            let mut flat = Vec::new();
+            for cs in shapes {
+                collect(&cs.shape, &mut flat);
+            }
+            let ring_col = if dark { SEL_RING_DARK } else { SEL_RING_LIGHT };
+            let rings = flat
+                .iter()
+                .filter(|s| matches!(s, Shape::Circle(c) if c.stroke.color == ring_col && c.radius > 5.0))
+                .count();
+            assert!(rings >= expected_rings, "{name} dark={dark}: expected >= {expected_rings} ring(s), got {rings}");
+            let has_solid_yellow = flat.iter().any(|s| match s {
+                Shape::Circle(c) => c.fill == solid_yellow,
+                Shape::Rect(r) => r.fill == solid_yellow,
+                Shape::Path(p) => p.fill == solid_yellow,
+                _ => false,
+            });
+            assert!(!has_solid_yellow, "{name} dark={dark}: selected marker must not be filled solid yellow");
+            if expect_k_fills {
+                let has_k1 = flat.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == k_colors[0]));
+                let has_k2 = flat.iter().any(|s| matches!(s, Shape::Path(p) if p.fill == k_colors[1]));
+                let has_k3 = flat.iter().any(|s| matches!(s, Shape::Circle(c) if c.fill == k_colors[2]));
+                assert!(has_k1 && has_k2 && has_k3, "{name} dark={dark}: K1/K2/K3 fills must be preserved");
+            }
+        };
+
+        for dark in [false, true] {
+            let th = Theme { dark, k_colors, accent: Color32::LIGHT_BLUE };
+            let opts = StereoOpts {
+                show: [true; 3],
+                size: 5.0,
+                data: true,
+                caption: false,
+                legend: false,
+                connect: false,
+                foliation: false,
+                planes: vec![],
+                k1_class: None,
+                swir5: None,
+            };
+            let mut sv = NetView::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut sv);
+            });
+            out.textures_delta.clear();
+            check("stereonet", &out.shapes, dark, 3, true);
+
+            let mut zv = ZoomView::default();
+            let x_ax = AxisCfg::new(0);
+            let y_ax = AxisCfg::new(4);
+            let spec = ScatterSpec { x: &x_ax, y: &y_ax, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "ring-sc" };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                scatter(ui, rect, &pts, &spec, 5.0, &th, &mut zv);
+            });
+            out.textures_delta.clear();
+            check("scatter", &out.shapes, dark, 1, false);
+
+            let mut pv = ZoomView::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                polar(ui, rect, &pts, 4, false, 5.0, &th, "ring-pl", &mut pv, None);
+            });
+            out.textures_delta.clear();
+            check("polar", &out.shapes, dark, 1, false);
         }
     }
 }

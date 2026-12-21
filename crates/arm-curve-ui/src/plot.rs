@@ -80,6 +80,7 @@ impl SubPlotMode {
     }
 }
 
+#[derive(Clone)]
 pub struct PlottedSpecimen {
     pub name: String,
     pub color: Color32,
@@ -113,10 +114,18 @@ pub struct ViewBounds {
 
 pub const NRM_COLOR: Color32 = Color32::from_rgb(206, 122, 249);
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct NrmOverlay {
     pub residual: Option<f64>,
     pub points: Vec<(f64, f64)>,
+}
+
+struct DeferredFullscreen {
+    title: String,
+    specimens: Vec<PlottedSpecimen>,
+    state: PlotState,
+    dock_requested: bool,
+    interaction: PlotInteraction,
 }
 
 pub struct PlotState {
@@ -137,6 +146,7 @@ pub struct PlotState {
     pub bounds: Option<ViewBounds>,
     pub box_drag_start: Option<Pos2>,
     pub last_alt_readout: Option<String>,
+    deferred: Option<std::sync::Arc<std::sync::Mutex<DeferredFullscreen>>>,
 }
 
 impl Default for PlotState {
@@ -159,10 +169,12 @@ impl Default for PlotState {
             bounds: None,
             box_drag_start: None,
             last_alt_readout: None,
+            deferred: None,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct PlotInteraction {
     pub selected_point: Option<(String, usize)>,
     pub alt_status_text: String,
@@ -500,13 +512,17 @@ pub fn render_plot(
     specimens: &[PlottedSpecimen],
     state: &mut PlotState,
 ) -> PlotInteraction {
-    let shortcut = |ui: &Ui| ui.input_mut(|i| {
-        i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space)
-    });
-    if ui.rect_contains_pointer(ui.available_rect_before_wrap()) && shortcut(ui) {
+    let shortcut = |ctx: &egui::Context| {
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space)
+                || i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Space)
+        })
+    };
+    if ui.rect_contains_pointer(ui.available_rect_before_wrap()) && shortcut(ui.ctx()) {
         state.fullscreen = !state.fullscreen;
     }
     if !state.fullscreen {
+        state.deferred = None;
         return draw_plot(ui, specimens, state);
     }
     let title = if state.title.is_empty() {
@@ -515,28 +531,197 @@ pub fn render_plot(
         state.title.clone()
     };
     let mut dock = ui.button("Return plot to pane").clicked();
+    let shared = state.deferred.get_or_insert_with(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(DeferredFullscreen {
+            title: title.clone(),
+            specimens: specimens.to_vec(),
+            state: PlotState {
+                nrm: state.nrm.clone(),
+                title: state.title.clone(),
+                fullscreen: true,
+                x_unit: state.x_unit,
+                y_metric: state.y_metric,
+                log_y: state.log_y,
+                symlog_x: state.symlog_x,
+                show_linear_fit: state.show_linear_fit,
+                show_err_bars: state.show_err_bars,
+                show_sub_panel: state.show_sub_panel,
+                sub_mode: state.sub_mode,
+                dev_tol_pct: state.dev_tol_pct,
+                box_zoom_mode: state.box_zoom_mode,
+                selected_step: state.selected_step.clone(),
+                bounds: state.bounds,
+                box_drag_start: state.box_drag_start,
+                last_alt_readout: state.last_alt_readout.clone(),
+                deferred: None,
+            },
+            dock_requested: false,
+            interaction: PlotInteraction {
+                selected_point: None,
+                alt_status_text: "Alt Cursor: hold Alt over plot".to_string(),
+            },
+        }))
+    }).clone();
+
+    let returned = {
+        let mut d = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if d.dock_requested {
+            dock = true;
+        }
+        state.bounds = d.state.bounds;
+        state.selected_step = d.state.selected_step.clone();
+        state.box_drag_start = d.state.box_drag_start;
+        state.last_alt_readout = d.state.last_alt_readout.clone();
+        d.title = title.clone();
+        d.specimens = specimens.to_vec();
+        d.state.nrm = state.nrm.clone();
+        d.state.title = state.title.clone();
+        d.state.x_unit = state.x_unit;
+        d.state.y_metric = state.y_metric;
+        d.state.log_y = state.log_y;
+        d.state.symlog_x = state.symlog_x;
+        d.state.show_linear_fit = state.show_linear_fit;
+        d.state.show_err_bars = state.show_err_bars;
+        d.state.show_sub_panel = state.show_sub_panel;
+        d.state.sub_mode = state.sub_mode;
+        d.state.dev_tol_pct = state.dev_tol_pct;
+        d.state.box_zoom_mode = state.box_zoom_mode;
+        d.interaction.clone()
+    };
+
+    if dock {
+        state.fullscreen = false;
+        state.deferred = None;
+        ui.ctx().request_repaint();
+        return returned;
+    }
+
     let viewport = egui::ViewportId::from_hash_of(("arm-plot", ui.scope_id()));
     let builder = egui::ViewportBuilder::default().with_title(&title).with_fullscreen(true);
-    let interaction = ui.ctx().show_viewport_immediate(viewport, builder, |child, _| {
-        dock |= child.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
-            || shortcut(child);
-        egui::CentralPanel::default().show(child, |ui| {
+    let shared_cb = shared.clone();
+    ui.ctx().show_viewport_deferred(viewport, builder, move |child, _| {
+        let mut d = shared_cb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut close_now = d.dock_requested
+            || child.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
+            || child.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space)
+                    || i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Space)
+            });
+        if close_now {
+            d.dock_requested = true;
+            let closing_title = d.title.clone();
+            child.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            activate_root_on_dock(child.ctx(), &closing_title);
+            return;
+        }
+        let DeferredFullscreen { title, specimens, state: fs_state, interaction, .. } = &mut *d;
+        let out = egui::CentralPanel::default().show(child, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading(&title);
-                if ui.button("Return to pane  ·  Esc").clicked() { dock = true; }
-                if ui.button("Reset zoom").clicked() { state.bounds = None; }
-                if let Some(y) = state.nrm.residual {
+                ui.heading(&*title);
+                if ui.button("Return to pane  \u{b7}  Esc").clicked() { close_now = true; }
+                if ui.button("Reset zoom").clicked() { fs_state.bounds = None; }
+                if let Some(y) = fs_state.nrm.residual {
                     ui.colored_label(NRM_COLOR, format!("NRM at 200 mT   {y:.5}"));
                 }
             });
-            draw_plot(ui, specimens, state)
-        }).inner
+            draw_plot(ui, specimens, fs_state)
+        }).inner;
+        let changed = out.selected_point.is_some();
+        *interaction = out;
+        if close_now {
+            d.dock_requested = true;
+            let closing_title = d.title.clone();
+            child.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            activate_root_on_dock(child.ctx(), &closing_title);
+        } else if changed {
+            child.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
     });
-    if dock {
-        state.fullscreen = false;
-        ui.ctx().request_repaint();
-    }
-    interaction
+    returned
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn select_hyprland_root_address(clients_json: &str, pid: u32, closing_title: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(clients_json).ok()?;
+    let clients = v.as_array()?;
+    let mine: Vec<&serde_json::Value> = clients
+        .iter()
+        .filter(|c| {
+            c.get("pid").and_then(|x| x.as_u64()) == Some(u64::from(pid))
+                && c.get("address").and_then(|x| x.as_str()).is_some_and(|a| {
+                    a.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+        })
+        .collect();
+    let addr = |c: &serde_json::Value| c.get("address").and_then(|x| x.as_str()).map(str::to_string);
+    fn title(c: &serde_json::Value) -> &str { c.get("title").and_then(|x| x.as_str()).unwrap_or("") }
+    fn init_title(c: &serde_json::Value) -> &str { c.get("initialTitle").and_then(|x| x.as_str()).unwrap_or("") }
+    let focus_hist = |c: &serde_json::Value| c.get("focusHistoryID").and_then(|x| x.as_i64()).unwrap_or(0);
+
+    mine.iter()
+        .copied()
+        .find(|c| init_title(c) == "RockMag Studio" || title(c).starts_with("RockMag Studio"))
+        .or_else(|| {
+            mine.iter().copied().find(|c| {
+                title(c) != closing_title
+                    && init_title(c) != closing_title
+                    && !init_title(c).starts_with("AMS Studio - ")
+            })
+        })
+        .or_else(|| mine.iter().copied().find(|c| focus_hist(c) > 0 && title(c) != closing_title))
+        .and_then(addr)
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn focus_hyprland_root_window(closing_title: String) {
+    let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") else { return };
+    let pid = std::process::id();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::Duration;
+        fn hypr_ipc(sock: &Path, cmd: &str, timeout: Option<Duration>) -> Option<String> {
+            let mut s = UnixStream::connect(sock).ok()?;
+            let _ = s.set_read_timeout(timeout);
+            let _ = s.set_write_timeout(timeout);
+            s.write_all(cmd.as_bytes()).ok()?;
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).ok()?;
+            Some(resp)
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let primary = runtime.join("hypr").join(&sig).join(".socket.sock");
+        let fallback = std::path::PathBuf::from("/tmp/hypr").join(&sig).join(".socket.sock");
+        let sock = if primary.exists() { primary } else { fallback };
+        let timeout = Some(Duration::from_millis(200));
+        let Some(resp) = hypr_ipc(&sock, "j/clients", timeout) else { return };
+        let Some(addr) = select_hyprland_root_address(&resp, pid, &closing_title) else { return };
+        let lua_cmd = format!("dispatch hl.dsp.focus({{ window = \"address:{addr}\" }})");
+        let r = hypr_ipc(&sock, &lua_cmd, timeout);
+        if r.as_deref().is_some_and(|s| s.starts_with("ok")) {
+            let _ = hypr_ipc(&sock, "dispatch hl.dsp.window.bring_to_top()", timeout);
+        } else {
+            let _ = hypr_ipc(&sock, &format!("dispatch focuswindow address:{addr}"), timeout);
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn focus_hyprland_root_window(_closing_title: String) {}
+
+fn activate_root_on_dock(ctx: &egui::Context, closing_title: &str) {
+    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    #[cfg(target_os = "linux")]
+    ctx.send_viewport_cmd_to(
+        egui::ViewportId::ROOT,
+        egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+    );
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    focus_hyprland_root_window(closing_title.to_string());
 }
 
 fn draw_plot(ui: &mut Ui, specimens: &[PlottedSpecimen], state: &mut PlotState) -> PlotInteraction {
@@ -1586,5 +1771,85 @@ mod tests {
         let spec = make_specimen(vec![0.0, 100.0], vec![0.0, 1.0], vec![0.0, 5.0]);
         let vb_fit = compute_auto_bounds(&[spec], &state);
         assert!(vb_fit.y_max > 5.0, "expected linear-fit y_pred=5.0 inside y bounds: {vb_fit:?}");
+    }
+
+    #[test]
+    fn fullscreen_plot_uses_deferred_viewport_and_docks_on_ctrl_shift_space_and_escape() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let spec = make_specimen(vec![0.0, 50.0, 100.0], vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]);
+
+        for (key, mods) in [
+            (egui::Key::Space, egui::Modifiers::CTRL | egui::Modifiers::SHIFT),
+            (egui::Key::Escape, egui::Modifiers::NONE),
+        ] {
+            let mut state = PlotState { fullscreen: true, ..Default::default() };
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                    time: Some(0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_plot(ui, std::slice::from_ref(&spec), &mut state);
+                },
+            );
+            out.textures_delta.clear();
+            let (vid, cb) = out
+                .viewport_output
+                .iter()
+                .find_map(|(id, v)| v.viewport_ui_cb.clone().map(|cb| (*id, cb)))
+                .expect("fullscreen plot must register a deferred viewport");
+            let mut child_out = ctx.run_ui(
+                egui::RawInput {
+                    viewport_id: vid,
+                    viewports: [
+                        (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                        (vid, egui::ViewportInfo::default()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                    time: Some(0.2),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: mods,
+                    }],
+                    ..Default::default()
+                },
+                |ui| cb(ui),
+            );
+            child_out.textures_delta.clear();
+            assert!(
+                child_out.viewport_output.get(&vid).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Visible(false))),
+                "fullscreen viewport must hide immediately on {key:?}"
+            );
+            assert!(
+                child_out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)),
+                "ROOT must be focused when docking fullscreen plot on {key:?}"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                child_out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                    v.commands.contains(&egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical))
+                }),
+                "ROOT must request attention (xdg_activation_v1) on Linux when docking fullscreen plot on {key:?}"
+            );
+            let mut next_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                    time: Some(0.3),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_plot(ui, std::slice::from_ref(&spec), &mut state);
+                },
+            );
+            next_out.textures_delta.clear();
+            assert!(!state.fullscreen, "fullscreen must clear on next ROOT frame after {key:?}");
+        }
     }
 }

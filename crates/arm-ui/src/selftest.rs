@@ -80,7 +80,7 @@ impl Harness {
                         let app2 = App::create(prefs2);
                         let back = app2.br_cur.and_then(|i| app2.br_files.get(i).cloned());
                         assert_eq!(back.as_ref(), Some(&file), "the file of the last session did not come back");
-                        assert!(app2.mode == Mode::Preview && app2.tab == Tab::Pca && app2.coord == arm_core::orient::Coord::Tilt, "the page did not come back: {:?} {:?} {:?}", app2.mode, app2.tab, app2.coord);
+                        assert!(app2.mode == Mode::Browser && app2.tab == Tab::Pca && app2.coord == arm_core::orient::Coord::Tilt, "the page did not come back: {:?} {:?} {:?}", app2.mode, app2.tab, app2.coord);
                     });
                 }
                 None => h.step("the last session comes back (file and page)", |_| panic!("no jr6/rs3 in the demo folder")),
@@ -215,9 +215,10 @@ impl Harness {
         self.step("a folder of specimen files is chosen", |app| {
             assert!(app.br_files.len() >= 3, "expected the demo files, got {}", app.br_files.len());
         });
-        self.step("the first file opens in Preview", |app| {
+        self.step("the first file opens in Set plots", |app| {
             app.select_file(0);
-            app.mode = Mode::Preview;
+            app.mode = Mode::Browser;
+            app.tab = Tab::Overview;
         });
         self.step("Q / E and Shift+Q / Shift+E step the specimen", |app| {
             for d in [1, 10, -1, -10, 3] {
@@ -240,11 +241,12 @@ impl Harness {
             app.calculate_pca();
             app.calculate_gc();
         });
-        self.step("the four cards of the Preview page", |app| {
-            app.mode = Mode::Preview;
+        self.step("the four cards of the Overview page", |app| {
+            app.mode = Mode::Browser;
+            app.tab = Tab::Overview;
             let tags: Vec<crate::app::PlotTag> = app.plot_marks.iter().map(|(t, _)| *t).collect();
             for t in [crate::app::PlotTag::Stereo, crate::app::PlotTag::Zijd, crate::app::PlotTag::Decay, crate::app::PlotTag::Susc] {
-                assert!(tags.contains(&t), "the Preview page missed a card");
+                assert!(tags.contains(&t), "the Overview page missed a card");
             }
         });
         self.step("the decay plot on a logarithmic axis", |app| {
@@ -353,7 +355,7 @@ impl Harness {
             );
         });
         self.step("the page tab strip switches pages and the records window opens", |app| {
-            for m in [Mode::Preview, Mode::Browser, Mode::Group, Mode::Aniso] {
+            for m in [Mode::Browser, Mode::Group, Mode::Aniso] {
                 app.mode = m;
             }
             app.tools.open(crate::tools::Win::Records);
@@ -362,7 +364,8 @@ impl Harness {
             app.tools.open.retain(|w| *w != crate::tools::Win::Records);
         });
         self.step("the Save Graphics window lists the panes of the page", |app| {
-            app.mode = Mode::Preview;
+            app.mode = Mode::Browser;
+            app.tab = Tab::Overview;
             app.shot_dlg = true;
         });
         self.step("a high-dpi render fails politely without wgpu", |app| {

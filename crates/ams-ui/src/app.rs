@@ -8,6 +8,8 @@ use crate::plots::{self, AxisCfg, ColorCfg, NetView, Pt, ScatterSpec, StereoOpts
 use crate::plots::GroupBy;
 use ams_core::params::{param_class, param_sd, param_values_vol, N_PARAMS, PARAM_LABELS};
 mod analysis_ui;
+mod aniso_overlay;
+mod aniso_project;
 mod arm_ui;
 mod dialogs_ui;
 mod core_links;
@@ -104,6 +106,7 @@ pub enum Action {
     ToggleTheme,
     StepSpecimen(i32),
     TogglePhase,
+    ToggleAnisoType(usize),
     ResetPanes,
     UndoResetPanes,
     /// The command palette (Ctrl+Shift+P).
@@ -596,6 +599,8 @@ pub struct App {
     /// the "ARM view" toggle of the stereonet card (docked and popped out)
     arm_view: bool,
     arm: arm_ui::ArmState,
+    /// Multi-fabric anisotropy project (AARM / AIRM / AMS) merged natively into AMS Studio.
+    aniso_project: aniso_project::AnisoProjectState,
     /// how many pop-out frames the debug print has written (see AMS_STUDIO_ARM_DEBUG)
     pop_dbg: u8,
     /// frames since the last popped-out window appeared; drives the settle repaints above
@@ -605,6 +610,10 @@ pub struct App {
     pop_awake: bool,
     /// Panes other than the GIS viewer that are out of the window, in windows of their own, with the last position and size of each.
     popped: Vec<(PaneId, Option<[f32; 4]>)>,
+    /// Shared handle to `self` when embedded in RockMag Studio so pop-out windows run as deferred viewports.
+    shared_self: Option<std::sync::Weak<std::sync::Mutex<App>>>,
+    /// Deferred pop-out viewports queued during `ui()` and submitted after releasing the `App` lock.
+    deferred_pops: Vec<(egui::ViewportId, egui::ViewportBuilder, PaneId)>,
     palette: palette::PaletteState,
     gis_win: Option<[f32; 4]>,
     /// The geometry each pop-out window was created with. The window builder is made again every frame; it must keep these
@@ -891,6 +900,9 @@ fn config_dir() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(x);
     }
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("ams_studio_unit_cfg_{}", std::process::id()));
+    }
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
             return PathBuf::from(a);
@@ -939,6 +951,90 @@ fn read_state_text() -> Option<String> {
     std::fs::read_to_string(state_path()).ok().or_else(|| std::fs::read_to_string(config_dir().join("anisoft-linux").join("state.txt")).ok())
 }
 
+fn select_hyprland_root_address(clients_json: &str, pid: u32, closing_title: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(clients_json).ok()?;
+    let clients = v.as_array()?;
+    let mine: Vec<&serde_json::Value> = clients
+        .iter()
+        .filter(|c| {
+            c.get("pid").and_then(|x| x.as_u64()) == Some(u64::from(pid))
+                && c.get("address").and_then(|x| x.as_str()).is_some_and(|a| {
+                    a.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+        })
+        .collect();
+    let addr = |c: &serde_json::Value| c.get("address").and_then(|x| x.as_str()).map(str::to_string);
+    fn title(c: &serde_json::Value) -> &str { c.get("title").and_then(|x| x.as_str()).unwrap_or("") }
+    fn init_title(c: &serde_json::Value) -> &str { c.get("initialTitle").and_then(|x| x.as_str()).unwrap_or("") }
+    let focus_hist = |c: &serde_json::Value| c.get("focusHistoryID").and_then(|x| x.as_i64()).unwrap_or(0);
+
+    mine.iter()
+        .copied()
+        .find(|c| init_title(c) == "RockMag Studio" || title(c).starts_with("RockMag Studio"))
+        .or_else(|| {
+            mine.iter().copied().find(|c| {
+                title(c) != closing_title
+                    && init_title(c) != closing_title
+                    && !init_title(c).starts_with("AMS Studio - ")
+            })
+        })
+        .or_else(|| mine.iter().copied().find(|c| focus_hist(c) > 0 && title(c) != closing_title))
+        .and_then(addr)
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn focus_hyprland_root_window(closing_title: String) {
+    let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") else { return };
+    let pid = std::process::id();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::Duration;
+        fn hypr_ipc(sock: &Path, cmd: &str, timeout: Option<Duration>) -> Option<String> {
+            let mut s = UnixStream::connect(sock).ok()?;
+            let _ = s.set_read_timeout(timeout);
+            let _ = s.set_write_timeout(timeout);
+            s.write_all(cmd.as_bytes()).ok()?;
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).ok()?;
+            Some(resp)
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let primary = runtime.join("hypr").join(&sig).join(".socket.sock");
+        let fallback = PathBuf::from("/tmp/hypr").join(&sig).join(".socket.sock");
+        let sock = if primary.exists() { primary } else { fallback };
+        let timeout = Some(Duration::from_millis(200));
+        let Some(resp) = hypr_ipc(&sock, "j/clients", timeout) else { return };
+        let Some(addr) = select_hyprland_root_address(&resp, pid, &closing_title) else { return };
+        let lua_cmd = format!("dispatch hl.dsp.focus({{ window = \"address:{addr}\" }})");
+        let r = hypr_ipc(&sock, &lua_cmd, timeout);
+        if r.as_deref().is_some_and(|s| s.starts_with("ok")) {
+            let _ = hypr_ipc(&sock, "dispatch hl.dsp.window.bring_to_top()", timeout);
+        } else {
+            let _ = hypr_ipc(&sock, &format!("dispatch focuswindow address:{addr}"), timeout);
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn focus_hyprland_root_window(_closing_title: String) {}
+
+fn activate_root_on_dock(vctx: &egui::Context, root_ctx: &egui::Context, closing_title: &str) {
+    vctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    #[cfg(target_os = "linux")]
+    vctx.send_viewport_cmd_to(
+        egui::ViewportId::ROOT,
+        egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+    );
+    vctx.request_repaint_of(egui::ViewportId::ROOT);
+    root_ctx.request_repaint();
+    focus_hyprland_root_window(closing_title.to_string());
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> App {
         Self::create(&cc.egui_ctx, open)
@@ -977,7 +1073,32 @@ impl App {
     }
 
     pub fn ui_tab(&mut self, ui: &mut Ui) {
+        self.shared_self = None;
+        self.deferred_pops.clear();
         self.guarded_frame(ui);
+    }
+
+    /// Embedded entry point used by the RockMag Studio shell: runs the main frame under the lock,
+    /// then submits any popped-out panes as independent deferred viewports with the lock released.
+    pub fn ui_tab_shared(shared: &std::sync::Arc<std::sync::Mutex<Self>>, ui: &mut Ui) {
+        let deferred = {
+            let mut app = shared.lock().unwrap_or_else(|e| e.into_inner());
+            app.shared_self = Some(std::sync::Arc::downgrade(shared));
+            app.deferred_pops.clear();
+            app.guarded_frame(ui);
+            std::mem::take(&mut app.deferred_pops)
+        };
+        let root_ctx = ui.ctx().clone();
+        for (vid, builder, id) in deferred {
+            let weak = std::sync::Arc::downgrade(shared);
+            let rctx = root_ctx.clone();
+            root_ctx.show_viewport_deferred(vid, builder, move |ui, _class| {
+                if let Some(arc) = weak.upgrade() {
+                    let mut app = arc.lock().unwrap_or_else(|e| e.into_inner());
+                    app.render_popout_viewport(ui, id, &rctx);
+                }
+            });
+        }
     }
 
     pub fn save_on_exit(&mut self) {
@@ -991,11 +1112,34 @@ impl App {
 
     /// A file or folder the shell routed here because it was dropped on another tab.
     pub fn open_dropped(&mut self, ctx: &egui::Context, p: PathBuf) {
-        if p.is_dir() {
+        if aniso_project::is_aniso_project_file(&p) {
+            self.open_anisotropy_project(p);
+        } else if p.is_dir() {
             self.begin_scan(ctx, p);
         } else {
             self.open_path(p);
         }
+    }
+
+    pub fn open_anisotropy_project(&mut self, path: PathBuf) {
+        if let Err(e) = self.aniso_project.open_path(&path) {
+            self.aniso_project.message = e;
+        } else {
+            if let Some(ams_path) = self.aniso_project.active_core_ams_path() {
+                if ams_path.is_file() {
+                    self.open_path(ams_path);
+                }
+            }
+            self.save_state();
+        }
+    }
+
+    pub fn aniso_project_path(&self) -> Option<PathBuf> {
+        self.aniso_project
+            .project
+            .as_ref()
+            .filter(|_| self.aniso_project.enabled)
+            .map(|p| p.path.clone())
     }
 
     /// The program without a window (the self-test builds it the same way).
@@ -1022,10 +1166,13 @@ impl App {
             gis_popped: false,
             arm_view: false,
             arm: arm_ui::ArmState::default(),
+            aniso_project: aniso_project::AnisoProjectState::default(),
             pop_dbg: 0,
             pop_settle: 0,
             pop_awake: false,
             popped: vec![],
+            shared_self: None,
+            deferred_pops: vec![],
             palette: Default::default(),
             gis_win: None,
             pop_init: std::collections::HashMap::new(),
@@ -1206,11 +1353,24 @@ impl App {
             }
         }
         if let Some(p) = open {
-            if p.is_dir() {
+            if aniso_project::is_aniso_project_file(&p) {
+                app.open_anisotropy_project(p);
+            } else if p.is_dir() {
                 // a folder on the command line is treated as the parent of the specimen folders
                 app.begin_scan(egui_ctx, p);
             } else {
                 app.open_path(p);
+            }
+        } else if !cfg!(test) && app.aniso_project.project.is_none() {
+            // Seamless one-time migration from legacy ARM Studio `aniso_project=` setting.
+            let arm_cfg = config_dir().join("arm-studio").join("settings.txt");
+            if let Ok(text) = std::fs::read_to_string(&arm_cfg) {
+                if let Some(val) = text.lines().find_map(|l| l.strip_prefix("aniso_project=")) {
+                    let p = PathBuf::from(val.trim());
+                    if p.is_file() {
+                        let _ = app.aniso_project.open_path(&p);
+                    }
+                }
             }
         }
         // the last Save as .ams of the previous session can still be undone
@@ -1248,6 +1408,10 @@ impl App {
                 }
                 "pops" => self.popped = parse_pops(v),
                 "arm_view" => self.arm_view = v == "1",
+                "aniso_a_mode" => self.aniso_project.a_mode = v == "1",
+                "aniso_project" if Path::new(v).is_file() => {
+                    let _ = self.aniso_project.open_path(Path::new(v));
+                }
                 "owens_new" => self.owens_old = v != "1",
                 "set_ident" => self.last_ident = v.to_string(),
                 "set_opts" => {
@@ -1420,6 +1584,14 @@ impl App {
         }
         if self.arm_view {
             t += "arm_view=1\n";
+        }
+        if self.aniso_project.a_mode {
+            t += "aniso_a_mode=1\n";
+        }
+        if let Some(p) = &self.aniso_project.project {
+            if self.aniso_project.enabled {
+                t += &format!("aniso_project={}\n", p.path.display());
+            }
         }
         t += &self.gis.prefs_text();
         t
@@ -1670,10 +1842,15 @@ impl App {
                     self.browser_dir = parent.to_path_buf();
                     self.setup_near(&[parent.to_path_buf()]);
                 }
-                // the coordinate system this specimen was last shown in; a specimen with none stored keeps the current one
+                // the coordinate system this specimen was last shown in; otherwise default to Geographic when available
                 if !d.synthetic {
+                    let has_geo = d.specs.iter().any(|s| s.georot.is_some() || s.orient.is_some());
                     if let Some(c) = ams_core::depjson::read_view_for(&p) {
                         self.coord = c;
+                    } else if has_geo {
+                        self.coord = CoordSys::Geographic;
+                    } else {
+                        self.coord = CoordSys::Specimen;
                     }
                 }
                 self.doc = Some(d);
@@ -1841,7 +2018,9 @@ impl App {
             Action::Recombine => self.open_recombine(),
             Action::ExportAms => self.open_export(),
             Action::Prev | Action::Next => {
-                if let Some(d) = self.doc.as_ref().filter(|d| !d.synthetic) {
+                if self.aniso_project.enabled {
+                    self.aniso_project.step_core(if a == Action::Prev { -1 } else { 1 });
+                } else if let Some(d) = self.doc.as_ref().filter(|d| !d.synthetic) {
                     let (prev, next, _, _) = self.neighbours_of(&d.path);
                     if let Some(p) = if a == Action::Prev { prev } else { next } {
                         // the file that was open is not selected any more: the new one is the selection
@@ -1851,6 +2030,11 @@ impl App {
                 }
             }
             Action::Reload => {
+                if self.aniso_project.enabled {
+                    if let Err(e) = self.aniso_project.reload() {
+                        self.aniso_project.message = e;
+                    }
+                }
                 if let Some(d) = self.doc.as_ref().filter(|d| !d.synthetic) {
                     // reloading throws the edits of this file away
                     let p = d.path.clone();
@@ -1969,7 +2153,9 @@ impl App {
             }
             Action::SetClasses => self.open_classes(),
             Action::InvertSel => {
-                if let Some(d) = &mut self.doc {
+                if self.aniso_project.enabled {
+                    self.aniso_project.invert_cubes();
+                } else if let Some(d) = &mut self.doc {
                     for s in d.selected.iter_mut() {
                         *s = !*s;
                     }
@@ -1995,6 +2181,9 @@ impl App {
                 }
             }
             Action::ClearSel => {
+                if self.aniso_project.enabled {
+                    self.aniso_project.clear_cubes();
+                }
                 if let Some(d) = &mut self.doc {
                     d.selected.iter_mut().for_each(|a| *a = false);
                 }
@@ -2019,9 +2208,14 @@ impl App {
             Action::ResetPanes => self.reset_all_panes(),
             Action::UndoResetPanes => self.undo_reset_panes(),
             Action::TogglePhase => {
-                if has {
+                if has || self.aniso_project.enabled {
                     self.out_phase = !self.out_phase;
                     self.dirty = true;
+                }
+            }
+            Action::ToggleAnisoType(kind) => {
+                if self.aniso_project.enabled && kind < 3 {
+                    self.aniso_project.show[kind] = !self.aniso_project.show[kind];
                 }
             }
             Action::StepSpecimen(dir) => {
@@ -2197,7 +2391,8 @@ impl App {
     fn esc_clear_selection(&mut self) -> bool {
         let files = !self.tree_sel.is_empty();
         let arm_only = !self.arm.arm_only_picked.is_empty();
-        let specs = self.doc.as_ref().map_or(false, |d| d.n_selected() > 0) || arm_only;
+        let proj_sel = self.aniso_project.enabled && !self.aniso_project.selected_cubes.is_empty();
+        let specs = self.doc.as_ref().map_or(false, |d| d.n_selected() > 0) || arm_only || proj_sel;
         let clear_files = |s: &mut App| s.tree_sel.clear();
         let clear_specs = |s: &mut App| {
             if let Some(d) = &mut s.doc {
@@ -2205,6 +2400,9 @@ impl App {
             }
             s.arm.arm_only_picked.clear();
             s.arm.keep_arm_only = false;
+            if s.aniso_project.enabled {
+                s.aniso_project.clear_cubes();
+            }
         };
         self.last_band = false;
         match self.last_focus {
@@ -2239,6 +2437,7 @@ impl App {
             (Modifiers::SHIFT | Modifiers::CTRL, Key::B, Action::ToggleLayerBar),
             // the chord tiling window managers use to make a window float (i3 and sway: Mod+Shift+Space)
             (Modifiers::SHIFT | Modifiers::CTRL, Key::Space, Action::PopOutPane),
+            (Modifiers::SHIFT | Modifiers::COMMAND, Key::Space, Action::PopOutPane),
             (Modifiers::SHIFT | Modifiers::CTRL, Key::N, Action::AddPane),
             (Modifiers::SHIFT | Modifiers::CTRL, Key::W, Action::RemovePane),
             (c, Key::O, Action::Open),
@@ -2268,6 +2467,9 @@ impl App {
             (Modifiers::NONE, Key::Q, Action::StepSpecimen(-1)),
             (Modifiers::NONE, Key::E, Action::StepSpecimen(1)),
             (Modifiers::NONE, Key::W, Action::TogglePhase),
+            (Modifiers::NONE, Key::A, Action::ToggleAnisoType(0)),
+            (Modifiers::NONE, Key::S, Action::ToggleAnisoType(1)),
+            (Modifiers::NONE, Key::D, Action::ToggleAnisoType(2)),
             (Modifiers::NONE, Key::F5, Action::Coord(CoordSys::Specimen)),
             (Modifiers::NONE, Key::F6, Action::Coord(CoordSys::Geographic)),
             (Modifiers::NONE, Key::F7, Action::Coord(CoordSys::Paleo)),
@@ -2846,6 +3048,7 @@ impl App {
         self.guard_quit(&ctx);
         self.refresh();
         self.refresh_swir5();
+        self.sync_aniso_project_doc(&ctx);
         let mut actions = self.shortcuts(&ctx);
         self.handle_screenshot(&ctx);
 
@@ -3214,6 +3417,13 @@ impl App {
             self.oop_hint_rect = Rect::NOTHING;
         }
 
+        // ----------------------------------------------------------- multi-fabric bar (project mode)
+        if self.aniso_project.enabled {
+            egui::Panel::top("ams_aniso_bar")
+                .show_separator_line(true)
+                .show(ui, |ui| self.draw_aniso_bar(ui));
+        }
+
         // ----------------------------------------------------------- status bar
         egui::Panel::bottom("ams_status").show_separator_line(false).frame(egui::Frame::NONE).show(ui, |ui| {
             self.status_bar(ui);
@@ -3279,6 +3489,8 @@ impl App {
 
         // -------------------------------------------------------------- windows
         self.windows(&ctx);
+        self.aniso_project.setup_window(&ctx, &self.browser_dir);
+        self.draw_aniso_windows(&ctx);
         if !self.embedded {
             self.update_window(&ctx);
         }
@@ -3307,16 +3519,20 @@ impl App {
             None => ("NO PREVIOUS FILE".into(), "NO FILE OPEN".into(), "NO NEXT FILE".into()),
         };
         let dark = self.dark;
-        let cells: Vec<(String, Color32, f32)> = vec![
-            (format!("NFile = {nfile}"), Color32::from_rgb(255, 190, 245), 0.0),
-            (format!("NAct = {nact}"), Color32::from_rgb(130, 235, 130), 0.0),
-            (format!("NDis = {}", nfile - nact), Color32::from_rgb(255, 190, 190), 0.0),
-            (format!("NGEO = {ngeo}"), Color32::from_rgb(110, 240, 245), 0.0),
-            (format!("NSel = {nsel}"), Color32::from_rgb(255, 245, 90), 0.0),
-            (prev, Color32::from_rgb(255, 130, 130), 1.0),
-            (cur, Color32::from_rgb(140, 245, 140), 1.0),
-            (next, Color32::from_rgb(60, 170, 235), 1.0),
-        ];
+        let cells: Vec<(String, Color32, f32)> = if self.aniso_project.enabled {
+            self.project_status_cells()
+        } else {
+            vec![
+                (format!("NFile = {nfile}"), Color32::from_rgb(255, 190, 245), 0.0),
+                (format!("NAct = {nact}"), Color32::from_rgb(130, 235, 130), 0.0),
+                (format!("NDis = {}", nfile - nact), Color32::from_rgb(255, 190, 190), 0.0),
+                (format!("NGEO = {ngeo}"), Color32::from_rgb(110, 240, 245), 0.0),
+                (format!("NSel = {nsel}"), Color32::from_rgb(255, 245, 90), 0.0),
+                (prev, Color32::from_rgb(255, 130, 130), 1.0),
+                (cur, Color32::from_rgb(140, 245, 140), 1.0),
+                (next, Color32::from_rgb(60, 170, 235), 1.0),
+            ]
+        };
         let h = 24.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
         let fixed = 5.0 * 92.0;
@@ -3353,12 +3569,17 @@ impl App {
             if small_icon(ui, Icon::Home, "Home folder", true, dark) {
                 go = Some(home_dir());
             }
+            self.aniso_project.project_menu(ui, &self.browser_dir);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if small_icon(ui, Icon::Sidebar(true), "Hide file browser  Ctrl+B", true, dark) {
                     actions.push(Action::ToggleBrowser);
                 }
             });
         });
+        if self.aniso_project.enabled {
+            self.aniso_project.cores_sidebar(ui, &self.browser_dir);
+            return;
+        }
         if self.set.is_some() {
             self.set_browser_ui(ui);
             if back {
@@ -3440,6 +3661,10 @@ impl App {
     }
 
     fn specimens_ui(&mut self, ui: &mut Ui) {
+        if self.aniso_project.enabled {
+            self.project_specimens_ui(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             let arrow = if self.spec_color_open { "▾" } else { "▸" };
             if ui.small_button(arrow).on_hover_text("Colour-coding options").clicked() {
@@ -3597,6 +3822,11 @@ impl App {
             }
             let out = match i {
                 0 => {
+                    if self.aniso_project.enabled {
+                        let sw = swir5_on.then(|| self.swir5_info(&cpts));
+                        let o = StereoOpts { show: self.show_k, size: self.marker, data: self.st_data, caption: self.st_caption, legend: self.st_legend, connect: self.st_connect, foliation: self.st_mf, planes: self.plane_draws(), k1_class: if self.st_k1c { self.k1cls.as_ref().map(|c| c.class.clone()) } else { None }, swir5: sw };
+                        self.paint_project_stereo(ui, body, &cpts, o, th, d.cs_label)
+                    } else {
                     // with the ARM view on, the card shows two nets: AMS on the left and ARM Studio on the right
                     let mut net_body = body;
                     let mid = (body.min.x + body.max.x) * 0.5;
@@ -3632,12 +3862,22 @@ impl App {
                         }
                     }
                     out
+                    }
                 }
                 _ => {
                     let mut c = cfg.unwrap_or_else(|| PaneCfg::default_for(0, false));
                     // a log setting left over from another parameter does nothing where log means nothing (directions, T)
                     (c.x, c.y, c.hist) = (c.x.sane(), c.y.sane(), c.hist.sane());
                     let k = i - 1;
+                    if self.aniso_project.enabled
+                        && (is_polar
+                            || matches!(c.kind, XyKind::Scatter | XyKind::Line)
+                            || self.aniso_project.show[0]
+                            || self.aniso_project.show[1]
+                            || self.aniso_project.selected_cores.len() > 1)
+                    {
+                        self.paint_project_xy(ui, k, body, &c, th)
+                    } else {
                     // "Selection only": just the sub-specimens selected in the specimen list
                     let shown: Vec<Pt> = if c.sel_only { cpts.iter().filter(|p| p.selected).cloned().collect() } else { cpts.clone() };
                     let sw = swir5_on.then(|| self.swir5_info(&shown));
@@ -3662,6 +3902,7 @@ impl App {
                             plots::scatter(ui, body, &shown, &spec, self.marker, th, &mut self.views[k])
                         }
                         kind => plots::binned_plot(ui, body, &shown, kind, &c.x, &c.y, c.bins, c.group, th, &mut self.views[k], SALT_BIN[k]),
+                    }
                     }
                     }
                 }
@@ -3725,15 +3966,196 @@ impl App {
             }
     }
 
+    /// Consume the pop-out / dock chord (`Ctrl+Shift+Space` or `Cmd+Shift+Space`).
+    pub(super) fn consume_pop_shortcut(ctx: &egui::Context) -> bool {
+        ctx.input_mut(|i| {
+            i.consume_key(Modifiers::SHIFT | Modifiers::CTRL, Key::Space)
+                || i.consume_key(Modifiers::SHIFT | Modifiers::COMMAND, Key::Space)
+        })
+    }
+
     /// A pane (other than the GIS viewer) into a window of its own, or back into the panes.
     pub(super) fn toggle_pane_pop(&mut self, id: PaneId) {
         if id == PaneId::Gis {
             self.toggle_popout();
         } else if let Some(i) = self.popped.iter().position(|(p, _)| *p == id) {
             self.popped.remove(i);
+            self.pop_init.remove(&id);
         } else {
             self.popped.push((id, None));
         }
+    }
+
+    /// Renders a single popped-out viewport (`Stereo`, `Plot`, `Core`, or `Gis`).
+    /// Used by both the independent deferred viewport path and the immediate fallback for standalone tests.
+    pub(super) fn render_popout_viewport(&mut self, ui: &mut Ui, id: PaneId, root_ctx: &egui::Context) -> bool {
+        let vctx = ui.ctx().clone();
+        let closing_title = if id == PaneId::Gis {
+            "AMS Studio - GIS viewer".to_string()
+        } else {
+            let names = self.pane_names();
+            let title = match id {
+                PaneId::Stereo => names[0].clone(),
+                PaneId::Plot(k) => names.get(k).cloned().unwrap_or_else(|| "Plot".into()),
+                PaneId::Core => "Core viewer".to_string(),
+                PaneId::Gis => unreachable!(),
+            };
+            format!("AMS Studio - {title}")
+        };
+        let still_popped = if id == PaneId::Gis {
+            self.gis_on && self.gis_popped
+        } else {
+            self.popped.iter().any(|(p, _)| *p == id)
+        };
+        if !still_popped {
+            vctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            activate_root_on_dock(&vctx, root_ctx, &closing_title);
+            return true;
+        }
+        let th = self.theme();
+        self.refresh();
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+        if id != PaneId::Gis && (ui.available_size().y > 1.0 || rect.height() > 1.0) {
+            self.pop_awake = true;
+        }
+        if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && id == PaneId::Stereo && self.pop_dbg != 90 {
+            self.pop_dbg += 1;
+            eprintln!("popdbg {}: view={} airm={} avail={:?}", self.pop_dbg, self.arm_view, self.arm.n_tensors(), ui.available_size());
+        }
+        ui.allocate_rect(rect, Sense::hover());
+        let inner = rect.shrink(6.0);
+        let gis_was_popped = self.gis_popped;
+        let mut picked: (Option<usize>, Option<Vec<usize>>) = (None, None);
+        let mut toggled: Option<Vec<usize>> = None;
+        match id {
+            PaneId::Core => {
+                self.cv.rect = inner;
+                let o = self.cv_pane(ui, inner, &th);
+                toggled = o.toggle.clone();
+            }
+            PaneId::Stereo => {
+                let d = self.slot_data();
+                let o = self.plot_slot(ui, 0, inner, &d, &th);
+                self.hover[0] = o.hover.clone().unwrap_or_default();
+                picked = (o.click, o.band);
+                toggled = o.toggle.clone();
+            }
+            PaneId::Plot(k) => {
+                let d = self.slot_data();
+                let o = self.plot_slot(ui, k, inner, &d, &th);
+                self.hover[k] = o.hover.clone().unwrap_or_default();
+                picked = (o.click, o.band);
+                toggled = o.toggle.clone();
+            }
+            PaneId::Gis => {
+                self.gis_pane(ui, inner, &th);
+            }
+        }
+
+        let gis_dock_btn = id == PaneId::Gis && gis_was_popped && !self.gis_popped;
+        let dock = gis_dock_btn
+            || vctx.input(|i| i.viewport().close_requested())
+            || Self::consume_pop_shortcut(&vctx);
+
+        if dock {
+            if id == PaneId::Gis {
+                self.gis_popped = false;
+                self.gis_init = None;
+            } else {
+                self.popped.retain(|(p, _)| *p != id);
+                self.pop_init.remove(&id);
+            }
+            self.save_state();
+            // Hide immediately on Wayland even if ROOT is occluded behind another app window,
+            // and raise ROOT back to the foreground on Hyprland/Omarchy monocle layouts.
+            vctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            activate_root_on_dock(&vctx, root_ctx, &closing_title);
+            return true;
+        }
+
+        let mut esc = false;
+        let mut mode_step = 0i32;
+        let mut toggle_bar = false;
+        if id != PaneId::Gis && !vctx.egui_wants_keyboard_input() && vctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            esc = true;
+        }
+        if id == PaneId::Core {
+            let m = Modifiers::COMMAND | Modifiers::SHIFT;
+            if vctx.input_mut(|i| i.consume_key(m, Key::E)) {
+                mode_step += 1;
+            }
+            if vctx.input_mut(|i| i.consume_key(m, Key::Q)) {
+                mode_step -= 1;
+            }
+        }
+        if id == PaneId::Gis {
+            toggle_bar = vctx.input_mut(|i| i.consume_key(Modifiers::SHIFT | Modifiers::CTRL, Key::B) || i.consume_key(Modifiers::SHIFT | Modifiers::COMMAND, Key::B));
+        }
+        // Filter out pop-out chords so pressing Ctrl+Shift+Space inside a pop-out never toggles another pane.
+        let mut keys = self.shortcuts(&vctx);
+        keys.retain(|a| !matches!(a, Action::PopOutPane | Action::PopOutGis));
+
+        if toggle_bar {
+            self.gis.show_layers = !self.gis.show_layers;
+        }
+        if toggled.is_some() {
+            self.apply_toggle(&toggled);
+        }
+        if esc {
+            self.esc_selection_then_zoom();
+        }
+        let had_keys = !keys.is_empty();
+        for a in keys {
+            self.run(root_ctx, a);
+        }
+        if mode_step != 0 && self.cv.on {
+            self.cv_mode_step(root_ctx, mode_step.signum());
+        }
+        let had_pick = picked.0.is_some() || picked.1.is_some();
+        self.apply_pick(picked.0, picked.1);
+        if had_keys && self.aniso_project.enabled {
+            self.sync_aniso_project_doc(root_ctx);
+        }
+        let was_dirty = self.dirty;
+        self.refresh();
+
+        // Save rounded window geometry only when it actually changes to avoid autosave churn.
+        let mut geometry: Option<[f32; 4]> = None;
+        vctx.input(|i| {
+            let v = i.viewport();
+            if v.maximized == Some(true) || v.minimized == Some(true) {
+                return;
+            }
+            if let (Some(o), Some(inner)) = (v.outer_rect, v.inner_rect) {
+                geometry = Some([o.min.x.round(), o.min.y.round(), inner.width().round(), inner.height().round()]);
+            }
+        });
+        if let Some(g) = geometry {
+            if id == PaneId::Gis {
+                if self.gis_win != Some(g) {
+                    self.gis_win = Some(g);
+                }
+            } else if let Some(e) = self.popped.iter_mut().find(|(p, _)| *p == id) {
+                if e.1 != Some(g) {
+                    e.1 = Some(g);
+                }
+            }
+        }
+
+        if had_pick || toggled.is_some() || esc || mode_step != 0 || toggle_bar || had_keys || was_dirty {
+            vctx.request_repaint();
+            vctx.request_repaint_of(egui::ViewportId::ROOT);
+            for (p, _) in &self.popped {
+                if *p != id {
+                    vctx.request_repaint_of(egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{p:?}"))));
+                }
+            }
+            if id != PaneId::Gis && self.gis_on && self.gis_popped {
+                vctx.request_repaint_of(egui::ViewportId::from_hash_of("ams-studio-gis-popout"));
+            }
+        }
+        false
     }
 
     /// The panes that are popped out, each in a native window of its own (movable to another screen). Closing the window and
@@ -3748,23 +4170,26 @@ impl App {
         });
         let popped_now: Vec<PaneId> = self.popped.iter().map(|(p, _)| *p).collect();
         self.pop_init.retain(|p, _| popped_now.contains(p));
-        // a popped-out window only paints when something asks for it: with the ARM view off there is no child
-        // process finishing, so ask for a short settle of frames - without this the window idles on an early
-        // frame and the toggle row never reaches the screen (the ON state was kept awake by accident)
-        if !popped_now.is_empty() {
-            self.pop_settle = self.pop_settle.saturating_add(1);
-            if self.pop_settle < 30 {
+        let use_deferred = self.shared_self.is_some();
+        if !use_deferred {
+            // Immediate fallback (standalone / headless tests): brief settle repaints until the window reports a real height.
+            if !popped_now.is_empty() {
+                self.pop_settle = self.pop_settle.saturating_add(1);
+                if self.pop_settle < 30 {
+                    ctx.request_repaint();
+                }
+            } else {
+                self.pop_settle = 0;
+                self.pop_awake = false;
+            }
+            if !self.pop_awake && !popped_now.is_empty() {
                 ctx.request_repaint();
             }
-        } else {
+        } else if popped_now.is_empty() {
             self.pop_settle = 0;
             self.pop_awake = false;
         }
-        if !self.pop_awake && !popped_now.is_empty() {
-            ctx.request_repaint();
-        }
         let list: Vec<(PaneId, Option<[f32; 4]>)> = self.popped.clone();
-        let th = self.theme();
         for (id, geom) in list {
             let names = self.pane_names();
             let title = match id {
@@ -3778,99 +4203,14 @@ impl App {
             if x.is_finite() && y.is_finite() {
                 builder = builder.with_position([x, y]);
             }
-            let mut dock = false;
-            let mut geometry: Option<[f32; 4]> = None;
-            let mut picked: (Option<usize>, Option<Vec<usize>>) = (None, None);
-            let mut toggled: Option<Vec<usize>> = None;
-            let mut mode_step = 0i32;
-            let mut esc = false;
-            let mut keys: Vec<Action> = vec![];
-            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{id:?}"))), builder, |ui, _class| {
-                let rect = ui.available_rect_before_wrap();
-                ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
-                if ui.available_size().y > 1.0 || rect.height() > 1.0 {
-                    self.pop_awake = true;
-                }
-                if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && id == PaneId::Stereo && self.pop_dbg != 90 {
-                    self.pop_dbg += 1;
-                    eprintln!("popdbg {}: view={} airm={} avail={:?}", self.pop_dbg, self.arm_view, self.arm.n_tensors(), ui.available_size());
-                }
-                ui.allocate_rect(rect, Sense::hover());
-                let inner = rect.shrink(6.0);
-                let out = match id {
-                    PaneId::Core => {
-                        self.cv.rect = inner;
-                        let o = self.cv_pane(ui, inner, &th);
-                        toggled = o.toggle.clone();
-                        o
-                    }
-                    PaneId::Stereo => {
-                        // plot_slot -> pane_frame already provides the single "ARM view" toggle in the card header.
-                        let d = self.slot_data();
-                        self.plot_slot(ui, 0, inner, &d, &th)
-                    }
-                    PaneId::Plot(k) => {
-                        let d = self.slot_data();
-                        self.plot_slot(ui, k, inner, &d, &th)
-                    }
-                    PaneId::Gis => plots::PlotOut::default(),
-                };
-                if let PaneId::Stereo | PaneId::Plot(_) = id {
-                    let slot = if let PaneId::Plot(k) = id { k } else { 0 };
-                    self.hover[slot] = out.hover.clone().unwrap_or_default();
-                }
-                picked = (out.click, out.band);
-                toggled = out.toggle.clone();
-                let vctx = ui.ctx().clone();
-                dock = vctx.input(|i| i.viewport().close_requested()) || vctx.input_mut(|i| i.consume_key(Modifiers::SHIFT | Modifiers::CTRL, Key::Space));
-                // Esc pressed in this window never reaches the main window's shortcuts (each native window has its own input)
-                if !vctx.egui_wants_keyboard_input() && vctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                    esc = true;
-                }
-                // the window of the core viewer holds nothing else: Ctrl+Shift+E / Q (Cmd on a Mac) always mean the cubes here
-                if id == PaneId::Core {
-                    let m = Modifiers::COMMAND | Modifiers::SHIFT;
-                    if vctx.input_mut(|i| i.consume_key(m, Key::E)) {
-                        mode_step += 1;
-                    }
-                    if vctx.input_mut(|i| i.consume_key(m, Key::Q)) {
-                        mode_step -= 1;
-                    }
-                }
-                // the same keys as in the main window (Q / E next and previous sub-specimen, W phase, F-keys, Shift+Q / E ...)
-                // work in the window of a popped-out pane: each native window has its own keyboard input
-                keys = self.shortcuts(&vctx);
-                vctx.input(|i| {
-                    let v = i.viewport();
-                    // a maximized or minimized window keeps the size it had before (that is what is saved)
-                    if v.maximized == Some(true) || v.minimized == Some(true) {
-                        return;
-                    }
-                    if let (Some(o), Some(inner)) = (v.outer_rect, v.inner_rect) {
-                        geometry = Some([o.min.x, o.min.y, inner.width(), inner.height()]);
-                    }
+            let vid = egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{id:?}")));
+            if use_deferred {
+                self.deferred_pops.push((vid, builder, id));
+            } else {
+                let rctx = ctx.clone();
+                ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+                    let _ = self.render_popout_viewport(ui, id, &rctx);
                 });
-            });
-            if toggled.is_some() {
-                self.apply_toggle(&toggled);
-            }
-            if esc {
-                self.esc_selection_then_zoom();
-            }
-            for a in keys {
-                self.run(ctx, a);
-            }
-            if mode_step != 0 && self.cv.on {
-                self.cv_mode_step(ctx, mode_step.signum());
-            }
-            self.apply_pick(picked.0, picked.1);
-            if dock {
-                self.popped.retain(|(p, _)| *p != id);
-                self.pop_init.remove(&id);
-            } else if let Some(g) = geometry {
-                if let Some(e) = self.popped.iter_mut().find(|(p, _)| *p == id) {
-                    e.1 = Some(g);
-                }
             }
         }
     }
@@ -4165,7 +4505,7 @@ impl App {
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // the ARM view toggle of the stereonet card, at the right of its header (v0.5.7 put it where the
             // Pop out checkbox was; popping a pane out stays on Shift+Ctrl+Space and on the window itself)
-            if i == 0 {
+            if i == 0 && !self.aniso_project.enabled {
                 let on = self.arm_view;
                 if ui.add(egui::Button::selectable(on, "ARM view")).on_hover_text("Show all companion AIRM specimens on a synced stereonet next to the AMS net. Selecting on either stereonet highlights the matching specimens on both.").clicked() {
                     self.arm_view = !on;
@@ -4249,7 +4589,11 @@ impl App {
         let mut close = false;
         // the stereonet's options stay narrow; the plot panes get a wide pop-out with X and Y side by side. It starts at
         // the arrow that opened it and slides to the left when there is no room on the right.
-        let w = if i == 0 { 340.0 } else { 580.0f32.min(screen.width() - 16.0) };
+        let w = if i == 0 {
+            if self.aniso_project.enabled { 430.0 } else { 340.0 }
+        } else {
+            580.0f32.min(screen.width() - 16.0)
+        };
         let arrow = self.arrow_rect[i];
         let x = (arrow.min.x - 12.0).min(screen.max.x - w - 8.0).max(screen.min.x + 8.0);
         // below the header when it fits, else above it (never over the arrow that opened it); the height is the one it had last time
@@ -4284,16 +4628,22 @@ impl App {
                     ui.separator();
                     match i {
                         0 => {
-                            ui.horizontal(|ui| {
-                                for (a, n) in ["K1", "K2", "K3"].iter().enumerate() {
-                                    let (rr, _) = ui.allocate_exact_size(Vec2::new(54.0, 22.0), Sense::hover());
-                                    ui.painter().rect_filled(rr, 3.0, class_color(a as u8 + 1, dark).unwrap_or(Color32::GRAY));
-                                    ui.scope_builder(UiBuilder::new().max_rect(rr.shrink2(Vec2::new(3.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
-                                        ui.checkbox(&mut self.show_k[a], RichText::new(*n).color(Color32::BLACK));
-                                    });
-                                }
+                            if self.aniso_project.enabled {
+                                self.draw_aniso_layers_grid(ui);
+                                ui.separator();
                                 ui.checkbox(&mut self.st_mf, "MF").on_hover_text("Magnetic foliation: a great circle perpendicular to each K3");
-                            });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    for (a, n) in ["K1", "K2", "K3"].iter().enumerate() {
+                                        let (rr, _) = ui.allocate_exact_size(Vec2::new(54.0, 22.0), Sense::hover());
+                                        ui.painter().rect_filled(rr, 3.0, class_color(a as u8 + 1, dark).unwrap_or(Color32::GRAY));
+                                        ui.scope_builder(UiBuilder::new().max_rect(rr.shrink2(Vec2::new(3.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                                            ui.checkbox(&mut self.show_k[a], RichText::new(*n).color(Color32::BLACK));
+                                        });
+                                    }
+                                    ui.checkbox(&mut self.st_mf, "MF").on_hover_text("Magnetic foliation: a great circle perpendicular to each K3");
+                                });
+                            }
                             ui.checkbox(&mut self.st_data, RichText::new("Data points").strong());
                             self.k1_class_ui(ui);
                             egui::CollapsingHeader::new(RichText::new("Classification").small().weak()).id_salt("st-swir5").default_open(self.st_swir5).show(ui, |ui| {
@@ -4305,7 +4655,16 @@ impl App {
                             ui.separator();
                             self.planes_ui(ui);
                             ui.separator();
-                            ui.checkbox(&mut self.st_overlay.mean, RichText::new("Mean tensor").strong());
+                            if self.aniso_project.enabled {
+                                self.draw_aniso_overlay_types_ui(ui);
+                            }
+                            if ui.checkbox(&mut self.st_overlay.mean, RichText::new("Mean tensor").strong()).changed()
+                                && self.st_overlay.mean
+                                && !self.st_overlay.conf
+                                && !self.st_overlay.planes.iter().any(|&v| v)
+                            {
+                                self.st_overlay.conf = true;
+                            }
                             ui.add_enabled_ui(self.st_overlay.mean, |ui| {
                                 ui.indent("mt", |ui| {
                                     ui.checkbox(&mut self.st_overlay.conf, "Conf. ellipses");
@@ -4314,7 +4673,12 @@ impl App {
                                     }
                                 });
                             });
-                            ui.checkbox(&mut self.st_overlay.boot, RichText::new("Bootstrap").strong());
+                            if ui.checkbox(&mut self.st_overlay.boot, RichText::new("Bootstrap").strong()).changed()
+                                && self.st_overlay.boot
+                                && !self.st_overlay.boot_conf
+                            {
+                                self.st_overlay.boot_conf = true;
+                            }
                             ui.add_enabled_ui(self.st_overlay.boot, |ui| {
                                 ui.indent("bt", |ui| {
                                     ui.checkbox(&mut self.st_overlay.boot_conf, "Conf. ellipses");
@@ -5447,6 +5811,436 @@ mod pops_tests {
         // --reset-windows forgets the places, nothing else
         let before = "dark=1\nwin_w=1280\nwin_x=-1920\nwin_y=10\ngis_win=1,2,900,600\npops=stereo@-1920,40,900,640;p1\nhfrac=0.5\n";
         assert_eq!(without_window_positions(before), "dark=1\nwin_w=1280\npops=stereo;p1\nhfrac=0.5\n");
+    }
+
+    #[test]
+    fn ams_app_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<App>();
+    }
+
+    #[test]
+    fn deferred_popout_ctrl_shift_space_docks_immediately_and_hides_viewport() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.begin_pass(egui::RawInput::default());
+        let app = App::new_embedded(&ctx, None);
+        ctx.end_pass().textures_delta.clear();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(app));
+        {
+            let mut a = shared.lock().unwrap();
+            a.popped.clear();
+            a.gis_on = false;
+            a.gis_popped = false;
+            a.toggle_pane_pop(PaneId::Stereo);
+        }
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| App::ui_tab_shared(&shared, ui),
+        );
+        out.textures_delta.clear();
+        let vid = egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{:?}", PaneId::Stereo)));
+        let vo = out.viewport_output.get(&vid).expect("stereo pop-out must be registered as a viewport");
+        let cb = vo.viewport_ui_cb.clone().expect("stereo pop-out must be a deferred viewport callback");
+
+        // Run the deferred viewport callback independently (simulating ROOT occluded on Wayland) with Ctrl+Shift+Space.
+        let mut child_out = ctx.run_ui(
+            egui::RawInput {
+                viewport_id: vid,
+                viewports: [
+                    (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                    (vid, egui::ViewportInfo::default()),
+                ]
+                .into_iter()
+                .collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                time: Some(0.2),
+                events: vec![egui::Event::Key {
+                    key: Key::Space,
+                    physical_key: Some(Key::Space),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| cb(ui),
+        );
+        child_out.textures_delta.clear();
+        let a = shared.lock().unwrap();
+        assert!(!a.popped.iter().any(|(p, _)| *p == PaneId::Stereo), "Ctrl+Shift+Space inside pop-out must remove Stereo from popped immediately");
+        assert!(!a.gis_popped, "Ctrl+Shift+Space inside Stereo pop-out must not toggle GIS pop-out");
+        assert!(
+            child_out.viewport_output.get(&vid).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Visible(false))),
+            "pop-out viewport must hide immediately on dock"
+        );
+        assert!(
+            child_out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)),
+            "ROOT viewport must be focused on dock"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            child_out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                v.commands.contains(&egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical))
+            }),
+            "ROOT viewport must request attention (xdg_activation_v1) on Linux when docking"
+        );
+    }
+
+    #[test]
+    fn popout_stereonet_w_key_switches_in_and_out_of_phase_immediately() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.begin_pass(egui::RawInput::default());
+        let app = App::new_embedded(&ctx, None);
+        ctx.end_pass().textures_delta.clear();
+
+        // Build a synthetic Doc where in-phase K1 points along +X (dec 0, inc 0)
+        // and out-of-phase K1 is rotated by ~45 deg in azimuth.
+        let ip_t = [[1.20e-3, 0.0, 0.0], [0.0, 1.00e-3, 0.0], [0.0, 0.0, 0.80e-3]];
+        let (s, c) = 45.0f64.to_radians().sin_cos();
+        let rz = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let oop_t = ams_core::tensor::rotate_tensor(&ip_t, &rz);
+        let sp = ams_core::ams::Specimen {
+            name: "PHASE1".into(),
+            volume_cm3: 10.0,
+            field_am: 200.0,
+            freq_hz: 976.0,
+            instrument: "MFK1".into(),
+            orient: None,
+            georot: None,
+            inphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: ip_t, ftest: [0.0; 3] },
+            outphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: oop_t, ftest: [0.0; 3] },
+        };
+        let doc = Doc {
+            path: PathBuf::from("synthetic_phase.ams"),
+            raw: Vec::new(),
+            specs: vec![sp],
+            active: vec![true],
+            selected: vec![false],
+            modified: false,
+            synthetic: true,
+            note: None,
+        };
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(app));
+        let k1_color = {
+            let mut a = shared.lock().unwrap();
+            a.set = None;
+            a.sd = Default::default();
+            a.restore_root = None;
+            a.restore_file = None;
+            a.aniso_project.enabled = false;
+            a.st_overlay = Default::default();
+            a.st_swir5 = false;
+            a.st_k1c = false;
+            a.color = Default::default();
+            a.filter = 0;
+            a.doc = Some(doc);
+            a.out_phase = false;
+            a.show_k = [true, false, false];
+            a.st_data = true;
+            a.coord = CoordSys::Specimen;
+            a.dirty = true;
+            a.refresh();
+            a.popped.clear();
+            a.gis_on = false;
+            a.gis_popped = false;
+            a.toggle_pane_pop(PaneId::Stereo);
+            a.k_colors[0]
+        };
+
+        // Register the deferred Stereo viewport once on ROOT.
+        let mut root_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| App::ui_tab_shared(&shared, ui),
+        );
+        root_out.textures_delta.clear();
+        let vid = egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{:?}", PaneId::Stereo)));
+        let cb = root_out
+            .viewport_output
+            .get(&vid)
+            .expect("stereo pop-out viewport registered")
+            .viewport_ui_cb
+            .clone()
+            .expect("stereo pop-out deferred callback");
+
+        let run_pop = |time: f64, events: Vec<egui::Event>| -> Pos2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    viewport_id: vid,
+                    viewports: [
+                        (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                        (vid, egui::ViewportInfo::default()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| cb(ui),
+            );
+            out.textures_delta.clear();
+            // Locate the K1 square marker inside the stereonet area (exclude small legend swatch at bottom-left).
+            let mut markers = Vec::new();
+            for cs in &out.shapes {
+                if let egui::Shape::Rect(r) = &cs.shape {
+                    if r.fill == k1_color && r.rect.width() >= 4.0 && r.rect.width() <= 20.0 && r.rect.center().x > 160.0 {
+                        markers.push(r.rect.center());
+                    }
+                }
+            }
+            assert_eq!(markers.len(), 1, "expected 1 K1 marker in popout stereonet, got {markers:?}");
+            markers[0]
+        };
+
+        let w_press = vec![
+            egui::Event::Key { key: Key::W, physical_key: Some(Key::W), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            egui::Event::Key { key: Key::W, physical_key: Some(Key::W), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ];
+
+        // 1. Initial in-phase marker position (no ROOT frames run after registration).
+        let pos_ip = run_pop(0.2, Vec::new());
+
+        // 2. Press W in the popped-out viewport -> must flip to out-of-phase and clear dirty immediately.
+        let _ = run_pop(0.3, w_press.clone());
+        {
+            let a = shared.lock().unwrap();
+            assert!(a.out_phase, "pressing W in popout must switch out_phase to true");
+            assert!(!a.dirty, "render_popout_viewport must refresh derived state immediately after W");
+        }
+        let pos_oop = run_pop(0.4, Vec::new());
+        assert!(
+            pos_ip.distance(pos_oop) > 10.0,
+            "K1 marker must move on popout stereonet when switching IP -> OOP: {pos_ip:?} vs {pos_oop:?}"
+        );
+
+        // 3. Press W again -> must flip back to in-phase and restore K1 position.
+        let _ = run_pop(0.5, w_press);
+        {
+            let a = shared.lock().unwrap();
+            assert!(!a.out_phase, "pressing W again in popout must switch out_phase back to false");
+            assert!(!a.dirty, "render_popout_viewport must refresh derived state immediately after second W");
+        }
+        let pos_ip2 = run_pop(0.6, Vec::new());
+        assert!(
+            pos_ip.distance(pos_ip2) < 0.5,
+            "K1 marker must return to in-phase position: {pos_ip:?} vs {pos_ip2:?}"
+        );
+    }
+
+    #[test]
+    fn asd_keys_toggle_aarm_airm_ams_in_main_and_popout_only_when_project_enabled() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.begin_pass(egui::RawInput::default());
+        let mut app = App::new_embedded(&ctx, None);
+        ctx.end_pass().textures_delta.clear();
+        app.set = None;
+        app.sd = Default::default();
+        app.restore_root = None;
+        app.restore_file = None;
+        app.aniso_project.show = [true; 3];
+
+        // When no anisotropy project is enabled, A/S/D must not flip show flags.
+        app.aniso_project.enabled = false;
+        for (idx, k) in [Key::A, Key::S, Key::D].into_iter().enumerate() {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let acts = app.shortcuts(ui.ctx());
+                    for a in acts {
+                        app.run(ui.ctx(), a);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            assert!(app.aniso_project.show[idx], "key {k:?} must not toggle show[{idx}] when project is disabled");
+        }
+
+        // In main window with project enabled, A/S/D toggle AARM/AIRM/AMS independently.
+        app.aniso_project.enabled = true;
+        for (idx, k) in [Key::A, Key::S, Key::D].into_iter().enumerate() {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let acts = app.shortcuts(ui.ctx());
+                    for a in acts {
+                        app.run(ui.ctx(), a);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            assert!(!app.aniso_project.show[idx], "key {k:?} must hide dataset {idx} in main window");
+        }
+
+        // Inside a popped-out stereonet deferred viewport, A/S/D toggle them back on.
+        app.popped.clear();
+        app.gis_on = false;
+        app.gis_popped = false;
+        app.toggle_pane_pop(PaneId::Stereo);
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(app));
+        let mut root_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| App::ui_tab_shared(&shared, ui),
+        );
+        root_out.textures_delta.clear();
+        let vid = egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{:?}", PaneId::Stereo)));
+        let cb = root_out
+            .viewport_output
+            .get(&vid)
+            .expect("stereo pop-out viewport registered")
+            .viewport_ui_cb
+            .clone()
+            .expect("stereo pop-out deferred callback");
+        for (idx, k) in [Key::A, Key::S, Key::D].into_iter().enumerate() {
+            let mut pop_out = ctx.run_ui(
+                egui::RawInput {
+                    viewport_id: vid,
+                    viewports: [
+                        (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                        (vid, egui::ViewportInfo::default()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                    time: Some(0.2 + idx as f64 * 0.1),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                        egui::Event::Key { key: k, physical_key: Some(k), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+                    ],
+                    ..Default::default()
+                },
+                |ui| cb(ui),
+            );
+            pop_out.textures_delta.clear();
+            let a = shared.lock().unwrap();
+            assert!(a.aniso_project.show[idx], "key {k:?} must re-show dataset {idx} in popped-out stereonet");
+        }
+    }
+
+    #[test]
+    fn deferred_gis_popout_ctrl_shift_space_docks_immediately() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.begin_pass(egui::RawInput::default());
+        let app = App::new_embedded(&ctx, None);
+        ctx.end_pass().textures_delta.clear();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(app));
+        {
+            let mut a = shared.lock().unwrap();
+            a.popped.clear();
+            a.gis_on = true;
+            a.gis_popped = true;
+        }
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| App::ui_tab_shared(&shared, ui),
+        );
+        out.textures_delta.clear();
+        let vid = egui::ViewportId::from_hash_of("ams-studio-gis-popout");
+        let vo = out.viewport_output.get(&vid).expect("GIS pop-out must be registered");
+        let cb = vo.viewport_ui_cb.clone().expect("GIS pop-out must be deferred");
+        let mut child_out = ctx.run_ui(
+            egui::RawInput {
+                viewport_id: vid,
+                viewports: [
+                    (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                    (vid, egui::ViewportInfo::default()),
+                ]
+                .into_iter()
+                .collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                time: Some(0.2),
+                events: vec![egui::Event::Key {
+                    key: Key::Space,
+                    physical_key: Some(Key::Space),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| cb(ui),
+        );
+        child_out.textures_delta.clear();
+        let a = shared.lock().unwrap();
+        assert!(!a.gis_popped, "Ctrl+Shift+Space inside GIS pop-out must dock GIS immediately");
+        assert!(
+            child_out.viewport_output.get(&vid).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Visible(false))),
+            "GIS pop-out viewport must hide immediately on dock"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            child_out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                v.commands.contains(&egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical))
+            }),
+            "ROOT viewport must request attention (xdg_activation_v1) on Linux when docking GIS"
+        );
+    }
+
+    #[test]
+    fn select_hyprland_root_address_picks_main_rockmag_window() {
+        let monocle = r#"[
+            {"address":"0x56313b083680","pid":999,"title":"Helium","initialTitle":"Helium","focusHistoryID":1},
+            {"address":"0x56313b09b3c0","pid":42,"title":"AMS Studio - Stereo","initialTitle":"AMS Studio - Stereo","focusHistoryID":0},
+            {"address":"0x5631394f7420","pid":42,"title":"RockMag Studio — AMS","initialTitle":"RockMag Studio","focusHistoryID":2}
+        ]"#;
+        assert_eq!(select_hyprland_root_address(monocle, 42, "AMS Studio - Stereo").as_deref(), Some("0x5631394f7420"));
+
+        let two_popouts = r#"[
+            {"address":"0x56313b09b3c0","pid":42,"title":"AMS Studio - Stereo","initialTitle":"AMS Studio - Stereo","focusHistoryID":0},
+            {"address":"0x56313b09b3c1","pid":42,"title":"AMS Studio - GIS viewer","initialTitle":"AMS Studio - GIS viewer","focusHistoryID":1},
+            {"address":"0x5631394f7420","pid":42,"title":"RockMag Studio — ARM","initialTitle":"RockMag Studio","focusHistoryID":3}
+        ]"#;
+        assert_eq!(select_hyprland_root_address(two_popouts, 42, "AMS Studio - Stereo").as_deref(), Some("0x5631394f7420"));
+
+        let standalone = r#"[
+            {"address":"0x56313b09b3c0","pid":77,"title":"AMS Studio - Stereo","initialTitle":"AMS Studio - Stereo","focusHistoryID":0},
+            {"address":"0x5631394f7420","pid":77,"title":"AMS Studio","initialTitle":"AMS Studio","focusHistoryID":2}
+        ]"#;
+        assert_eq!(select_hyprland_root_address(standalone, 77, "AMS Studio - Stereo").as_deref(), Some("0x5631394f7420"));
+
+        let malformed = r#"[
+            {"address":"0xnothex","pid":42,"title":"RockMag Studio — AMS","initialTitle":"RockMag Studio","focusHistoryID":2}
+        ]"#;
+        assert_eq!(select_hyprland_root_address(malformed, 42, "AMS Studio - Stereo"), None);
     }
 }
 

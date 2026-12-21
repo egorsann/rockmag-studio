@@ -9,21 +9,18 @@ use arm_core::fit::{self, Anchor, LineFit, PlaneFit};
 use arm_core::model::*;
 use arm_core::orient::Coord;
 use arm_core::stats::{self, Fisher};
-use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
 /// The page tabs of the strip under the menu bar, in order.
 pub const MODE_TABS: &[(Mode, &str)] = &[
-    (Mode::Preview, "Specimen plots"),
     (Mode::Browser, "Set plots"),
     (Mode::Group, "Group statistics"),
-    (Mode::Aniso, "Anisotropy"),
     (Mode::Acquisition, "Acquisition test"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    Preview,
     Browser,
     Group,
     Aniso,
@@ -33,7 +30,6 @@ pub enum Mode {
 /// The tokens of the `page=` line of settings.txt: mode:tab:coord, so the page of the last session comes back.
 pub fn mode_token(m: Mode) -> &'static str {
     match m {
-        Mode::Preview => "preview",
         Mode::Browser => "browser",
         Mode::Group => "group",
         Mode::Aniso => "aniso",
@@ -43,8 +39,7 @@ pub fn mode_token(m: Mode) -> &'static str {
 
 pub fn mode_from_token(s: &str) -> Option<Mode> {
     match s {
-        "preview" => Some(Mode::Preview),
-        "browser" => Some(Mode::Browser),
+        "preview" | "browser" => Some(Mode::Browser),
         "group" => Some(Mode::Group),
         "aniso" => Some(Mode::Aniso),
         "acquisition" | "curve" | "arm-curve" => Some(Mode::Acquisition),
@@ -196,6 +191,12 @@ pub struct App {
     pub br_counts: Vec<usize>,
     pub br_tree: Option<crate::trees::DirNode>,
     pub br_expanded: std::collections::HashSet<PathBuf>,
+    pub br_groups: Vec<crate::trees::SpecimenGroup>,
+    pub br_group_by_specimen: bool,
+    pub br_spec_expanded: std::collections::HashSet<String>,
+    pub br_known_groups: std::collections::HashSet<String>,
+    pub br_project_sig: (Option<PathBuf>, usize, Option<PathBuf>, usize),
+    pub br_filter: String,
     pub br_active_file: Option<PathBuf>,
     pub br_error: Option<String>,
     /// Source path and cube name for the optional folder-wide sidebar.
@@ -358,6 +359,36 @@ pub fn info_icon(ui: &mut Ui, text: &str) {
         ui.set_max_width(380.0);
         ui.label(text);
     });
+}
+
+/// AMS-style 30 px collapsed sidebar strip with expand button and vertical label.
+pub(crate) fn collapsed_strip(
+    ui: &mut Ui,
+    id: &'static str,
+    tip: &str,
+    vertical_label: &str,
+    open: &mut bool,
+) {
+    egui::Panel::left(id)
+        .resizable(false)
+        .exact_size(30.0)
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(2.0);
+                if ui.small_button("\u{bb}").on_hover_text(tip).clicked() {
+                    *open = true;
+                }
+                ui.add_space(8.0);
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(vertical_label).small().weak())
+                        .selectable(false)
+                        .sense(Sense::click()),
+                );
+                if resp.on_hover_text(tip).clicked() {
+                    *open = true;
+                }
+            });
+        });
 }
 
 /// Files the Browser lists: specimen files and JR6 data (demagnetization or remanence anisotropy).
@@ -573,6 +604,12 @@ impl App {
             br_counts: vec![],
             br_tree: None,
             br_expanded: Default::default(),
+            br_groups: vec![],
+            br_group_by_specimen: true,
+            br_spec_expanded: Default::default(),
+            br_known_groups: Default::default(),
+            br_project_sig: (None, 0, None, 0),
+            br_filter: String::new(),
             br_active_file: None,
             br_error: None,
             all_cubes: None,
@@ -604,7 +641,11 @@ impl App {
             big_cross: false,
             group: Default::default(),
             aniso: Default::default(),
-            curve: arm_curve_ui::ArmCurveApp::new_subtab(None),
+            curve: if cfg!(test) {
+                arm_curve_ui::ArmCurveApp::new_subtab_default()
+            } else {
+                arm_curve_ui::ArmCurveApp::new_subtab(None)
+            },
             tools: Default::default(),
             info: None,
             confirm_browse: None,
@@ -668,16 +709,34 @@ impl App {
             }
         }
         if let Some((m, t, c)) = app.prefs.page.as_deref().and_then(page_parse) {
+            let m = if m == Mode::Aniso { Mode::Browser } else { m };
             let keep_mode = match m {
-                Mode::Aniso => !app.aniso.tensors.is_empty() || app.pv_specs.is_empty(),
-                Mode::Preview | Mode::Browser => !app.pv_specs.is_empty() || app.aniso.tensors.is_empty(),
-                Mode::Group | Mode::Acquisition => true,
+                Mode::Browser => true,
+                Mode::Group => app.prefs.show_group_tab,
+                Mode::Acquisition => true,
+                Mode::Aniso => false,
             };
             if keep_mode {
                 app.mode = m;
             }
             app.tab = t;
             app.coord = c;
+        }
+        if app.prefs.aniso_project.is_none() && !cfg!(test) {
+            let ams_cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            if let Some(ams_state) = ams_cfg_dir
+                .map(|d| d.join("ams-studio").join("state.txt"))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+            {
+                if let Some(val) = ams_state.lines().find_map(|l| l.strip_prefix("aniso_project=")) {
+                    let p = PathBuf::from(val.trim());
+                    if p.is_file() {
+                        app.prefs.aniso_project = Some(p);
+                    }
+                }
+            }
         }
         if app.prefs.aniso_project.is_none() && !app.prefs.aniso_project_discovery_done {
             if let Some(path) = app.prefs.browser_dir.as_deref().and_then(crate::aniso_project::discover_project) {
@@ -691,12 +750,31 @@ impl App {
                 Err(e) => app.aniso.project.message = format!("Could not reopen project: {e}"),
             }
         }
+        app.rebuild_specimen_groups();
         app.prefs_saved = app.prefs.clone();
         app
     }
 
     pub fn pal(&self) -> Pal {
         Pal::new(self.prefs.dark)
+    }
+
+    /// Updates the shared anisotropy project link list (owned by the AMS major tab) so `Set plots`
+    /// keeps AARM / AIRM `.jr6` files grouped with colored stage pills.
+    pub fn set_shared_aniso_project(&mut self, path: Option<PathBuf>) {
+        let cur = self.aniso.project.project.as_ref().map(|p| p.path.clone());
+        if cur == path {
+            return;
+        }
+        if let Some(p) = path {
+            if p.is_file() {
+                if let Ok(proj) = crate::aniso_project::Project::read(&p, self.prefs.sym.default_params) {
+                    self.aniso.project.activate(proj);
+                    self.prefs.aniso_project = Some(p);
+                    self.rebuild_specimen_groups();
+                }
+            }
+        }
     }
 
     /// Opens what was given on the command line (acquisition hints switch to Acquisition test; JR6 files go to Preview, a folder or .rs3 file to the Browser).
@@ -895,12 +973,18 @@ impl App {
             let prefs = self.prefs.clone();
             self.aniso.load(aniso_files, &prefs);
             if specs.is_empty() {
-                self.mode = Mode::Aniso;
-                // the sub-specimen tree follows this selection as well (user decision 2026-12-17)
+                // Keep Set plots open if the user is browsing raw data there.
                 self.pv_files = an_tree_files.clone();
                 self.pv_specs = an_tree_specs.clone();
                 self.pv_cur = 0;
                 self.sel_cubes.retain(|k| *k < self.pv_specs.len());
+                self.sel.clear();
+                self.specimen_changed();
+                if self.mode == Mode::Browser {
+                    self.note(format!("Remanence anisotropy runs (n={n_aniso}) are also ready on the Anisotropy tab."));
+                } else {
+                    self.mode = Mode::Aniso;
+                }
                 if !errs.is_empty() {
                     self.err(errs.join("\n"));
                 }
@@ -908,7 +992,7 @@ impl App {
                 self.prefs_saved = self.prefs.clone();
                 return;
             }
-            self.note(format!("Remanence anisotropy runs (n={n_aniso}) were opened on the Anisotropy page."));
+            self.note(format!("Remanence anisotropy runs (n={n_aniso}) are also ready on the Anisotropy tab."));
         }
         if !errs.is_empty() {
             self.err(errs.join("\n"));
@@ -919,7 +1003,11 @@ impl App {
         self.pv_files = files;
         self.pv_specs = specs;
         self.pv_cur = 0;
-        self.mode = Mode::Preview;
+        self.mode = Mode::Browser;
+        self.tab = Tab::Overview;
+        if let Some(f) = self.pv_files.first() {
+            crate::trees::expand_groups_for_file(&self.br_groups, &mut self.br_spec_expanded, f);
+        }
         self.sel.clear();
         self.specimen_changed();
         self.prefs.save();
@@ -1005,6 +1093,72 @@ impl App {
         self.br_tree = Some(tree);
         self.br_dir = Some(d.clone());
         self.prefs.browser_dir = Some(d);
+        self.rebuild_specimen_groups();
+    }
+
+    fn current_project_sig(&self) -> (Option<PathBuf>, usize, Option<PathBuf>, usize) {
+        let (ap, an) = self
+            .aniso
+            .project
+            .project
+            .as_ref()
+            .map(|p| (Some(p.path.clone()), p.links.len()))
+            .unwrap_or((None, 0));
+        let (cp, cn) = self.curve.project_sig();
+        (ap, an, cp, cn)
+    }
+
+    /// Combines folder-scanned files with linked Anisotropy (AARM/AIRM), Acquisition (DC/AC/demag),
+    /// and NRM project files into alphabetical specimen groups for the `Set plots` sidebar.
+    pub fn rebuild_specimen_groups(&mut self) {
+        self.br_project_sig = self.current_project_sig();
+        let mut groups = self
+            .br_tree
+            .as_ref()
+            .map(crate::trees::group_files_by_specimen)
+            .unwrap_or_default();
+
+        let mut linked: Vec<(String, String, PathBuf)> = Vec::new();
+        if let Some(proj) = &self.aniso.project.project {
+            for l in &proj.links {
+                if l.kind != crate::aniso_project::Kind::Ams && l.path.is_file() {
+                    linked.push((l.core.to_ascii_uppercase(), l.kind.token().to_string(), l.path.clone()));
+                }
+            }
+        }
+        let curve_links = self.curve.project_linked_files();
+        let curve_has_links = !curve_links.is_empty();
+        for (id, tag, path) in curve_links {
+            linked.push((id, tag.to_string(), path));
+        }
+        if let Some((prefix, nrm_dir)) = self.curve.project_nrm_dir() {
+            linked.extend(crate::trees::scan_nrm_dir_links(&nrm_dir, Some(&prefix)));
+        }
+
+        // Fallback: if the Acquisition tab has no project open yet, discover a sibling
+        // `*_ARM_rockmag_dependancy.json` under the anisotropy project's root folder.
+        if !curve_has_links {
+            if let Some(aniso_root) = self.aniso.project.project.as_ref().and_then(|p| p.path.parent()) {
+                if let Some(arm_proj) = find_arm_project_json(aniso_root) {
+                    if let Some((prefix, arm_links, nrm_dir)) = read_arm_project_links(&arm_proj) {
+                        linked.extend(arm_links);
+                        if let Some(dir) = nrm_dir {
+                            linked.extend(crate::trees::scan_nrm_dir_links(&dir, prefix.as_deref()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !linked.is_empty() {
+            crate::trees::merge_project_links_into_groups(&mut groups, &linked, &count_cubes);
+        }
+        for g in &groups {
+            if self.br_known_groups.insert(g.id.clone()) {
+                self.br_spec_expanded.insert(g.id.clone());
+            }
+        }
+        self.br_groups = groups;
     }
 
     pub fn browser_back(&mut self) {
@@ -1087,6 +1241,7 @@ impl App {
     pub fn select_file_path(&mut self, p: PathBuf) {
         self.br_active_file = Some(p.clone());
         self.br_cur = self.br_files.iter().position(|f| *f == p);
+        crate::trees::expand_groups_for_file(&self.br_groups, &mut self.br_spec_expanded, &p);
         // the last session's file is remembered here and immediately flushed
         self.prefs.file = Some(p.clone());
         if let Some(parent) = p.parent() {
@@ -1103,30 +1258,15 @@ impl App {
                         Err(e) => Err(e),
                         Ok(rows) => {
                             let an = arm_core::aniso::anisotropy_specimens(&rows);
-                            // The sub-specimen tree follows every selection, anisotropy files included: its
-                            // cubes are the specimens of whatever file the specimen bar points at.
+                            // Always load all raw Rema6 rows so Set plots shows the full file and
+                            // never auto-switches away from the current tab.
                             let all_specs = arm_core::jr6::make_specimens(&rows, &self.prefs.sym);
-                            let non_an: Vec<_> = rows.into_iter().filter(|r| !an.contains(&r.name)).collect();
-                            let non_an_specs = arm_core::jr6::make_specimens(&non_an, &self.prefs.sym);
-                            if !an.is_empty()
-                                && (non_an_specs.is_empty()
-                                    || self.mode == Mode::Aniso
-                                    || an.len() >= non_an_specs.len())
-                            {
+                            if !an.is_empty() {
                                 self.prefs.aniso_files = vec![p.clone()];
                                 let p_snap = self.prefs.clone();
                                 self.aniso.load(vec![p.clone()], &p_snap);
-                                self.mode = Mode::Aniso;
-                                // what the sub-specimen tree lists for this file, like every other selection
-                                self.pv_files = vec![p.clone()];
-                                self.pv_specs = all_specs;
-                                self.pv_cur = 0;
-                                self.sel_cubes.retain(|k| *k < self.pv_specs.len());
-                                self.prefs.save();
-                                self.prefs_saved = self.prefs.clone();
-                                return;
                             }
-                            Ok(non_an_specs)
+                            Ok(all_specs)
                         }
                     }
                 }
@@ -1139,7 +1279,7 @@ impl App {
                 self.br_error = None;
                 // The selection never switches the page: whichever tab was open stays open when a specimen
                 // file is picked in the specimen bar (user decision 2026-12-17, second pass). The file's
-                // specimens load either way, so returning to Specimen plots shows them.
+                // specimens load either way, so returning to Set plots shows them.
             }
             Err(e) => {
                 self.pv_specs = vec![];
@@ -1197,14 +1337,37 @@ impl App {
     pub fn step_specimen(&mut self, d: i32) {
         match self.mode {
             // small steps walk the cubes of the current file; big steps (Shift+Q / Shift+E) walk the files
-            Mode::Preview | Mode::Browser => {
+            Mode::Browser => {
                 if d.abs() >= 10 {
-                    let n = self.br_files.len() as i32;
-                    if n > 0 {
+                    if !self.br_files.is_empty() {
+                        let n = self.br_files.len() as i32;
                         let c = self.br_cur.map_or(if d > 0 { -1 } else { n }, |c| c as i32);
                         let i = (c + d).clamp(0, n - 1) as usize;
                         if Some(i) != self.br_cur {
                             self.select_file(i);
+                        }
+                    } else {
+                        let mut flat: Vec<PathBuf> = Vec::new();
+                        for g in &self.br_groups {
+                            for f in &g.files {
+                                if !flat.contains(&f.path) {
+                                    flat.push(f.path.clone());
+                                }
+                            }
+                        }
+                        if flat.is_empty() {
+                            if let Some(ref tree) = self.br_tree {
+                                crate::trees::collect_all_files(tree, &mut flat);
+                            }
+                        }
+                        let n = flat.len() as i32;
+                        if n > 0 {
+                            let cur = self.br_active_file.as_ref().and_then(|af| flat.iter().position(|p| p == af));
+                            let c = cur.map_or(if d > 0 { -1 } else { n }, |c| c as i32);
+                            let i = (c + d).clamp(0, n - 1) as usize;
+                            if Some(i) != cur {
+                                self.select_file_path(flat[i].clone());
+                            }
                         }
                     }
                 } else {
@@ -1229,8 +1392,8 @@ impl App {
     }
 
     pub fn save_current(&mut self) {
-        let (Some(i), Some(sp)) = (self.br_cur, self.cur_spec().cloned()) else { return };
-        let Some(p) = self.br_files.get(i).cloned() else { return };
+        let Some(sp) = self.cur_spec().cloned() else { return };
+        let Some(p) = self.br_active_file.clone().or_else(|| self.br_cur.and_then(|i| self.br_files.get(i).cloned())) else { return };
         if !is_rs3(&p) {
             return;
         }
@@ -1416,7 +1579,114 @@ impl App {
             return;
         }
         let (mods, up, down) = ctx.input(|i| (i.modifiers, i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
-        let cmd = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
+        let cmd = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k) || i.consume_key(egui::Modifiers::CTRL, k));
+        let shift_cmd = |k| {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::COMMAND, k)
+                    || i.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::CTRL, k)
+            })
+        };
+        if self.mode == Mode::Aniso {
+            if shift_cmd(egui::Key::Space) {
+                let pos = ctx.input(|i| i.pointer.latest_pos());
+                self.aniso.toggle_maximize_at(pos);
+            }
+            if shift_cmd(egui::Key::F12) {
+                self.aniso.clear_selection();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Insert)) {
+                self.aniso.invert_selection();
+            }
+            if cmd(egui::Key::B) {
+                self.prefs.browser_open = !self.prefs.browser_open;
+            }
+            if cmd(egui::Key::A) {
+                self.aniso.select_all();
+            }
+            if cmd(egui::Key::R) {
+                if self.aniso.project.enabled {
+                    self.aniso.project.reload(self.prefs.sym.default_params);
+                } else {
+                    self.aniso.reload();
+                }
+            }
+            if cmd(egui::Key::C) {
+                self.shot = Some(Shot::Copy);
+            }
+            if cmd(egui::Key::F) {
+                self.shot_dlg = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                self.aniso.show_detail_overlay = !self.aniso.show_detail_overlay;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
+                self.aniso.show_table_overlay = !self.aniso.show_table_overlay;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+                self.aniso.out_phase = false;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F4)) && self.aniso.has_out_phase() {
+                self.aniso.out_phase = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+                self.aniso.geo = false;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) && self.aniso.has_geo() {
+                self.aniso.geo = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+                if self.aniso.out_phase || self.aniso.has_out_phase() {
+                    self.aniso.out_phase = !self.aniso.out_phase;
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Q)) {
+                if self.aniso.project.enabled {
+                    self.aniso.project.step_core(-1);
+                } else {
+                    self.step_specimen(-10);
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::E)) {
+                if self.aniso.project.enabled {
+                    self.aniso.project.step_core(1);
+                } else {
+                    self.step_specimen(10);
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Q)) {
+                self.aniso.step_subspecimen(-1);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
+                self.aniso.step_subspecimen(1);
+            }
+            if !mods.any() {
+                if up {
+                    self.aniso.step_subspecimen(-1);
+                }
+                if down {
+                    self.aniso.step_subspecimen(1);
+                }
+            }
+            if cmd(egui::Key::O) {
+                self.menu_open();
+            }
+            if cmd(egui::Key::G) {
+                self.mode = Mode::Group;
+            }
+            if cmd(egui::Key::N) {
+                self.tools.open_ged(None, Default::default());
+            }
+            if cmd(egui::Key::I) {
+                self.menu_convert();
+            }
+            if cmd(egui::Key::E) {
+                self.shot = Some(Shot::Export);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
+                self.tools.settings = Some(self.prefs.clone());
+            }
+            return;
+        }
         if self.mode != Mode::Acquisition && cmd(egui::Key::O) {
             self.menu_open();
         }
@@ -1458,13 +1728,10 @@ impl App {
         if cmd(egui::Key::S) && self.mode == Mode::Group {
             self.group.save_as(&self.prefs);
         }
-        if self.mode == Mode::Aniso && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
-            self.aniso.out_phase = !self.aniso.out_phase;
-        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
             self.tools.settings = Some(self.prefs.clone());
         }
-        if !mods.any() && matches!(self.mode, Mode::Preview | Mode::Browser | Mode::Aniso) {
+        if !mods.any() && self.mode == Mode::Browser {
             if up {
                 self.step_specimen(-1);
             }
@@ -1570,39 +1837,44 @@ impl App {
                 if item(ui, "Save as ...", "Ctrl+S", self.mode == Mode::Group && !self.group.items.is_empty()) {
                     self.group.save_as(&self.prefs);
                 }
-                if item(ui, "Reload", "", true) {
+                if item(ui, "Reload", "Ctrl+R", true) {
                     match self.mode {
-                        Mode::Preview => {
-                            let f = self.pv_files.clone();
-                            if !f.is_empty() {
-                                self.open_preview(f);
-                            }
-                        }
                         Mode::Browser => {
-                            if let Some(i) = self.br_cur {
-                                self.select_file(i);
+                            if self.pv_files.len() > 1 {
+                                let f = self.pv_files.clone();
+                                self.open_preview(f);
+                            } else if let Some(p) = self
+                                .br_active_file
+                                .clone()
+                                .or_else(|| self.br_cur.and_then(|i| self.br_files.get(i).cloned()))
+                                .or_else(|| self.pv_files.first().cloned())
+                            {
+                                self.select_file_path(p);
                             }
                         }
                         Mode::Group => self.group.reload(),
-                        Mode::Aniso => self.aniso.reload(),
+                        Mode::Aniso => {
+                            if self.aniso.project.enabled {
+                                self.aniso.project.reload(self.prefs.sym.default_params);
+                            } else {
+                                self.aniso.reload();
+                            }
+                        }
                         Mode::Acquisition => self.curve.reload_file(),
                     }
                 }
                 if item(ui, "Close", "", true) {
                     match self.mode {
-                        Mode::Preview => {
-                            self.pv_specs.clear();
-                            self.pv_files.clear();
-                            self.mode = Mode::Browser;
-                        }
                         Mode::Group => self.group = Default::default(),
                         Mode::Aniso => self.aniso = Default::default(),
                         Mode::Acquisition => self.curve.clear_dataset(),
                         Mode::Browser => {
                             self.pv_specs = vec![];
+                            self.pv_files.clear();
                             self.pv_cur = 0;
                             self.sel_cubes = vec![];
                             self.br_cur = None;
+                            self.br_active_file = None;
                         }
                     }
                 }
@@ -1621,7 +1893,7 @@ impl App {
                 }
                 ui.separator();
                 let can_step = has_spec
-                    || (self.mode == Mode::Browser && !self.br_files.is_empty())
+                    || (self.mode == Mode::Browser && (!self.br_files.is_empty() || !self.br_groups.is_empty()))
                     || (self.mode == Mode::Aniso && !self.aniso.tensors.is_empty())
                     || self.mode == Mode::Acquisition;
                 if item(ui, "Previous specimen", "Q", can_step) {
@@ -1646,13 +1918,16 @@ impl App {
                     apply_style(ui.ctx(), d);
                 }
                 let mut b = self.prefs.browser_open;
-                if ui.checkbox(&mut b, "File browser").changed() {
+                if ui.checkbox(&mut b, if self.mode == Mode::Aniso { "File browser (Ctrl+B)" } else { "File browser" }).changed() {
                     self.prefs.browser_open = b;
                 }
-                ui.separator();
-                if item(ui, if self.aniso.out_phase { "In-phase AMS (Anisotropy page)" } else { "Out-of-phase AMS (Anisotropy page)" }, "W", true) {
-                    self.aniso.out_phase = !self.aniso.out_phase;
-                    self.mode = Mode::Aniso;
+                let mut sg = self.prefs.show_group_tab;
+                if ui.checkbox(&mut sg, "Show Group statistics tab").on_hover_text("Show or hide the Group statistics tab in the page tab strip (always reachable via File > Group statistics or Ctrl+G)").changed() {
+                    self.prefs.show_group_tab = sg;
+                    if !sg && self.mode == Mode::Group {
+                        self.mode = Mode::Browser;
+                    }
+                    self.prefs.save();
                 }
                 let mut h = self.prefs.oop_highlight;
                 if ui.checkbox(&mut h, "Highlight out-of-phase AMS").on_hover_text("A fat red outline around the Out-of-phase AMS button while the out-of-phase AMS is shown, so you do not forget what you are looking at").changed() {
@@ -1661,10 +1936,10 @@ impl App {
                 }
             });
             ui.menu_button("Graphics", |ui| {
-                if item(ui, "Save graphics to file ...", "Ctrl+E", true) {
+                if item(ui, "Save graphics to file ...", "Ctrl+F", true) {
                     self.shot_dlg = true;
                 }
-                if item(ui, "Copy to clipboard", "", true) {
+                if item(ui, "Copy to clipboard", "Ctrl+C", true) {
                     self.shot = Some(Shot::Copy);
                 }
             });
@@ -1686,10 +1961,6 @@ impl App {
                 }
                 if item(ui, "Specimen records table", "", true) {
                     self.tools.open(crate::tools::Win::Records);
-                }
-                ui.separator();
-                if item(ui, "Remanence anisotropy (AIRM / AARM)", "", true) {
-                    self.mode = Mode::Aniso;
                 }
             });
             ui.menu_button("Auxiliary", |ui| {
@@ -1722,7 +1993,7 @@ impl App {
     fn page_tab_strip(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             for &(m, l) in crate::app::MODE_TABS {
-                if m == Mode::Preview && self.pv_specs.is_empty() {
+                if m == Mode::Group && !self.prefs.show_group_tab && self.mode != Mode::Group {
                     continue;
                 }
                 let sel = self.mode == m;
@@ -1754,43 +2025,111 @@ impl App {
     }
 
     fn info_bar(&self, ui: &mut Ui) {
+        let h = 24.0;
+        let dark = ui.visuals().dark_mode;
         let Some(sp) = self.cur_spec() else {
-            ui.label(RichText::new(match self.mode {
-                Mode::Browser => "Choose a folder on the left: specimen files (.rs3) open here, JR6 files of an AIRM / AARM run on the Anisotropy page.",
-                Mode::Preview => "No specimens.",
-                _ => "",
-            }).weak());
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(match self.mode {
+                        Mode::Browser => "Choose a folder or specimen file on the left to inspect raw measurements.",
+                        _ => "",
+                    }).weak().small());
+                },
+            );
             return;
         };
         let o = &sp.header.orient;
-        let pair = |p: Option<(f64, f64)>| p.map(|(a, b)| format!("{}/{}", trim_num(a), trim_num(b))).unwrap_or_default();
-        egui::ScrollArea::horizontal().id_salt("infobar_scroll").auto_shrink([false, true]).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let sepa = |ui: &mut Ui| {
-                    ui.separator();
-                };
-                ui.label(format!("Name: {}", sp.header.name));
-                sepa(ui);
-                ui.label(sp.demag.label());
-                sepa(ui);
-                ui.label(format!("Records: {} ({}+{})", sp.records.len(), sp.n_demag(), sp.n_analyses()));
-                sepa(ui);
-                ui.label(format!("Specimen orientation: {}", pair(o.spec)));
-                sepa(ui);
-                ui.label(format!("Bedding: {}", pair(o.bedding)));
-                sepa(ui);
-                ui.label(format!("Fold axis: {}", pair(o.fold)));
-                sepa(ui);
-                let p = o.params.p;
-                ui.label(format!("Orientation parameters: {} {} {} {}", p[0], p[1], p[2], p[3]));
-            });
-        });
+        let pair = |p: Option<(f64, f64)>| p.map(|(a, b)| format!("{}/{}", trim_num(a), trim_num(b))).unwrap_or_else(|| "—".into());
+        let p = o.params.p;
+        let full_orient = format!(
+            "Specimen orientation: {}\nBedding: {}\nFold axis: {}\nOrientation parameters: {} {} {} {}",
+            pair(o.spec),
+            pair(o.bedding),
+            pair(o.fold),
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+        );
+        let pill = |ui: &mut Ui, text: &str, bg: Color32, fg: Color32, tip: &str| {
+            let resp = egui::Frame::new()
+                .fill(bg)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).size(11.0).strong().color(fg));
+                })
+                .response;
+            if !tip.is_empty() {
+                resp.on_hover_text(tip);
+            }
+        };
+        let (demag_bg, demag_fg) = if dark {
+            (Color32::from_rgb(0x1f, 0x35, 0x52), Color32::from_rgb(0x93, 0xc5, 0xfd))
+        } else {
+            (Color32::from_rgb(0xdb, 0xea, 0xfe), Color32::from_rgb(0x1e, 0x40, 0xaf))
+        };
+        let (rec_bg, rec_fg) = if dark {
+            (Color32::from_rgb(0x26, 0x2a, 0x31), Color32::from_rgb(0xd9, 0xdc, 0xe1))
+        } else {
+            (Color32::from_rgb(0xe5, 0xe7, 0xeb), Color32::from_rgb(0x1f, 0x29, 0x37))
+        };
+        let (sel_bg, sel_fg) = if dark {
+            (Color32::from_rgb(0x4a, 0x3e, 0x16), Color32::from_rgb(0xfd, 0xe0, 0x47))
+        } else {
+            (Color32::from_rgb(0xfe, 0xf0, 0x8a), Color32::from_rgb(0x71, 0x3f, 0x12))
+        };
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(&sp.header.name).strong().size(12.0));
+                pill(ui, sp.demag.label(), demag_bg, demag_fg, "Demagnetization / measurement type");
+                pill(
+                    ui,
+                    &format!("Records (n={})", sp.records.len()),
+                    rec_bg,
+                    rec_fg,
+                    &format!("Demag steps: (n={}) · Saved analyses: (n={})", sp.n_demag(), sp.n_analyses()),
+                );
+                pill(
+                    ui,
+                    &format!("Selected (n={})", self.sel_cubes.len()),
+                    sel_bg,
+                    sel_fg,
+                    "Selected sub-specimens in the left list",
+                );
+                ui.separator();
+                let compact_orient = format!("Spec {} · Bed {}", pair(o.spec), pair(o.bedding));
+                ui.add(egui::Label::new(RichText::new(compact_orient).small().weak().monospace()).truncate())
+                    .on_hover_text(full_orient);
+            },
+        );
     }
 
-    /// The bottom chip row of the data pages: coordinates as chips, the current cube's facts, the selection count and
-    /// the two import buttons aligned on the right.
-    fn chip_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+    /// Top toolbar of `Set plots`: sub-view tabs, coordinate chips, and a compact Import menu — matching the AMS and TX blueprints.
+    fn browser_toolbar(&mut self, ui: &mut Ui) {
+        let mut import_susc = false;
+        let mut import_ged = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for t in Tab::ALL {
+                let tip = match t {
+                    Tab::Overview => "Four-pane overview (stereonet, Zijderveld, decay, susceptibility)",
+                    Tab::Module => "Normalized magnitude and components vs step",
+                    Tab::Xyz => "Vector components X, Y, Z vs step",
+                    Tab::Pca => "Principal component analysis (line / great-circle fitting)",
+                    Tab::Great => "Great-circle plane intersections and Fisher statistics",
+                    Tab::Edit => "Inspect and edit raw specimen records",
+                };
+                if ui.add(egui::Button::selectable(self.tab == t, t.label())).on_hover_text(tip).clicked() {
+                    self.tab = t;
+                }
+            }
+            ui.separator();
             let avail: Vec<bool> = match self.cur_spec() {
                 Some(sp) => Coord::ALL.iter().map(|&c| sp.header.orient.available(c)).collect(),
                 None => vec![true, false, false, false],
@@ -1803,21 +2142,33 @@ impl App {
                     self.zoom = None;
                 }
             }
-            ui.separator();
-            let facts = match self.cur_spec() {
-                Some(sp) => format!("{}  (n={} records, n={} selected)", sp.header.name, sp.records.len(), self.sel_cubes.len()),
-                None => "no specimen open".to_string(),
-            };
-            ui.label(RichText::new(facts).weak().monospace());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Import susceptibility").on_hover_text("Add a susceptibility column from an imported file").clicked() {
-                    self.import_susceptibility(true);
-                }
-                if ui.small_button("Import geological data").on_hover_text("Read the _geo dependancy JSON of this folder").clicked() {
-                    self.import_ged_all();
-                }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                info_icon(
+                    ui,
+                    "Switch views above, pick coordinate system (Spec / Geo / Tilt / Full), or use Import to attach susceptibility or geological orientation JSON data.\nDrag on the stereonet or Zijderveld plot to select or zoom; press Esc to clear selection then reset zooms.",
+                );
+                let cfg = egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::MenuButton::new("Import")
+                    .config(cfg)
+                    .ui(ui, |ui| {
+                        if ui.button("Import geological data…").on_hover_text("Read the _geo dependancy JSON of this folder").clicked() {
+                            import_ged = true;
+                            ui.close();
+                        }
+                        if ui.button("Import susceptibility…").on_hover_text("Add a susceptibility column from an imported file").clicked() {
+                            import_susc = true;
+                            ui.close();
+                        }
+                    });
             });
         });
+        if import_ged {
+            self.import_ged_all();
+        }
+        if import_susc {
+            self.import_susceptibility(true);
+        }
     }
 
 
@@ -1849,14 +2200,11 @@ impl App {
         }
     }
 
-    /// The two left trees, each collapsed to a 26 px strip when closed; widths are remembered in the prefs.
+    /// The two left trees, each collapsed to a 30 px AMS-style strip when closed; widths are remembered in the prefs.
     fn trees(&mut self, ui: &mut Ui) {
         if !self.prefs.browser_open {
-            egui::Panel::left("arm_tree_strip1").resizable(false).exact_size(26.0).show(ui, |ui| {
-                if ui.button("\u{bb}").on_hover_text("Show the collection tree").clicked() {
-                    self.prefs.browser_open = true;
-                }
-            });
+            let vlabel = if self.br_group_by_specimen { "S\np\ne\nc\ns" } else { "F\ni\nl\ne\ns" };
+            collapsed_strip(ui, "arm_tree_strip1", "Show the collection tree", vlabel, &mut self.prefs.browser_open);
         } else {
             let r = egui::Panel::left("arm_tree_collection")
                 .resizable(true)
@@ -1865,7 +2213,7 @@ impl App {
                 .max_size(480.0)
                 .show(ui, |ui| {
                     if self.mode == Mode::Aniso {
-                        self.aniso.project.sidebar(ui, self.prefs.sym.default_params);
+                        self.aniso.project.sidebar(ui, self.prefs.sym.default_params, &mut self.prefs.browser_open);
                         if !self.aniso.project.enabled { ui.separator(); crate::trees::collection_tree(self, ui); }
                     } else { crate::trees::collection_tree(self, ui); }
                 });
@@ -1879,11 +2227,7 @@ impl App {
         // rightmost ones", 2026-12-17), so a third column would be dead weight.
         if !matches!(self.mode, Mode::Aniso) {
             if !self.prefs.tree2_open {
-                egui::Panel::left("arm_tree_strip2").resizable(false).exact_size(26.0).show(ui, |ui| {
-                    if ui.button("\u{bb}").on_hover_text("Show the sub-specimen tree").clicked() {
-                        self.prefs.tree2_open = true;
-                    }
-                });
+                collapsed_strip(ui, "arm_tree_strip2", "Show the sub-specimen tree", "S\nu\nb\ns", &mut self.prefs.tree2_open);
             } else {
                 let r = egui::Panel::left("arm_tree_cubes")
                     .resizable(true)
@@ -1928,11 +2272,17 @@ impl App {
             }
         }
         self.shortcuts(&ctx);
+        if self.current_project_sig() != self.br_project_sig {
+            self.rebuild_specimen_groups();
+        }
         egui::Panel::top("arm_menubar").show(ui, |ui| self.menubar(ui));
         egui::Panel::top("arm_pagetabs").show_separator_line(true).show(ui, |ui| self.page_tab_strip(ui));
-        if matches!(self.mode, Mode::Preview | Mode::Browser) {
-            egui::Panel::bottom("arm_chips").show_separator_line(false).show(ui, |ui| self.chip_row(ui));
+        if self.mode == Mode::Browser {
+            egui::Panel::top("arm_browser_toolbar").show_separator_line(true).show(ui, |ui| self.browser_toolbar(ui));
             egui::Panel::bottom("arm_infobar").show(ui, |ui| self.info_bar(ui));
+        } else if self.mode == Mode::Aniso {
+            let pal = self.pal();
+            egui::Panel::bottom("arm_aniso_statusbar").show(ui, |ui| crate::aniso_ui::status_bar(&self.aniso, ui, &pal));
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1957,7 +2307,6 @@ impl App {
             self.trees(ui);
         }
         match self.mode {
-            Mode::Preview => self.preview_page(ui),
             Mode::Browser => self.browser_page(ui),
             Mode::Group => {
                 let pal = self.pal();
@@ -2013,19 +2362,29 @@ impl App {
             self.update_window(&ctx);
         }
         self.handle_shot(&ctx);
-        // Esc with nothing open clears the band selections of every net; an open menu or dialog closes by itself
+        // Esc with nothing open: in Aniso mode -> overlays/maximized -> selection -> all zooms (AMS order).
         if self.mode != Mode::Acquisition && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                // selection first, then the zooms back - the AMS Studio order
-                let had = self.sel.iter().any(|s| *s) || !self.aniso.picked.is_empty();
-                if had {
-                    self.clear_selections();
-                } else {
-                    for v in self.net_views.values_mut() {
-                        v.reset();
+                if self.mode == Mode::Aniso {
+                    if !self.aniso.close_overlays() {
+                        if self.aniso.has_selection() {
+                            self.aniso.clear_selection();
+                        } else if self.aniso.is_any_zoomed(&self.aniso_zoom) {
+                            self.aniso.reset_all_zooms(&mut self.aniso_zoom);
+                        }
                     }
-                    self.aniso_zoom.reset();
-                    self.zoom = None;
+                } else {
+                    // selection first, then the zooms back - the AMS Studio order
+                    let had = self.sel.iter().any(|s| *s) || !self.aniso.picked.is_empty();
+                    if had {
+                        self.clear_selections();
+                    } else {
+                        for v in self.net_views.values_mut() {
+                            v.reset();
+                        }
+                        self.aniso_zoom.reset();
+                        self.zoom = None;
+                    }
                 }
             }
         }
@@ -2097,15 +2456,20 @@ impl App {
         self.notice = Some(Notice { msg: msg.to_string(), kind: NoticeKind::Err, t0: 0.0 });
     }
 
-    /// One plot pane as a card like the ones of AMS Studio: rounded frame, a header with the title and an (i) icon
-    /// explaining it. Returns the inner rectangle the drawing code gets; it is recorded for Save Graphics To File.
+    /// One plot pane as a card matching AMS Studio / Anisotropy: 8 px rounded frame, header with title and (i) icon,
+    /// subtle bottom hairline. Returns the inner rectangle the drawing code gets; it is recorded for Save Graphics To File.
     pub fn card(&mut self, ui: &mut Ui, tag: PlotTag, rect: Rect) -> Rect {
         let pal = self.pal();
         plots::card_painter(ui.painter(), rect, &pal);
-        let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.min.y + 24.0));
+        let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.min.y + 26.0));
         let (title, hint) = self.card_meta(tag);
-        plots::text_bold(ui.painter(), head.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, title, 12.5, pal.fg);
-        let icon_rect = Rect::from_min_max(Pos2::new(rect.right() - 26.0, head.min.y), Pos2::new(rect.right(), head.max.y));
+        let sep_col = if pal.dark { Color32::from_rgb(0x26, 0x2a, 0x31) } else { pal.grid };
+        ui.painter().line_segment(
+            [Pos2::new(rect.min.x + 8.0, head.max.y), Pos2::new(rect.right() - 8.0, head.max.y)],
+            Stroke::new(1.0, sep_col),
+        );
+        plots::text_bold(ui.painter(), head.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, title, 12.5, pal.fg);
+        let icon_rect = Rect::from_min_max(Pos2::new(rect.right() - 28.0, head.min.y), Pos2::new(rect.right() - 4.0, head.max.y));
         let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect).scope_id(ui.scope_id().with(("arm_card_head", tag))));
         hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             info_icon(ui, &hint);
@@ -2227,30 +2591,11 @@ impl App {
 
     // ------------------------------------------------------------ pages
 
-    fn preview_page(&mut self, ui: &mut Ui) {
-
-        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(4.0).fill(ui.visuals().panel_fill)).show(ui, |ui| {
-            let rect = ui.available_rect_before_wrap();
-            self.shot_rect = Some(rect);
-            self.overview(ui, rect, true);
-        });
-    }
-
     fn browser_page(&mut self, ui: &mut Ui) {
-
-        egui::Panel::bottom("arm_tabs").show_separator_line(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for t in Tab::ALL {
-                    if ui.add(egui::Button::selectable(self.tab == t, t.label())).clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-        });
         egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(4.0).fill(ui.visuals().panel_fill)).show(ui, |ui| {
             if self.pv_specs.is_empty() {
                 let msg = self.br_error.clone().unwrap_or_else(|| {
-                    if self.br_files.is_empty() {
+                    if self.br_groups.is_empty() && self.br_files.is_empty() {
                         "No specimen files (.rs3) or JR6 files in this folder. Choose another folder on the left.".into()
                     } else {
                         "Click on a file on the left to open it.".into()
@@ -2262,7 +2607,7 @@ impl App {
             let rect = ui.available_rect_before_wrap();
             self.shot_rect = Some(rect);
             match self.tab {
-                Tab::Overview => self.overview(ui, rect, false),
+                Tab::Overview => self.overview(ui, rect),
                 Tab::Module => self.module_tab(ui, rect),
                 Tab::Xyz => self.xyz_tab(ui, rect),
                 Tab::Pca => self.pca_tab(ui, rect),
@@ -2573,7 +2918,7 @@ impl App {
         }
     }
 
-    fn overview(&mut self, ui: &mut Ui, rect: Rect, _preview: bool) {
+    fn overview(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(sp) = self.cur_spec().cloned() else { return };
         let c = self.eff_coord(&sp);
         let g = 4.0;
@@ -2591,7 +2936,7 @@ impl App {
         self.zijd_plot(ui, i01, &sp, c, false);
         let show = self.preview_module_show(true);
         self.module_plot(ui, i10, &sp, c, show, true, [false, self.decay_log_y]);
-        // The M / MXYZ switch and log y tick sit in the decay card header on both Specimen plots and Set plots > Overview.
+        // The M / MXYZ switch and log y tick sit in the decay card header on Set plots > Overview.
         let head = Rect::from_min_max(Pos2::new(r10.left() + 120.0, r10.top()), Pos2::new(r10.right() - 28.0, r10.top() + 24.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(head).scope_id(ui.scope_id().with("decay_card_head")));
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3167,6 +3512,90 @@ pub fn proj_plot(p: &egui::Painter, rect: Rect, pal: &Pal, pts: &[(f64, f64)], s
     plots::text_bold(p, Pos2::new(rect.right() - 8.0, rect.bottom() - 10.0), Align2::RIGHT_CENTER, format!("Unit= {} {unit}", arm_core::vbfmt::sci2(step)), 11.0, pal.fg);
 }
 
+/// Find a single `*_ARM_rockmag_dependancy.json` under `root` (depth <= 3), skipping hidden/backup/raw folders.
+fn find_arm_project_json(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                if name.contains("backup") || name.ends_with("_raw") || name == "target" || name == "__pycache__" {
+                    continue;
+                }
+                walk(&p, depth + 1, found);
+            } else if p.is_file() && arm_curve_ui::project_filename(&p) {
+                found.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, 0, &mut found);
+    (found.len() == 1).then(|| found.pop().unwrap())
+}
+
+/// Read `(prefix, linked_files, nrm_dir)` from an Acquisition project JSON without pulling in `arm-curve-core`.
+fn read_arm_project_links(path: &Path) -> Option<(Option<String>, Vec<(String, String, PathBuf)>, Option<PathBuf>)> {
+    let bytes = std::fs::read(path).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let root = path.parent()?;
+    let prefix = v.get("prefix").and_then(|x| x.as_str()).map(|s| s.to_ascii_uppercase());
+    let mut out = Vec::new();
+    if let Some(links) = v.get("links").and_then(|x| x.as_array()) {
+        for l in links {
+            let Some(id) = l.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else { continue };
+            let Some(rel) = l.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else { continue };
+            let tag = match l.get("phase").and_then(|x| x.as_str()) {
+                Some("Dc") => "DC aq",
+                Some("Ac") => "AC aq",
+                Some("Demag") => "AC demag",
+                Some("Skip") => continue,
+                _ => "ARM",
+            };
+            let rel_p = Path::new(rel);
+            let abs = if rel_p.is_absolute() { rel_p.to_path_buf() } else { root.join(rel_p) };
+            if abs.is_file() {
+                out.push((id.to_ascii_uppercase(), tag.to_string(), abs));
+            }
+        }
+    }
+    let nrm_dir = v
+        .get("nrm")
+        .and_then(|n| n.get("folder"))
+        .and_then(|f| f.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| root.join(s))
+        .filter(|d| d.is_dir())
+        .or_else(|| {
+            let parent = root.parent().unwrap_or(root);
+            [
+                root.join("NRM"),
+                root.join("core_samples_NRM"),
+                parent.join("core_samples_NRM"),
+                parent.join("NRM"),
+            ]
+            .into_iter()
+            .find(|d| d.is_dir())
+        });
+    if let (Some(runs), Some(dir)) = (v.get("nrm").and_then(|n| n.get("runs")).and_then(|r| r.as_array()), nrm_dir.as_ref()) {
+        for r in runs {
+            let Some(id) = r.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else { continue };
+            let Some(file) = r.get("file").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else { continue };
+            let abs = dir.join(file);
+            if abs.is_file() {
+                out.push((id.to_ascii_uppercase(), "NRM".to_string(), abs));
+            }
+        }
+    }
+    Some((prefix, out, nrm_dir))
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self) {
         if self.up.restart_on_exit {
@@ -3224,5 +3653,32 @@ mod tests {
         let band = Rect::from_min_max(Pos2::new(40.0, 40.0), Pos2::new(60.0, 60.0));
         assert_eq!(aniso_band_pick(&hits, band, k_axis_mask(egui::Modifiers::NONE)), vec![0]);
         assert!(aniso_band_pick(&hits, band, k_axis_mask(egui::Modifiers::CTRL)).is_empty());
+    }
+
+    #[test]
+    fn group_statistics_tab_is_hidden_by_default() {
+        let mut app = App::create(Prefs::default());
+        assert!(!app.prefs.show_group_tab);
+        let ctx = egui::Context::default();
+        let tab_labels = |a: &mut App| -> Vec<String> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| a.page_tab_strip(ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(!tab_labels(&mut app).iter().any(|t| t == "Group statistics"));
+        app.prefs.show_group_tab = true;
+        assert!(tab_labels(&mut app).iter().any(|t| t == "Group statistics"));
     }
 }

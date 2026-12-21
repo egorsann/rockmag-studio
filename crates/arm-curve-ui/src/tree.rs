@@ -138,6 +138,10 @@ fn draw_row_left(
     if bg != egui::Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 3.0, bg);
     }
+    if selected {
+        let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 3.0, rect.max.y));
+        ui.painter().rect_filled(bar, 1.5, ui.visuals().selection.stroke.color);
+    }
     let inner = rect.shrink2(Vec2::new(4.0, 2.0));
     if inner.width() > indent + 8.0 {
         let row_rect = egui::Rect::from_min_max(
@@ -198,15 +202,18 @@ fn draw_node(
 /// Render the leftmost filetree bar (AMS-style navigation + TX-style expandable JR6 tree).
 pub fn draw_file_tree(app: &mut ArmCurveApp, ui: &mut egui::Ui) {
     if !app.prefs.file_tree_open {
-        egui::Panel::left("curve_file_tree_strip")
-            .resizable(false)
-            .exact_size(26.0)
-            .show(ui, |ui| {
-                if ui.button("\u{bb}").on_hover_text("Show file browser").clicked() {
-                    app.prefs.file_tree_open = true;
-                    app.prefs.save();
-                }
-            });
+        let mut open = app.prefs.file_tree_open;
+        crate::app::collapsed_strip(
+            ui,
+            "curve_file_tree_strip",
+            "Show file browser",
+            "F\ni\nl\ne\ns",
+            &mut open,
+        );
+        if open != app.prefs.file_tree_open {
+            app.prefs.file_tree_open = open;
+            app.prefs.save();
+        }
         return;
     }
 

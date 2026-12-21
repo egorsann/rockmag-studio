@@ -15,6 +15,7 @@ const KNAMES: [&str; 3] = ["K1", "K2", "K3"];
 #[derive(Clone)]
 pub struct GroupUi {
     k: [bool; 3],
+    kind: usize,
     data: bool,
     mean: bool,
     conf: bool,
@@ -27,7 +28,7 @@ pub struct GroupUi {
 
 impl Default for GroupUi {
     fn default() -> Self {
-        GroupUi { k: [true; 3], data: true, mean: true, conf: true, planes: [false; 3], boot: true, boot_conf: true, caption: true, legend: true }
+        GroupUi { k: [true; 3], kind: 2, data: true, mean: true, conf: true, planes: [false; 3], boot: true, boot_conf: true, caption: true, legend: true }
     }
 }
 
@@ -258,23 +259,61 @@ impl App {
             return;
         }
         let dark = self.dark;
-        let idx = self.analysis_idx();
-        let tensors: Vec<_> = idx.iter().map(|&i| self.derived[i].tensor).collect();
-        let kms: Vec<f64> = idx.iter().map(|&i| self.derived[i].km).collect();
-        let gs: Option<GroupStats> = stats::group_stats(&tensors, &kms);
-        let data_pts: Vec<[(f64, f64); 3]> = idx.iter().map(|&i| self.derived[i].axes.dec_inc).collect();
-        let lb = labels(self.coord);
-        let kc = self.k_colors;
-        let name = self.doc.as_ref().map(|d| d.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
-        let suffix = if self.out_phase { "oop" } else { "ip" };
         let mut g = self.ana.group.clone();
+        let project_on = self.aniso_project.enabled;
+        let per_kind_counts = if project_on {
+            [0usize, 1, 2].map(|k| self.project_group_stats_and_pts(k).1.len())
+        } else {
+            [0, 0, 0]
+        };
+        if project_on && per_kind_counts[g.kind.min(2)] == 0 {
+            if let Some(first) = [2usize, 1, 0].into_iter().find(|&k| per_kind_counts[k] > 0) {
+                g.kind = first;
+            }
+        }
+        let kind = g.kind.min(2);
+        let (gs, data_pts): (Option<GroupStats>, Vec<[(f64, f64); 3]>) = if project_on {
+            self.project_group_stats_and_pts(kind)
+        } else {
+            let idx = self.analysis_idx();
+            let tensors: Vec<_> = idx.iter().map(|&i| self.derived[i].tensor).collect();
+            let kms: Vec<f64> = idx.iter().map(|&i| self.derived[i].km).collect();
+            let pts: Vec<[(f64, f64); 3]> = idx.iter().map(|&i| self.derived[i].axes.dec_inc).collect();
+            (stats::group_stats(&tensors, &kms), pts)
+        };
+        let lb = labels(self.coord);
+        let kc = if project_on { super::aniso_overlay::STEREO_SHADES[kind] } else { self.k_colors };
+        let name = if project_on && !self.aniso_project.core.is_empty() {
+            format!("{}_{}", self.aniso_project.core, super::aniso_overlay::TYPE_NAMES[kind].to_ascii_lowercase())
+        } else {
+            self.doc.as_ref().map(|d| d.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default()
+        };
+        let suffix = if self.out_phase { "oop" } else { "ip" };
         let mut open = true;
         let mut close = false;
         let mut msg: Option<String> = None;
         let ink = if dark { Color32::from_gray(225) } else { Color32::from_gray(25) };
         self.base_window(ctx, "Group Statistics", W_GROUP, Vec2::new(1080.0, 740.0)).open(&mut open).resizable(true).show(ctx, |ui| {
             super::guide(ui, "Statistics of the active specimens (only the selected ones when the toolbar filter is set to selected).", "The net shows K1, K2 and K3 of every specimen, the mean tensor with its confidence ellipses (Jelinek) and a bootstrap cloud. The tables give the mean tensor, the average and standard deviation of the shape parameters and the ellipse sizes. Use the Display tick boxes to choose what is drawn; Export Data saves the numbers as a csv.");
-            let n = idx.len();
+            if project_on {
+                let ds_cols = super::aniso_overlay::dataset_colors(dark);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Anisotropy type:").strong());
+                    for (k, tname) in super::aniso_overlay::TYPE_NAMES.iter().enumerate() {
+                        let lbl = format!("{tname} (n={})", per_kind_counts[k]);
+                        let txt = if g.kind == k {
+                            RichText::new(lbl).color(ds_cols[k]).strong()
+                        } else {
+                            RichText::new(lbl).color(ds_cols[k])
+                        };
+                        if ui.selectable_label(g.kind == k, txt).clicked() {
+                            g.kind = k;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            let n = data_pts.len();
             ui.horizontal_top(|ui| {
                 // ------------------------------------------------ left: net and display options
                 ui.vertical(|ui| {
@@ -743,7 +782,19 @@ pub struct StereoOverlay {
     pub boot_conf: bool,
 }
 
-pub(super) fn draw_stereo_overlay(pa: &egui::Painter, c: Pos2, r: f32, s: &GroupStats, o: &StereoOverlay, show: [bool; 3], kc: [Color32; 3]) {
+pub(super) fn draw_stereo_overlay_styled(
+    pa: &egui::Painter,
+    c: Pos2,
+    r: f32,
+    s: &GroupStats,
+    o: &StereoOverlay,
+    show: [bool; 3],
+    kc: [Color32; 3],
+    marker_outline: Color32,
+    outline_w: f32,
+    draw_planes: bool,
+) {
+    let has_rim = marker_outline == Color32::WHITE || outline_w > 1.3;
     if o.boot {
         if let Some(b) = &s.bootstrap {
             for a in 0..3 {
@@ -751,33 +802,47 @@ pub(super) fn draw_stereo_overlay(pa: &egui::Painter, c: Pos2, r: f32, s: &Group
                     continue;
                 }
                 for v in &b.points[a] {
-                    pa.circle_filled(net_pos(c, r, *v), 1.1, kc[a]);
+                    pa.circle_filled(net_pos(c, r, *v), 1.2, kc[a]);
                 }
                 if o.boot_conf {
                     if let Some(e) = &b.ellipse[a] {
-                        outline(pa, c, r, &e.outline(&s.vecs, 120), Stroke::new(1.3, kc[a].gamma_multiply(0.75)));
+                        let pts = e.outline(&s.vecs, 120);
+                        if has_rim {
+                            outline(pa, c, r, &pts, Stroke::new(2.5, marker_outline.gamma_multiply(0.55)));
+                        }
+                        outline(pa, c, r, &pts, Stroke::new(1.4, kc[a]));
                     }
                 }
             }
         }
     }
     if o.mean {
-        for a in 0..3 {
-            if o.planes[a] {
-                outline(pa, c, r, &plane_of(s.vecs[a]), Stroke::new(1.0, kc[a]));
+        if draw_planes {
+            for a in 0..3 {
+                if o.planes[a] {
+                    outline(pa, c, r, &plane_of(s.vecs[a]), Stroke::new(1.0, kc[a]));
+                }
             }
         }
         if o.conf {
             for a in 0..3 {
                 if let (true, Some(e)) = (show[a], &s.jelinek[a]) {
-                    outline(pa, c, r, &e.outline(&s.vecs, 120), Stroke::new(2.2, kc[a]));
+                    let pts = e.outline(&s.vecs, 120);
+                    if has_rim {
+                        outline(pa, c, r, &pts, Stroke::new(3.6, marker_outline.gamma_multiply(0.65)));
+                    }
+                    outline(pa, c, r, &pts, Stroke::new(2.2, kc[a]));
                 }
             }
         }
         for a in 0..3 {
             if show[a] {
-                k_marker(pa, net_pos(c, r, s.vecs[a]), a, 7.0, kc[a], Color32::BLACK, 1.5);
+                k_marker(pa, net_pos(c, r, s.vecs[a]), a, 7.0, kc[a], marker_outline, (outline_w + 0.5).max(1.5));
             }
         }
     }
+}
+
+pub(super) fn draw_stereo_overlay(pa: &egui::Painter, c: Pos2, r: f32, s: &GroupStats, o: &StereoOverlay, show: [bool; 3], kc: [Color32; 3]) {
+    draw_stereo_overlay_styled(pa, c, r, s, o, show, kc, Color32::BLACK, 1.0, true);
 }

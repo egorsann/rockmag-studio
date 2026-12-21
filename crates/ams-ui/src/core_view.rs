@@ -473,12 +473,17 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
 
     let resp = ui.interact(rect, ui.scope_id().with("core-viewer"), Sense::click_and_drag());
     let mods = ui.input(|i| i.modifiers);
-    // zoom about the pointer (Ctrl + scroll or a pinch); plain scroll and middle-drag pan
-    if resp.hovered() {
-        if let Some(h) = resp.hover_pos() {
-            let (zd, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-            if (zd - 1.0).abs() > 1e-4 {
-                let new = (view.zoom * zd.powf(0.7)).clamp(1.0, View::MAX);
+    // zoom about the pointer (Ctrl + scroll or a pinch); plain scroll pans when zoomed; middle-drag pans at any zoom level
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    if hovered {
+        let hover_pos = resp
+            .hover_pos()
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+            .filter(|p| rect.contains(*p));
+        if let Some(h) = hover_pos {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            if let Some(factor) = crate::plots::ctrl_scroll_zoom_factor(ui) {
+                let new = (view.zoom * factor).clamp(1.0, View::MAX);
                 let k = new / view.zoom;
                 let c_old = inner.center() + view.off;
                 view.off = (h - (h - c_old) * k) - inner.center();
@@ -489,8 +494,17 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
             }
         }
     }
-    if resp.dragged_by(egui::PointerButton::Middle) {
-        view.off += resp.drag_delta();
+    let mid_pan = resp.dragged_by(egui::PointerButton::Middle)
+        || (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.middle_down()));
+    if mid_pan {
+        let d = if resp.dragged_by(egui::PointerButton::Middle) {
+            resp.drag_delta()
+        } else {
+            ui.input(|i| i.pointer.delta())
+        };
+        if d != Vec2::ZERO {
+            view.off += d;
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     let u = base * view.zoom;

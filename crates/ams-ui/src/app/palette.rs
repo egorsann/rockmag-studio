@@ -82,6 +82,9 @@ impl App {
         add("View", "In-Phase AMS", "F3", has, Action::Phase(false));
         add("View", "Out-of-Phase AMS", "F4", has, Action::Phase(true));
         add("View", "Switch In / Out-of-Phase", "W", has, Action::TogglePhase);
+        add("View", "Toggle AARM", "A", self.aniso_project.enabled, Action::ToggleAnisoType(0));
+        add("View", "Toggle AIRM", "S", self.aniso_project.enabled, Action::ToggleAnisoType(1));
+        add("View", "Toggle AMS", "D", self.aniso_project.enabled, Action::ToggleAnisoType(2));
         add("View", "Previous Specimen", "Q", has, Action::StepSpecimen(-1));
         add("View", "Next Specimen", "E", has, Action::StepSpecimen(1));
         add("View", "Specimen Coordinates (SPEC)", "F5", has, Action::Coord(CoordSys::Specimen));

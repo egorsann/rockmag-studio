@@ -18,7 +18,7 @@ impl StudioTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            StudioTab::Ams => "AMS",
+            StudioTab::Ams => "Anisotropy",
             StudioTab::Arm => "ARM",
             StudioTab::Tx => "TX",
         }
@@ -26,8 +26,8 @@ impl StudioTab {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            StudioTab::Ams => "Anisotropy of Magnetic Susceptibility",
-            StudioTab::Arm => "Remanence, Acquisition & AIRM/AARM Anisotropy",
+            StudioTab::Ams => "Magnetic Anisotropy (AMS, AARM & AIRM)",
+            StudioTab::Arm => "Remanence & Acquisition Curves",
             StudioTab::Tx => "Thermomagnetic Susceptibility (T-\u{03c7})",
         }
     }
@@ -42,7 +42,7 @@ impl StudioTab {
 
     pub fn from_token(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "ams" => Some(StudioTab::Ams),
+            "ams" | "anisotropy" => Some(StudioTab::Ams),
             "arm" | "arm-curve" | "curve" => Some(StudioTab::Arm),
             "tx" => Some(StudioTab::Tx),
             _ => None,

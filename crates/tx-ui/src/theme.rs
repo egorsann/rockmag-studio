@@ -44,10 +44,13 @@ pub struct ThemePalette {
     pub ok_fg: Color32,
 
     // curves & plot lines (from styles.css + app.js)
-    pub heat_red: Color32,       // --heat  heating / high-T dark red
-    pub warm_blue: Color32,      // --warm  warming / low-T dark blue
-    pub cool_color: Color32,     // --cool  cooling after heating (dashed)
-    pub holder_color: Color32,   // empty-holder background (dotted)
+    pub heat_red: Color32,         // --heat  heating / high-T in-phase red
+    pub heat_red_oop: Color32,     // out-of-phase HT heating (distinctly darker red)
+    pub warm_blue: Color32,        // --warm  warming / low-T in-phase blue
+    pub warm_blue_oop: Color32,    // out-of-phase LT warming (distinctly darker blue)
+    pub cool_color: Color32,       // --cool  cooling after heating (dashed)
+    pub cool_color_oop: Color32,   // out-of-phase cooling (distinctly darker blue)
+    pub holder_color: Color32,     // empty-holder background (dotted)
     pub out_inphase_cool: Color32, // cooling on the right (out-of-phase) axis
     pub out_phase_color: Color32,  // --cool  imaginary susceptibility trace
     pub para_purple: Color32,    // --para   paramagnetic hyperbola fit
@@ -97,11 +100,14 @@ pub fn palette(dark: bool) -> ThemePalette {
             ok_bg:   Color32::from_rgba_unmultiplied(0x4a, 0xde, 0x80, 30),
             ok_fg:   Color32::from_rgb(0x4a, 0xde, 0x80),
 
-            heat_red:          Color32::from_rgb(0xe5, 0x48, 0x4d),
-            warm_blue:         Color32::from_rgb(0x54, 0x70, 0xe6),
-            cool_color:        Color32::from_rgb(0x5c, 0xc8, 0xff),
+            heat_red:          Color32::from_rgb(0xff, 0x5c, 0x61),
+            heat_red_oop:      Color32::from_rgb(0xa3, 0x24, 0x29),
+            warm_blue:         Color32::from_rgb(0x63, 0x90, 0xff),
+            warm_blue_oop:     Color32::from_rgb(0x2a, 0x44, 0x94),
+            cool_color:        Color32::from_rgb(0x6d, 0xd3, 0xff),
+            cool_color_oop:    Color32::from_rgb(0x1e, 0x6f, 0xa3),
             holder_color:      Color32::from_rgb(0x33, 0x38, 0x42),
-            out_inphase_cool:  Color32::from_rgb(0x5c, 0xc8, 0xff),
+            out_inphase_cool:  Color32::from_rgb(0x1e, 0x6f, 0xa3),
             out_phase_color:   Color32::from_rgb(0x5c, 0xc8, 0xff),
             para_purple:       Color32::from_rgb(0xb1, 0x97, 0xfc),
             model_olive:       Color32::from_rgb(0x2d, 0xd4, 0xbf),
@@ -146,11 +152,14 @@ pub fn palette(dark: bool) -> ThemePalette {
             ok_bg:   Color32::from_rgba_unmultiplied(0x15, 0x80, 0x3d, 30),
             ok_fg:   Color32::from_rgb(0x15, 0x80, 0x3d),
 
-            heat_red:          Color32::from_rgb(0x9f, 0x1d, 0x22),
-            warm_blue:         Color32::from_rgb(0x1e, 0x3a, 0x8a),
-            cool_color:        Color32::from_rgb(0x2b, 0x8c, 0xee),
+            heat_red:          Color32::from_rgb(0xe0, 0x3e, 0x44),
+            heat_red_oop:      Color32::from_rgb(0x7a, 0x11, 0x16),
+            warm_blue:         Color32::from_rgb(0x3b, 0x6e, 0xf0),
+            warm_blue_oop:     Color32::from_rgb(0x16, 0x2a, 0x6b),
+            cool_color:        Color32::from_rgb(0x3a, 0xa6, 0xf5),
+            cool_color_oop:    Color32::from_rgb(0x13, 0x51, 0x85),
             holder_color:      Color32::from_rgb(0xd3, 0xd7, 0xdd),
-            out_inphase_cool:  Color32::from_rgb(0x2b, 0x8c, 0xee),
+            out_inphase_cool:  Color32::from_rgb(0x13, 0x51, 0x85),
             out_phase_color:   Color32::from_rgb(0x2b, 0x8c, 0xee),
             para_purple:       Color32::from_rgb(0x7c, 0x3a, 0xed),
             model_olive:       Color32::from_rgb(0x0f, 0x76, 0x6e),
@@ -174,6 +183,40 @@ mod tests {
     fn bad_matches_legacy_web_app() {
         assert_eq!(palette(true).bad.to_array(), [0xf8, 0x71, 0x71, 0xff]);
         assert_eq!(palette(false).bad.to_array(), [0xb9, 0x1c, 0x1c, 0xff]);
+    }
+
+    fn rel_lum(c: egui::Color32) -> f32 {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    }
+
+    #[test]
+    fn oop_colors_are_distinctly_darker_than_ip() {
+        for dark in [true, false] {
+            let p = palette(dark);
+            assert!(
+                rel_lum(p.heat_red_oop) < rel_lum(p.heat_red) * 0.65,
+                "dark={dark}: OOP heat red must be distinctly darker than IP"
+            );
+            assert!(
+                rel_lum(p.warm_blue_oop) < rel_lum(p.warm_blue) * 0.65,
+                "dark={dark}: OOP warm blue must be distinctly darker than IP"
+            );
+            assert!(
+                rel_lum(p.cool_color_oop) < rel_lum(p.cool_color) * 0.65,
+                "dark={dark}: OOP cool blue must be distinctly darker than IP"
+            );
+            for (name, c) in [("heat_red", p.heat_red), ("heat_red_oop", p.heat_red_oop)] {
+                assert!(c.r() as i16 > c.b() as i16 + 40, "dark={dark}: {name} must stay red-dominant");
+            }
+            for (name, c) in [
+                ("warm_blue", p.warm_blue),
+                ("warm_blue_oop", p.warm_blue_oop),
+                ("cool_color", p.cool_color),
+                ("cool_color_oop", p.cool_color_oop),
+            ] {
+                assert!(c.b() as i16 > c.r() as i16 + 40, "dark={dark}: {name} must stay blue-dominant");
+            }
+        }
     }
 }
 

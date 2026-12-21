@@ -748,3 +748,115 @@ fn test_inspector_button_contrast_and_heights() {
         check_buttons(&mut rig, theme, &["Running mean", "From file", "None"]);
     }
 }
+
+#[test]
+fn test_all_three_runs_show_all_transitions_and_darker_oop_colors() {
+    fn rel_lum(c: egui::Color32) -> f32 {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    }
+
+    // Build an isolated fixture with L1 (LT), H1 (HT), and L2 (LT) all having _Im files.
+    let id = RIG_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tx_ui_three_runs_{}_{id}", std::process::id()));
+    let raw = dir.join("SYN26AA001_TX/SYN26AA001_TX_raw");
+    write(&raw.join("SYN26AA001-1L1.clw"), &curve_text(-192.0, 25.0, false));
+    write(&raw.join("SYN26AA001-1L1_Im.clw"), &curve_text(-192.0, 25.0, false));
+    write(&raw.join("SYN26AA001-1H1.cur"), &curve_text(25.0, 700.0, true));
+    write(&raw.join("SYN26AA001-1H1_Im.cur"), &curve_text(25.0, 700.0, true));
+    write(&raw.join("SYN26AA001-1L2.clw"), &curve_text(-192.0, 25.0, false));
+    write(&raw.join("SYN26AA001-1L2_Im.clw"), &curve_text(-192.0, 25.0, false));
+    let holder = dir.join("TX_holder_correction_20260101");
+    write(&holder.join("DRHOTSTUFF260101.cur"), &curve_text(25.0, 700.0, true));
+    write(&holder.join("DRHOTSTUFF260101_Im.cur"), &curve_text(25.0, 700.0, true));
+
+    let ctx = Context::default();
+    ctx.begin_pass(RawInput::default());
+    let app = TxApp::new_embedded_with_settings(&ctx, Some(dir.clone()), Settings::default());
+    let mut rig = Rig { ctx, app, dir, t: 0.0, mods: Modifiers::NONE };
+    for _ in 0..300 {
+        rig.frame(Vec::new());
+        if !rig.app.state.loading && rig.app.state.runs.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rig.frame(Vec::new());
+
+    let l1 = rig.run_id_of("SYN26AA001-1L1");
+    let h1 = rig.run_id_of("SYN26AA001-1H1");
+    let l2 = rig.run_id_of("SYN26AA001-1L2");
+    rig.app.state.selected_ids = vec![l1, h1, l2];
+    rig.app.state.settings.comp_mode = CompMode::Both;
+    let out = rig.frame(Vec::new());
+
+    // All 5 transition pills + off-scale Besnus must be visible simultaneously.
+    let mut tv_rect: Option<Rect> = None;
+    for label in ["Tv", "Tm", "Po", "Mag", "Hem"] {
+        let mut hits = Vec::new();
+        collect_text_rects_helper(&out, label, &mut hits);
+        let pill = hits
+            .into_iter()
+            .find(|r| r.center().x > 300.0 && r.center().x < 1150.0 && r.center().y > 80.0 && r.center().y < 320.0)
+            .unwrap_or_else(|| panic!("transition pill '{label}' missing when L1+H1+L2 selected"));
+        if label == "Tv" {
+            tv_rect = Some(pill);
+        }
+    }
+    assert!(rig.find_text(&out, "Besnus").is_some(), "Besnus pill missing when L1+H1+L2 selected");
+
+    // Hovering Tv shows the vertical orange transition line; clicking Tv zooms around -153 °C.
+    let tv_center = tv_rect.unwrap().center();
+    let out_hover = rig.frame(vec![Event::PointerMoved(tv_center)]);
+    let mut hover_vlines = 0usize;
+    walk_shapes(&out_hover.shapes, &mut |s| {
+        if let Shape::LineSegment { points, stroke } = s {
+            if (points[0].x - points[1].x).abs() < 1.0
+                && (points[1].y - points[0].y).abs() > 3.0
+                && stroke.color.r() > 200
+                && stroke.color.g() > 100
+                && stroke.color.b() < 100
+            {
+                hover_vlines += 1;
+            }
+        }
+    });
+    assert!(hover_vlines > 0, "hovering Tv pill must show orange transition line");
+
+    rig.click(tv_center, Modifiers::NONE);
+    let tv_xr = rig.app.plot.x_range.expect("clicking Tv pill zooms X");
+    assert!(tv_xr[0] < -153.0 && tv_xr[1] > -153.0, "zoom range centers on Tv: {tv_xr:?}");
+    rig.app.plot.reset_zoom();
+
+    // In Both mode (dark & light), rendered OOP curves must be distinctly darker than IP curves.
+    for theme in [tx_ui::ThemeMode::Dark, tx_ui::ThemeMode::Light] {
+        let dark = matches!(theme, tx_ui::ThemeMode::Dark);
+        let pal = tx_ui::theme::palette(dark);
+        rig.app.state.settings.theme = theme.clone();
+        let frame_out = rig.frame(Vec::new());
+
+        let mut saw_heat_ip = false;
+        let mut saw_heat_oop = false;
+        let mut saw_warm_ip = false;
+        let mut saw_warm_oop = false;
+        let mut check_color = |c: egui::Color32| {
+            if c == pal.heat_red { saw_heat_ip = true; }
+            if c == pal.heat_red_oop { saw_heat_oop = true; }
+            if c == pal.warm_blue { saw_warm_ip = true; }
+            if c == pal.warm_blue_oop { saw_warm_oop = true; }
+        };
+        walk_shapes(&frame_out.shapes, &mut |s| match s {
+            Shape::Path(p) => {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    check_color(c);
+                }
+            }
+            Shape::LineSegment { stroke, .. } => check_color(stroke.color),
+            Shape::Circle(c) => check_color(c.fill),
+            _ => {}
+        });
+        assert!(saw_heat_ip && saw_heat_oop, "{theme:?}: expected both IP and OOP red heating curves");
+        assert!(saw_warm_ip && saw_warm_oop, "{theme:?}: expected both IP and OOP blue warming curves");
+        assert!(rel_lum(pal.heat_red_oop) < rel_lum(pal.heat_red) * 0.65);
+        assert!(rel_lum(pal.warm_blue_oop) < rel_lum(pal.warm_blue) * 0.65);
+    }
+}

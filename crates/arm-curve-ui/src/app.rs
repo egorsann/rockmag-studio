@@ -146,6 +146,23 @@ impl ArmCurveApp {
         Self::create(&Context::default(), initial_file, Prefs::load(), true)
     }
 
+    /// Creates an embedded sub-tab instance with default preferences (used by unit tests).
+    pub fn new_subtab_default() -> Self {
+        Self::create(&Context::default(), None, Prefs::default(), true)
+    }
+
+    pub fn project_linked_files(&self) -> Vec<(String, &'static str, PathBuf)> {
+        self.projects.linked_files()
+    }
+
+    pub fn project_nrm_dir(&self) -> Option<(String, PathBuf)> {
+        self.projects.nrm_scan_dir()
+    }
+
+    pub fn project_sig(&self) -> (Option<PathBuf>, usize) {
+        self.projects.sig()
+    }
+
     /// Keep dark-mode preference aligned with the host tab without clobbering host visuals.
     pub fn sync_theme_pref(&mut self, dark: bool) {
         if self.prefs.dark != dark {
@@ -1390,6 +1407,56 @@ impl ArmCurveApp {
             self.specimen_setup(ui, true);
         }
 
+        // ---- Single-file Top Toolbar (AMS / TX blueprint) ----
+        let last_dir = self.last_dir.clone();
+        egui::Panel::top("arm_curve_toolbar")
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    self.projects.project_menu(ui, &last_dir);
+                    ui.separator();
+                    ui.label(RichText::new("Curve:").strong());
+                    let mut picked_view = None;
+                    for &(mode, label, tip) in CURVE_VIEWS {
+                        if ui
+                            .add(egui::Button::selectable(
+                                self.analysis_mode == mode,
+                                label,
+                            ))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            picked_view = Some(mode);
+                        }
+                    }
+                    if let Some(mode) = picked_view {
+                        self.switch_curve_view(mode);
+                    }
+                    ui.separator();
+                    ui.toggle_value(&mut self.inspector_open, "Step data & fit");
+                    if ui.button("Reset Zoom").clicked() {
+                        let plotted = self.build_plotted_specimens();
+                        self.plot_state.bounds =
+                            Some(compute_auto_bounds(&plotted, &self.plot_state));
+                    }
+                    ui.toggle_value(&mut self.plot_state.box_zoom_mode, "Box Zoom");
+                    ui.separator();
+                    if ui.button("◀ Prev (Q)").clicked() {
+                        self.select_specimen_by_offset(-1);
+                    }
+                    if ui.button("Next (E) ▶").clicked() {
+                        self.select_specimen_by_offset(1);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        info_tip(
+                            ui,
+                            "Drag to pan · Scroll to zoom · Double-click or Esc to reset · Hold Alt for cursor readout.\nHover the plot and press Ctrl+Shift+Space to pop it out fullscreen.",
+                        );
+                    });
+                });
+            });
+
         // ---- Bottom Status Bar ----
         egui::Panel::bottom("curve_status_bar").show(ui, |ui| {
             let pal = ui_palette(ui);
@@ -1918,74 +1985,44 @@ impl ArmCurveApp {
         self.inspector(&ctx, "Step data & fit");
 
         // ---- Center Plot Area ----
-        egui::CentralPanel::default().show(ui, |ui| {
-            if !show_menu {
-                if let Some(err) = self.error_banner.clone() {
-                    let pal = ui_palette(ui);
-                    ui.horizontal(|ui| {
-                        ui.colored_label(pal.bad, format!("⚠ {err}"));
-                        if ui.small_button("Dismiss").clicked() {
-                            self.error_banner = None;
-                        }
-                    });
-                }
-            }
-            let plotted = self.build_plotted_specimens();
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Curve:").strong());
-                let mut picked_view = None;
-                for &(mode, label, tip) in CURVE_VIEWS {
-                    if ui
-                        .add(egui::Button::selectable(
-                            self.analysis_mode == mode,
-                            label,
-                        ))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        picked_view = Some(mode);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(6.0).fill(ui.visuals().panel_fill))
+            .show(ui, |ui| {
+                if !show_menu {
+                    if let Some(err) = self.error_banner.clone() {
+                        let pal = ui_palette(ui);
+                        ui.horizontal(|ui| {
+                            ui.colored_label(pal.bad, format!("⚠ {err}"));
+                            if ui.small_button("Dismiss").clicked() {
+                                self.error_banner = None;
+                            }
+                        });
                     }
                 }
-                if let Some(mode) = picked_view {
-                    self.switch_curve_view(mode);
+                let plotted = self.build_plotted_specimens();
+                let vis = ui.visuals().clone();
+                let mut selected_pt = None;
+                egui::Frame::new()
+                    .fill(vis.extreme_bg_color)
+                    .stroke(Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        let interaction = render_plot(ui, &plotted, &mut self.plot_state);
+                        self.plot_state.last_alt_readout = Some(interaction.alt_status_text);
+                        selected_pt = interaction.selected_point;
+                    });
+
+                if let Some((spec_name, step_idx)) = selected_pt {
+                    self.selected_step_idx = Some(step_idx);
+                    self.inspector_open = true;
+                    if self.active_specimen.as_ref() != Some(&spec_name) {
+                        self.active_specimen = Some(spec_name);
+                        self.sync_x_textbox_and_drafts();
+                        self.recompute_analyses(false);
+                    }
                 }
-                ui.separator();
-                ui.toggle_value(&mut self.inspector_open, "Step data & fit");
-                if ui.button("Reset Zoom").clicked() {
-                    self.plot_state.bounds =
-                        Some(compute_auto_bounds(&plotted, &self.plot_state));
-                }
-                ui.toggle_value(&mut self.plot_state.box_zoom_mode, "Box Zoom");
-                ui.separator();
-                if ui.button("◀ Prev (Q)").clicked() {
-                    self.select_specimen_by_offset(-1);
-                }
-                if ui.button("Next (E) ▶").clicked() {
-                    self.select_specimen_by_offset(1);
-                }
-                ui.add_space(6.0);
-                ui.colored_label(
-                    ui_palette(ui).muted,
-                    RichText::new("Drag: Pan • Scroll: Zoom • Dbl-Click / Esc: Reset • Alt: X Cursor")
-                        .size(11.0),
-                );
             });
-
-            ui.add_space(4.0);
-            let interaction = render_plot(ui, &plotted, &mut self.plot_state);
-            self.plot_state.last_alt_readout = Some(interaction.alt_status_text);
-
-            if let Some((spec_name, step_idx)) = interaction.selected_point {
-                self.selected_step_idx = Some(step_idx);
-                self.inspector_open = true;
-                if self.active_specimen.as_ref() != Some(&spec_name) {
-                    self.active_specimen = Some(spec_name);
-                    self.sync_x_textbox_and_drafts();
-                    self.recompute_analyses(false);
-                }
-            }
-        });
     }
 
     fn inspector(&mut self, ctx: &Context, title: &str) {
@@ -2521,7 +2558,7 @@ fn fold_set_open(key: &str, open: bool) {
 }
 
 /// Hover-only circled-i like the AMS/ARM row explanations: same drawn raster, centred, no chrome.
-fn info_tip(ui: &mut Ui, text: &str) {
+pub(super) fn info_tip(ui: &mut Ui, text: &str) {
     let fs = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(14.0, |f| f.size);
     // /0.86: the raster's ring fills 86% of its quad
     let d = (fs * 0.60 + 1.2).clamp(10.0, 26.0);
@@ -2541,7 +2578,51 @@ fn info_tip(ui: &mut Ui, text: &str) {
             col,
         );
     }
-    resp.on_hover_text(text);
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(380.0);
+        ui.label(text);
+    });
+}
+
+/// Compact TX-style rounded badge pill.
+pub(super) fn pill_badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).strong().color(fg));
+        });
+}
+
+/// AMS-style 30 px collapsed sidebar strip with expand button and vertical label.
+pub(super) fn collapsed_strip(
+    ui: &mut Ui,
+    id: &'static str,
+    tip: &str,
+    vertical_label: &str,
+    open: &mut bool,
+) {
+    egui::Panel::left(id)
+        .resizable(false)
+        .exact_size(30.0)
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(2.0);
+                if ui.small_button("\u{bb}").on_hover_text(tip).clicked() {
+                    *open = true;
+                }
+                ui.add_space(8.0);
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(vertical_label).small().weak())
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                );
+                if resp.on_hover_text(tip).clicked() {
+                    *open = true;
+                }
+            });
+        });
 }
 
 fn group_fold(ui: &mut Ui, title: &str, key: &'static str, add_contents: impl FnOnce(&mut Ui)) {
@@ -2550,13 +2631,12 @@ fn group_fold(ui: &mut Ui, title: &str, key: &'static str, add_contents: impl Fn
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), h), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let arrow = if open { "▾" } else { "▸" };
-        let dark = ui.ctx().global_style().visuals.dark_mode;
         ui.painter().text(
             rect.left_top() + egui::Vec2::new(4.0, h * 0.5),
             egui::Align2::LEFT_CENTER,
             format!("{arrow}  {title}"),
             egui::FontId::proportional(13.0),
-            if dark { Color32::from_rgb(147, 197, 253) } else { Color32::from_rgb(30, 64, 175) },
+            ui.visuals().hyperlink_color,
         );
     }
     if resp.clicked() {
@@ -2566,14 +2646,11 @@ fn group_fold(ui: &mut Ui, title: &str, key: &'static str, add_contents: impl Fn
     if !open {
         return;
     }
-    let dark = ui.ctx().global_style().visuals.dark_mode;
+    let vis = ui.visuals().clone();
     egui::Frame::group(ui.style())
-        .fill(if dark { Color32::from_rgb(25, 29, 36) } else { Color32::from_rgb(248, 250, 252) })
-        .stroke(Stroke::new(
-            1.0,
-            if dark { Color32::from_rgb(43, 49, 60) } else { Color32::from_rgb(203, 213, 225) },
-        ))
-        .corner_radius(6.0)
+        .fill(vis.window_fill)
+        .stroke(Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color))
+        .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2582,20 +2659,16 @@ fn group_fold(ui: &mut Ui, title: &str, key: &'static str, add_contents: impl Fn
 }
 
 fn group_frame(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    // Card chrome follows the active egui theme; dark values unchanged from before light mode existed.
-    let dark = ui.ctx().global_style().visuals.dark_mode;
+    let vis = ui.visuals().clone();
     egui::Frame::group(ui.style())
-        .fill(if dark { Color32::from_rgb(25, 29, 36) } else { Color32::from_rgb(248, 250, 252) })
-        .stroke(Stroke::new(
-            1.0,
-            if dark { Color32::from_rgb(43, 49, 60) } else { Color32::from_rgb(203, 213, 225) },
-        ))
-        .corner_radius(6.0)
+        .fill(vis.window_fill)
+        .stroke(Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color))
+        .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.colored_label(
-                if dark { Color32::from_rgb(147, 197, 253) } else { Color32::from_rgb(30, 64, 175) },
+                vis.hyperlink_color,
                 RichText::new(title).strong().size(12.0),
             );
             ui.add_space(4.0);
@@ -2604,37 +2677,84 @@ fn group_frame(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
 }
 
 fn apply_dark_style(ctx: &Context) {
-    // Pin the egui theme slot so an OS-theme report from winit can never resolve to a
-    // different style slot than the one we write below.
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(20, 23, 28);
-    visuals.panel_fill = Color32::from_rgb(20, 23, 28);
-    visuals.extreme_bg_color = Color32::from_rgb(18, 21, 26);
-    visuals.faint_bg_color = Color32::from_rgb(23, 27, 34);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(25, 29, 36);
-    visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgb(43, 49, 60));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 42, 53);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(55, 65, 81));
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 54, 69);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
-    visuals.widgets.active.bg_fill = Color32::from_rgb(29, 78, 216);
-    visuals.selection.bg_fill = Color32::from_rgb(30, 58, 95);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
-    ctx.set_visuals(visuals);
+    apply_blueprint_style(ctx, true);
 }
 
-/// Light counterpart of apply_dark_style: keeps the egui light base and only steers the accents to the
-/// same blue the AMS and TX tabs use in light mode.
+/// Light counterpart of apply_dark_style, sharing the exact AMS/TX/ARM design tokens.
 fn apply_light_style(ctx: &Context) {
-    ctx.set_theme(egui::ThemePreference::Light);
-    let mut visuals = egui::Visuals::light();
-    visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
-    visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(37, 99, 235));
-    ctx.set_visuals(visuals);
+    apply_blueprint_style(ctx, false);
+}
+
+fn apply_blueprint_style(ctx: &Context, dark: bool) {
+    // Pin the egui theme slot so an OS-theme report from winit can never resolve to a
+    // different style slot than the one we write below (same fix as AMS and ARM tabs).
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let accent = if dark {
+        Color32::from_rgb(106, 160, 255)
+    } else {
+        Color32::from_rgb(59, 130, 246)
+    };
+    v.selection.bg_fill = if dark {
+        Color32::from_rgb(34, 58, 104)
+    } else {
+        accent.gamma_multiply(0.35)
+    };
+    v.selection.stroke = Stroke::new(1.0, accent);
+    v.hyperlink_color = accent;
+    let r = egui::CornerRadius::same(6);
+    v.widgets.noninteractive.corner_radius = r;
+    v.widgets.inactive.corner_radius = r;
+    v.widgets.hovered.corner_radius = r;
+    v.widgets.active.corner_radius = r;
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    if dark {
+        let c = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        v.panel_fill = c(0x16181d);
+        v.window_fill = c(0x171a1f);
+        v.window_stroke = Stroke::new(1.0, c(0x333842));
+        v.extreme_bg_color = c(0x111317);
+        v.faint_bg_color = c(0x1b1e24);
+        v.code_bg_color = c(0x1e2228);
+        v.widgets.noninteractive.bg_fill = c(0x171a1f);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c(0x262a31));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c(0xd9dce1));
+        v.widgets.inactive.bg_fill = c(0x1e2228);
+        v.widgets.inactive.weak_bg_fill = c(0x1e2228);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, c(0x2b3039));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, c(0xd9dce1));
+        v.widgets.hovered.bg_fill = c(0x262a31);
+        v.widgets.hovered.weak_bg_fill = c(0x262a31);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, c(0x36508a));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, c(0xf0f2f5));
+        v.widgets.active.bg_fill = c(0x333842);
+        v.widgets.active.weak_bg_fill = c(0x333842);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        v.widgets.open.bg_fill = c(0x262a31);
+        v.widgets.open.weak_bg_fill = c(0x262a31);
+        v.popup_shadow.color = Color32::from_black_alpha(90);
+        v.window_shadow.color = Color32::from_black_alpha(90);
+    } else {
+        v.panel_fill = Color32::from_rgb(244, 246, 249);
+        v.window_fill = Color32::WHITE;
+        v.extreme_bg_color = Color32::WHITE;
+        v.faint_bg_color = Color32::from_rgb(236, 240, 245);
+    }
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::Vec2::new(6.0, 5.0);
+        s.spacing.button_padding = egui::Vec2::new(8.0, 4.0);
+    });
 }
 
 /// The instrument's holder-spin lines keep their own ragged spacing; joining them into one run made

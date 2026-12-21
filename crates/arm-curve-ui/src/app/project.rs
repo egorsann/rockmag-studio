@@ -2,7 +2,6 @@ use super::*;
 use arm_curve_core::project::{valid_prefix, Phase, Project};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
 pub(super) struct Workspace {
     current: Option<Project>,
     setup: Option<Wizard>,
@@ -14,8 +13,28 @@ pub(super) struct Workspace {
     metric: Option<YMetric>,
     show_error_bars: bool,
     show_nrm: bool,
+    sidebar_open: bool,
     // Keep field edits, fits and zoom independent across specimens and phases.
     views: BTreeMap<(String, String, Phase), ArmCurveApp>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            current: None,
+            setup: None,
+            message: String::new(),
+            filter: String::new(),
+            active: (String::new(), String::new()),
+            expanded: None,
+            inspector: None,
+            metric: None,
+            show_error_bars: false,
+            show_nrm: false,
+            sidebar_open: true,
+            views: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -604,6 +623,59 @@ impl Workspace {
     pub(super) fn path(&self) -> Option<PathBuf> {
         self.current.as_ref().map(Project::path)
     }
+    pub(super) fn sig(&self) -> (Option<PathBuf>, usize) {
+        (
+            self.path(),
+            self.current
+                .as_ref()
+                .map_or(0, |p| p.links.len() + p.nrm.runs.len()),
+        )
+    }
+    pub(super) fn linked_files(&self) -> Vec<(String, &'static str, PathBuf)> {
+        let mut out = Vec::new();
+        let Some(p) = &self.current else { return out };
+        for link in &p.links {
+            let tag = match link.phase {
+                Phase::Dc => "DC aq",
+                Phase::Ac => "AC aq",
+                Phase::Demag => "AC demag",
+                Phase::Unknown => "ARM",
+                Phase::Skip => continue,
+            };
+            let abs = if link.path.is_absolute() {
+                link.path.clone()
+            } else {
+                p.root.join(&link.path)
+            };
+            if abs.is_file() {
+                out.push((link.id.to_ascii_uppercase(), tag, abs));
+            }
+        }
+        if let Some(nrm_dir) = p.nrm_folder() {
+            for run in &p.nrm.runs {
+                let abs = nrm_dir.join(&run.file);
+                if abs.is_file() {
+                    out.push((run.id.to_ascii_uppercase(), "NRM", abs));
+                }
+            }
+        }
+        out
+    }
+    pub(super) fn nrm_scan_dir(&self) -> Option<(String, PathBuf)> {
+        let p = self.current.as_ref()?;
+        let parent = p.root.parent().unwrap_or(&p.root);
+        let dir = p.nrm_folder().filter(|d| d.is_dir()).or_else(|| {
+            [
+                p.root.join("NRM"),
+                p.root.join("core_samples_NRM"),
+                parent.join("core_samples_NRM"),
+                parent.join("NRM"),
+            ]
+            .into_iter()
+            .find(|d| d.is_dir())
+        })?;
+        Some((p.prefix.to_ascii_uppercase(), dir))
+    }
     pub(super) fn open(&mut self, path: &Path) {
         match Project::open(path) {
             Ok(p) => self.activate(p),
@@ -641,12 +713,16 @@ impl Workspace {
         }
         self.current = Some(p);
     }
-    pub(super) fn ui(&mut self, ui: &mut Ui, last: &Path, prefs: &Prefs) -> bool {
-        let ctx = ui.ctx().clone();
-        egui::Panel::top("arm_projects").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+    /// Compact `Project ▾` dropdown replacing the sprawling top button bar.
+    pub(super) fn project_menu(&mut self, ui: &mut Ui, last: &Path) {
+        let cfg = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new("Project")
+            .config(cfg)
+            .ui(ui, |ui| {
                 if ui.button("New acquisition project…").clicked() {
-                    self.setup = Some(Wizard::default())
+                    self.setup = Some(Wizard::default());
+                    ui.close();
                 }
                 if ui.button("Open project…").clicked()
                     && std::env::var_os("ROCKMAG_HEADLESS_AUDIT").is_none()
@@ -656,12 +732,12 @@ impl Workspace {
                         .add_filter("Acquisition project", &["json", "JSON"])
                         .pick_file()
                     {
-                        self.open(&path)
+                        self.open(&path);
                     }
+                    ui.close();
                 }
-                if let Some(p) = &self.current {
-                    ui.strong(&p.prefix)
-                        .on_hover_text(p.path().display().to_string());
+                if let Some(p) = self.current.clone() {
+                    ui.separator();
                     if ui.button("Link NRM…").clicked() {
                         let mut draft = p.clone();
                         draft.discover_nrm();
@@ -670,6 +746,7 @@ impl Workspace {
                             page: 5,
                             error: String::new(),
                         });
+                        ui.close();
                     }
                     if ui.button("Manage / rescan…").clicked() {
                         let mut draft = p.clone();
@@ -683,276 +760,514 @@ impl Workspace {
                             }
                             Err(e) => self.message = e,
                         }
+                        ui.close();
                     }
+                    ui.separator();
                     if ui.button("Single file view").clicked() {
                         self.current = None;
                         self.views.clear();
+                        ui.close();
                     }
                 }
-                if !self.message.is_empty() {
-                    ui.colored_label(Color32::LIGHT_RED, &self.message);
-                }
             });
-        });
+    }
+
+    pub(super) fn show_setup(&mut self, ctx: &Context, last: &Path) {
         if let Some(w) = &mut self.setup {
-            if let Some(save) = w.show(&ctx, last) {
+            if let Some(save) = w.show(ctx, last) {
                 let draft = self.setup.take().unwrap().draft;
                 if save {
                     self.activate(draft)
                 }
             }
         }
-        let Some(p) = &self.current else { return false };
-        let mut rows: Vec<_> = specimens(p).into_iter().collect();
+    }
+
+    pub(super) fn ui(&mut self, ui: &mut Ui, last: &Path, prefs: &Prefs) -> bool {
+        let ctx = ui.ctx().clone();
+        self.show_setup(&ctx, last);
+        let Some(p) = self.current.clone() else { return false };
+        let all_rows: Vec<_> = specimens(&p).into_iter().collect();
+        let mut rows = all_rows.clone();
         if self.setup.is_none()
             && !ctx.egui_wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.inspector = None;
         }
-        egui::Panel::left("acquisition_specimens")
-            .default_size(182.)
+        let metric = self.metric.get_or_insert(YMetric::NormalizedM);
+        let nrm = p.nrm.runs.iter().find(|r| {
+            r.selected
+                && r.id == self.active.0
+                && r.specimen == self.active.1
+                && !r.points.is_empty()
+        });
+        let comparable = matches!(*metric, YMetric::NormalizedM | YMetric::RawModulus);
+        let active_linked_count = p
+            .links
+            .iter()
+            .filter(|l| l.selected && l.id == self.active.0 && l.specimen == self.active.1)
+            .count();
+
+        // ---- Top toolbar (AMS / TX / Anisotropy blueprint) ----
+        let filter_low = self.filter.to_lowercase();
+        rows.retain(|(id, s)| format!("{id} {s}").to_lowercase().contains(&filter_low));
+        egui::Panel::top("arm_acq_toolbar")
+            .show_separator_line(true)
             .show(ui, |ui| {
-                ui.heading("All specimens");
-                ui.add(TextEdit::singleline(&mut self.filter).hint_text("Filter by ID or name"));
-                let filter = self.filter.to_lowercase();
-                rows.retain(|(id, s)| format!("{id} {s}").to_lowercase().contains(&filter));
-                ui.separator();
-                ScrollArea::vertical().show(ui, |ui| {
-                    let mut last_id = "";
-                    for row in &rows {
-                        if row.0 != last_id {
-                            ui.strong(&row.0);
-                            last_id = &row.0;
-                        }
-                        let count = p
-                            .links
-                            .iter()
-                            .filter(|l| l.selected && l.id == row.0 && l.specimen == row.1)
-                            .count();
-                        if ui
-                            .selectable_label(
-                                *row == self.active,
-                                format!("{}      {count}/3", row.1),
-                            )
-                            .clicked()
-                        {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let pos = rows.iter().position(|r| r == &self.active);
+                    if ui.button("◀ Prev").on_hover_text("Previous specimen (Q)").clicked()
+                        || (self.setup.is_none()
+                            && !ctx.egui_wants_keyboard_input()
+                            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)))
+                    {
+                        if let Some(row) = rows.get(pos.unwrap_or(1).saturating_sub(1)) {
                             self.active = row.clone()
                         }
                     }
-                });
-            });
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let pos = rows.iter().position(|r| r == &self.active);
-                if ui.button("◀ Prev").clicked()
-                    || (self.setup.is_none()
-                        && !ctx.egui_wants_keyboard_input()
-                        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)))
-                {
-                    if let Some(row) = rows.get(pos.unwrap_or(1).saturating_sub(1)) {
-                        self.active = row.clone()
-                    }
-                }
-                if ui.button("Next ▶").clicked()
-                    || (self.setup.is_none()
-                        && !ctx.egui_wants_keyboard_input()
-                        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::E)))
-                {
-                    if let Some(row) = rows.get(pos.map_or(0, |v| v + 1)) {
-                        self.active = row.clone()
-                    }
-                }
-                ui.heading(format!("{}   /   {}", self.active.0, self.active.1));
-                ui.selectable_value(&mut self.expanded, None, "All three");
-                for phase in Phase::ALL {
-                    ui.selectable_value(&mut self.expanded, Some(phase), phase.label());
-                }
-                ui.separator();
-                let metric = self.metric.get_or_insert(YMetric::NormalizedM);
-                egui::ComboBox::from_id_salt("project_metric")
-                    .selected_text(metric.label())
-                    .show_ui(ui, |ui| {
-                        for candidate in YMetric::ALL {
-                            ui.selectable_value(metric, candidate, candidate.label());
+                    if ui.button("Next ▶").on_hover_text("Next specimen (E)").clicked()
+                        || (self.setup.is_none()
+                            && !ctx.egui_wants_keyboard_input()
+                            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::E)))
+                    {
+                        if let Some(row) = rows.get(pos.map_or(0, |v| v + 1)) {
+                            self.active = row.clone()
                         }
-                    });
-                ui.checkbox(&mut self.show_error_bars, "Error bars");
-                if *metric != YMetric::NormalizedM && prefs.vol_corr_enabled {
-                    ui.small(format!(
-                        "Volume  {} → {} cm³",
-                        prefs.vol_assumed, prefs.vol_actual
-                    ));
-                }
-            });
-            let nrm = p.nrm.runs.iter().find(|r| {
-                r.selected
-                    && r.id == self.active.0
-                    && r.specimen == self.active.1
-                    && !r.points.is_empty()
-            });
-            let metric = self.metric.unwrap_or(YMetric::NormalizedM);
-            let comparable = matches!(metric, YMetric::NormalizedM | YMetric::RawModulus);
-            if self.expanded.is_none_or(|ph| ph == Phase::Demag) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled(
-                        nrm.is_some() && comparable,
-                        egui::Checkbox::new(&mut self.show_nrm, "Show NRM curve"),
-                    );
-                    if nrm.is_none() {
-                        ui.weak("No NRM linked for this subspecimen");
-                    } else if !comparable {
-                        ui.weak("Choose normalised or raw |M| to compare NRM.");
-                    } else if let Some(run) = nrm {
-                        ui.colored_label(
-                            crate::plot::NRM_COLOR,
-                            if metric == YMetric::NormalizedM {
-                                "NRM / ARM maximum"
-                            } else {
-                                "NRM |M| [A/m]"
-                            },
-                        )
-                        .on_hover_text(&run.file);
                     }
-                    ui.weak("Hover a plot and press Ctrl + Shift + Space for fullscreen");
-                });
-            }
-            if !p.warnings.is_empty() {
-                ui.collapsing(format!("{} source warnings", p.warnings.len()), |ui| {
-                    for w in &p.warnings {
-                        ui.label(w);
+                    ui.strong(format!("{} / {}", self.active.0, self.active.1));
+                    ui.separator();
+                    ui.selectable_value(&mut self.expanded, None, "All three")
+                        .on_hover_text("Show DC acquisition, AC acquisition, and AF demag side by side");
+                    for phase in Phase::ALL {
+                        ui.selectable_value(&mut self.expanded, Some(phase), phase.label());
                     }
-                });
-            }
-            ui.separator();
-            let phases = self
-                .expanded
-                .map_or_else(|| Phase::ALL.to_vec(), |ph| vec![ph]);
-            ui.columns(phases.len(), |cols| {
-                for (&phase, col) in phases.iter().zip(cols) {
-                    col.push_id(phase.label(), |ui| {
-                        ui.strong(phase.label());
-                        let Some(link) = p.links.iter().find(|l| {
-                            l.selected
-                                && l.phase == phase
-                                && l.id == self.active.0
-                                && l.specimen == self.active.1
-                        }) else {
-                            ui.weak("No run linked");
-                            return;
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                link.path.file_name().unwrap_or_default().to_string_lossy(),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(p.root.join(&link.path).display().to_string());
-                        let key = (link.id.clone(), link.specimen.clone(), phase);
-                        if !self.views.contains_key(&key) {
-                            let Some((steps, unit, note)) = p.curve(link) else {
-                                ui.colored_label(
-                                    Color32::LIGHT_RED,
-                                    "Source changed or missing. Rescan to check the link.",
-                                );
-                                return;
-                            };
-                            let mut app = ArmCurveApp::empty(prefs.clone(), true, p.root.clone());
-                            let name = link.specimen.clone();
-                            app.dataset = Some(Dataset {
-                                source_path: p.root.join(&link.path),
-                                companion_txt: p.data[&link.path].companion_txt.clone(),
-                                specimen_order: vec![name.clone()],
-                                specimens: HashMap::from([(name.clone(), steps)]),
-                                x_source_note: note.into(),
-                                suggested_x_unit: unit.into(),
-                            });
-                            app.specimen_colors
-                                .insert(name.clone(), SPECIMEN_COLORS[phase as usize]);
-                            app.checked_specimens.insert(name.clone());
-                            app.active_specimen = Some(name);
-                            app.analysis_mode = match phase {
-                                Phase::Dc => AnalysisMode::DcLinearity,
-                                Phase::Ac => AnalysisMode::AcSaturation,
-                                _ => AnalysisMode::AfDemag,
-                            };
-                            app.plot_state.x_unit = XUnit::from_str_unit(unit);
-                            app.plot_state.show_sub_panel = false;
-                            app.sync_x_textbox_and_drafts();
-                            app.recompute_analyses(true);
-                            self.views.insert(key.clone(), app);
-                        }
-                        let app = self.views.get_mut(&key).unwrap();
-                        let metric = self.metric.unwrap_or(YMetric::NormalizedM);
-                        if app.plot_state.y_metric != metric
-                            || app.plot_state.show_err_bars != self.show_error_bars
-                        {
-                            app.plot_state.y_metric = metric;
-                            app.plot_state.show_err_bars = self.show_error_bars;
-                            app.recompute_analyses(true);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&app.dataset.as_ref().unwrap().x_source_note).small(),
-                            )
-                            .truncate(),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Step data & fit").clicked() {
-                                self.inspector = Some(phase)
-                            }
-                            if ui.small_button("Reset zoom").clicked() {
-                                app.plot_state.bounds = None
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("project_metric")
+                        .selected_text(metric.label())
+                        .show_ui(ui, |ui| {
+                            for candidate in YMetric::ALL {
+                                ui.selectable_value(metric, candidate, candidate.label());
                             }
                         });
-                        app.plot_state.title =
-                            format!("{} / {}  ·  {}", link.id, link.specimen, phase.label());
-                        if phase == Phase::Demag {
-                            let mut overlay = crate::plot::NrmOverlay::default();
-                            if let Some(run) = nrm.filter(|_| {
-                                comparable && app.plot_state.x_unit == XUnit::MilliTesla
-                            }) {
-                                let volume = app.volume_scale();
-                                let peak = app.dataset.as_ref().unwrap().specimens[&link.specimen]
-                                    .iter()
-                                    .map(|s| s.modulus * volume)
-                                    .fold(0., f64::max);
-                                let norm = (metric == YMetric::NormalizedM).then_some(peak);
-                                if let Some((residual, points)) = run.scaled(volume, norm) {
-                                    overlay.residual = residual;
-                                    if self.show_nrm {
-                                        overlay.points = points
-                                    }
-                                }
-                            }
-                            if app.plot_state.nrm != overlay {
-                                app.plot_state.nrm = overlay;
-                                app.plot_state.bounds = None;
-                            }
+                    ui.checkbox(&mut self.show_error_bars, "Error bars")
+                        .on_hover_text("Show precision error bars from companion .txt files");
+                    if self.expanded.is_none_or(|ph| ph == Phase::Demag) {
+                        ui.separator();
+                        let nrm_tip = match (nrm, comparable) {
+                            (None, _) => "No NRM linked for this subspecimen".to_string(),
+                            (Some(_), false) => "Choose normalised or raw |M| to compare NRM".to_string(),
+                            (Some(run), true) => format!("Overlay NRM curve from {}", run.file),
+                        };
+                        ui.add_enabled(
+                            nrm.is_some() && comparable,
+                            egui::Checkbox::new(&mut self.show_nrm, "NRM"),
+                        )
+                        .on_hover_text(nrm_tip);
+                        if let Some(run) = nrm.filter(|_| comparable) {
+                            let lbl = if *metric == YMetric::NormalizedM {
+                                "NRM/ARM"
+                            } else {
+                                "NRM |M|"
+                            };
+                            crate::app::pill_badge(
+                                ui,
+                                lbl,
+                                crate::plot::NRM_COLOR.gamma_multiply(0.22),
+                                crate::plot::NRM_COLOR,
+                            );
+                            let _ = run;
                         }
-                        let plotted = app.build_plotted_specimens();
-                        if phase == Phase::Demag {
-                            if let Some(run) = nrm.filter(|_| comparable) {
-                                let label = match app.plot_state.nrm.residual {
-                                    Some(y) if metric == YMetric::NormalizedM => {
-                                        format!("NRM at 200 mT   {:.2}% of ARM max", 100. * y)
+                    }
+                    if *metric != YMetric::NormalizedM && prefs.vol_corr_enabled {
+                        ui.small(format!(
+                            "Vol {}→{} cm³",
+                            prefs.vol_assumed, prefs.vol_actual
+                        ));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        crate::app::info_tip(
+                            ui,
+                            "Use Q / E (or Prev / Next) to step between specimens.\nHover any plot and press Ctrl+Shift+Space to pop it out fullscreen; Esc closes the inspector.\nNRM overlays require normalised or raw |M| and a linked NRM run in mT units.",
+                        );
+                        if !p.warnings.is_empty() {
+                            let cfg = egui::containers::menu::MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                            egui::containers::menu::MenuButton::new(
+                                RichText::new(format!("Warnings (n={})", p.warnings.len()))
+                                    .color(ui_palette(ui).warn),
+                            )
+                            .config(cfg)
+                            .ui(ui, |ui| {
+                                ui.set_max_width(420.0);
+                                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                    for w in &p.warnings {
+                                        ui.label(w);
                                     }
-                                    Some(y) => format!("NRM at 200 mT   {y:.4e} A/m"),
-                                    None => "No 200 mT reference available".to_string(),
-                                };
-                                ui.colored_label(crate::plot::NRM_COLOR, label)
-                                    .on_hover_text(&run.file);
-                            }
-                        }
-                        let result = render_plot(ui, &plotted, &mut app.plot_state);
-                        if let Some((_, idx)) = result.selected_point {
-                            app.selected_step_idx = Some(idx);
-                            self.inspector = Some(phase)
+                                });
+                            });
                         }
                     });
-                }
+                });
             });
+
+        // ---- Bottom status bar (AMS / TX blueprint) ----
+        let metric_val = *metric;
+        egui::Panel::bottom("curve_project_status_bar").show(ui, |ui| {
+            let pal = ui_palette(ui);
+            let dark = ui.visuals().dark_mode;
+            let (stg_bg, stg_fg) = match active_linked_count {
+                3 => if dark {
+                    (Color32::from_rgb(0x19, 0x3d, 0x28), Color32::from_rgb(0x86, 0xef, 0xac))
+                } else {
+                    (Color32::from_rgb(0xdc, 0xfc, 0xe7), Color32::from_rgb(0x16, 0x65, 0x34))
+                },
+                1..=2 => if dark {
+                    (Color32::from_rgb(0x47, 0x30, 0x16), Color32::from_rgb(0xfd, 0xba, 0x74))
+                } else {
+                    (Color32::from_rgb(0xff, 0xed, 0xd5), Color32::from_rgb(0x9a, 0x34, 0x12))
+                },
+                _ => if dark {
+                    (Color32::from_rgb(0x28, 0x2d, 0x36), Color32::from_rgb(0xc8, 0xcd, 0xd6))
+                } else {
+                    (Color32::from_rgb(0xe5, 0xe7, 0xeb), Color32::from_rgb(0x37, 0x41, 0x51))
+                },
+            };
+            let alt_txt = Phase::ALL
+                .iter()
+                .find_map(|ph| {
+                    self.views
+                        .get(&(self.active.0.clone(), self.active.1.clone(), *ph))
+                        .and_then(|v| v.plot_state.last_alt_readout.clone())
+                })
+                .unwrap_or_else(|| "Alt Cursor: hold Alt over plot".to_string());
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.strong(&p.prefix)
+                        .on_hover_text(p.path().display().to_string());
+                    ui.separator();
+                    ui.label(format!("{} / {}", self.active.0, self.active.1));
+                    crate::app::pill_badge(
+                        ui,
+                        &format!("Stages {active_linked_count}/3"),
+                        stg_bg,
+                        stg_fg,
+                    );
+                    if let Some(run) = nrm {
+                        ui.colored_label(crate::plot::NRM_COLOR, "NRM linked")
+                            .on_hover_text(&run.file);
+                    }
+                    if !self.message.is_empty() {
+                        ui.separator();
+                        ui.colored_label(pal.bad, &self.message);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(pal.accent, RichText::new(alt_txt).strong().small());
+                        ui.separator();
+                        ui.colored_label(
+                            pal.muted,
+                            RichText::new(format!("Specimens (n={})", all_rows.len())).small(),
+                        );
+                    });
+                },
+            );
         });
+
+        // ---- Collapsible left specimen sidebar ----
+        if !self.sidebar_open {
+            crate::app::collapsed_strip(
+                ui,
+                "acquisition_specimens_strip",
+                "Show specimens list",
+                "S\np\ne\nc\ns",
+                &mut self.sidebar_open,
+            );
+        } else {
+            egui::Panel::left("acquisition_specimens")
+                .resizable(true)
+                .default_size(205.0)
+                .min_size(165.0)
+                .max_size(340.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        self.project_menu(ui, last);
+                        ui.add(
+                            egui::Label::new(RichText::new(&p.prefix).strong().small()).truncate(),
+                        )
+                        .on_hover_text(p.path().display().to_string());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("«").on_hover_text("Hide specimens list").clicked() {
+                                self.sidebar_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("Specimens (n={})", rows.len()));
+                        crate::app::info_tip(
+                            ui,
+                            "All linked specimens in this acquisition project. Badges show linked stage count (DC / AC / Demag out of 3).\nClick a specimen to view its curves; use Q / E to step.",
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let clear_w = if self.filter.is_empty() { 0.0 } else { 22.0 };
+                        let w = (ui.available_width() - clear_w).max(40.0);
+                        ui.add(
+                            TextEdit::singleline(&mut self.filter)
+                                .hint_text("Filter by ID or name")
+                                .desired_width(w),
+                        );
+                        if !self.filter.is_empty()
+                            && ui.small_button("×").on_hover_text("Clear filter").clicked()
+                        {
+                            self.filter.clear();
+                        }
+                    });
+                    ui.separator();
+                    let dark = ui.visuals().dark_mode;
+                    ScrollArea::vertical().show(ui, |ui| {
+                        let mut last_id = "";
+                        for row in &rows {
+                            if row.0 != last_id {
+                                ui.add_space(3.0);
+                                ui.strong(&row.0);
+                                last_id = &row.0;
+                            }
+                            let count = p
+                                .links
+                                .iter()
+                                .filter(|l| l.selected && l.id == row.0 && l.specimen == row.1)
+                                .count();
+                            let active = *row == self.active;
+                            let w = ui.available_width().max(40.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+                            let bg = if active {
+                                ui.visuals().selection.bg_fill
+                            } else if resp.hovered() {
+                                ui.visuals().widgets.hovered.weak_bg_fill
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 3.0, bg);
+                            }
+                            if active {
+                                let bar = egui::Rect::from_min_max(
+                                    rect.min,
+                                    egui::pos2(rect.min.x + 3.0, rect.max.y),
+                                );
+                                ui.painter().rect_filled(bar, 1.5, ui.visuals().selection.stroke.color);
+                            }
+                            let (pbg, pfg) = match count {
+                                3 => if dark {
+                                    (Color32::from_rgb(0x19, 0x3d, 0x28), Color32::from_rgb(0x86, 0xef, 0xac))
+                                } else {
+                                    (Color32::from_rgb(0xdc, 0xfc, 0xe7), Color32::from_rgb(0x16, 0x65, 0x34))
+                                },
+                                1..=2 => if dark {
+                                    (Color32::from_rgb(0x47, 0x30, 0x16), Color32::from_rgb(0xfd, 0xba, 0x74))
+                                } else {
+                                    (Color32::from_rgb(0xff, 0xed, 0xd5), Color32::from_rgb(0x9a, 0x34, 0x12))
+                                },
+                                _ => if dark {
+                                    (Color32::from_rgb(0x28, 0x2d, 0x36), Color32::from_rgb(0xc8, 0xcd, 0xd6))
+                                } else {
+                                    (Color32::from_rgb(0xe5, 0xe7, 0xeb), Color32::from_rgb(0x37, 0x41, 0x51))
+                                },
+                            };
+                            let inner = rect.shrink2(Vec2::new(6.0, 1.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            let mut lbl = RichText::new(&row.1).size(11.5);
+                            if active {
+                                lbl = lbl.strong().color(ui.visuals().strong_text_color());
+                            }
+                            let name_w = (child.available_width() - 36.0).max(20.0);
+                            child.add_sized(
+                                [name_w, 18.0],
+                                egui::Label::new(lbl).truncate().selectable(false),
+                            );
+                            child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                crate::app::pill_badge(ui, &format!("{count}/3"), pbg, pfg);
+                            });
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{} / {} — {count}/3 stages linked", row.0, row.1))
+                                .clicked()
+                            {
+                                self.active = row.clone()
+                            }
+                        }
+                    });
+                });
+        }
+
+        // ---- Central plot cards ----
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(6.0).fill(ui.visuals().panel_fill))
+            .show(ui, |ui| {
+                let vis = ui.visuals().clone();
+                let phases = self
+                    .expanded
+                    .map_or_else(|| Phase::ALL.to_vec(), |ph| vec![ph]);
+                ui.columns(phases.len(), |cols| {
+                    for (&phase, col) in phases.iter().zip(cols) {
+                        col.push_id(phase.label(), |ui| {
+                            egui::Frame::new()
+                                .fill(vis.extreme_bg_color)
+                                .stroke(Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let Some(link) = p.links.iter().find(|l| {
+                                        l.selected
+                                            && l.phase == phase
+                                            && l.id == self.active.0
+                                            && l.specimen == self.active.1
+                                    }) else {
+                                        ui.strong(phase.label());
+                                        ui.separator();
+                                        ui.weak("No run linked");
+                                        return;
+                                    };
+                                    let key = (link.id.clone(), link.specimen.clone(), phase);
+                                    if !self.views.contains_key(&key) {
+                                        let Some((steps, unit, note)) = p.curve(link) else {
+                                            ui.strong(phase.label());
+                                            ui.separator();
+                                            ui.colored_label(
+                                                ui_palette(ui).bad,
+                                                "Source changed or missing. Rescan to check the link.",
+                                            );
+                                            return;
+                                        };
+                                        let mut app =
+                                            ArmCurveApp::empty(prefs.clone(), true, p.root.clone());
+                                        let name = link.specimen.clone();
+                                        app.dataset = Some(Dataset {
+                                            source_path: p.root.join(&link.path),
+                                            companion_txt: p.data[&link.path].companion_txt.clone(),
+                                            specimen_order: vec![name.clone()],
+                                            specimens: HashMap::from([(name.clone(), steps)]),
+                                            x_source_note: note.into(),
+                                            suggested_x_unit: unit.into(),
+                                        });
+                                        app.specimen_colors
+                                            .insert(name.clone(), SPECIMEN_COLORS[phase as usize]);
+                                        app.checked_specimens.insert(name.clone());
+                                        app.active_specimen = Some(name);
+                                        app.analysis_mode = match phase {
+                                            Phase::Dc => AnalysisMode::DcLinearity,
+                                            Phase::Ac => AnalysisMode::AcSaturation,
+                                            _ => AnalysisMode::AfDemag,
+                                        };
+                                        app.plot_state.x_unit = XUnit::from_str_unit(unit);
+                                        app.plot_state.show_sub_panel = false;
+                                        app.sync_x_textbox_and_drafts();
+                                        app.recompute_analyses(true);
+                                        self.views.insert(key.clone(), app);
+                                    }
+                                    let app = self.views.get_mut(&key).unwrap();
+                                    if app.plot_state.y_metric != metric_val
+                                        || app.plot_state.show_err_bars != self.show_error_bars
+                                    {
+                                        app.plot_state.y_metric = metric_val;
+                                        app.plot_state.show_err_bars = self.show_error_bars;
+                                        app.recompute_analyses(true);
+                                    }
+                                    let x_note = app.dataset.as_ref().unwrap().x_source_note.clone();
+                                    let fname = link
+                                        .path
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.strong(phase.label());
+                                        if !x_note.is_empty() {
+                                            crate::app::info_tip(ui, &x_note);
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("Reset").on_hover_text("Reset zoom").clicked() {
+                                                app.plot_state.bounds = None
+                                            }
+                                            if ui.small_button("Step data & fit").clicked() {
+                                                self.inspector = Some(phase)
+                                            }
+                                        });
+                                    });
+                                    ui.add(
+                                        egui::Label::new(RichText::new(fname).small().weak().monospace())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(p.root.join(&link.path).display().to_string());
+                                    ui.separator();
+                                    app.plot_state.title = format!(
+                                        "{} / {}  ·  {}",
+                                        link.id,
+                                        link.specimen,
+                                        phase.label()
+                                    );
+                                    if phase == Phase::Demag {
+                                        let mut overlay = crate::plot::NrmOverlay::default();
+                                        if let Some(run) = nrm.filter(|_| {
+                                            comparable && app.plot_state.x_unit == XUnit::MilliTesla
+                                        }) {
+                                            let volume = app.volume_scale();
+                                            let peak = app.dataset.as_ref().unwrap().specimens
+                                                [&link.specimen]
+                                                .iter()
+                                                .map(|s| s.modulus * volume)
+                                                .fold(0., f64::max);
+                                            let norm =
+                                                (metric_val == YMetric::NormalizedM).then_some(peak);
+                                            if let Some((residual, points)) = run.scaled(volume, norm) {
+                                                overlay.residual = residual;
+                                                if self.show_nrm {
+                                                    overlay.points = points
+                                                }
+                                            }
+                                        }
+                                        if app.plot_state.nrm != overlay {
+                                            app.plot_state.nrm = overlay;
+                                            app.plot_state.bounds = None;
+                                        }
+                                    }
+                                    let plotted = app.build_plotted_specimens();
+                                    if phase == Phase::Demag {
+                                        if let Some(run) = nrm.filter(|_| comparable) {
+                                            let label = match app.plot_state.nrm.residual {
+                                                Some(y) if metric_val == YMetric::NormalizedM => {
+                                                    format!("NRM at 200 mT   {:.2}% of ARM max", 100. * y)
+                                                }
+                                                Some(y) => format!("NRM at 200 mT   {y:.4e} A/m"),
+                                                None => "No 200 mT reference available".to_string(),
+                                            };
+                                            ui.colored_label(crate::plot::NRM_COLOR, label)
+                                                .on_hover_text(&run.file);
+                                        }
+                                    }
+                                    let result = render_plot(ui, &plotted, &mut app.plot_state);
+                                    app.plot_state.last_alt_readout = Some(result.alt_status_text);
+                                    if let Some((_, idx)) = result.selected_point {
+                                        app.selected_step_idx = Some(idx);
+                                        self.inspector = Some(phase)
+                                    }
+                                });
+                        });
+                    }
+                });
+            });
         if let Some(phase) = self.inspector {
             if let Some(app) = self
                 .views
@@ -1111,5 +1426,81 @@ mod tests {
             assert_eq!(app.projects.inspector, selected);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_mode_renders_collapsible_sidebar_toolbar_and_statusbar() {
+        let root = std::env::temp_dir().join(format!("rockmag_ui_align_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut data = String::new();
+        for tag in ["ARM180", "ARM0", "ARM10", "AD0", "AD10"] {
+            data += &format!("C23       {tag:<8}  0.01  0.00  0.30  -2\n");
+        }
+        fs::write(root.join("AB12CD001.jr6"), &data).unwrap();
+        let mut w = Wizard::default();
+        w.draft.prefix = "AB12CD".into();
+        w.advance().unwrap();
+        w.draft.root = root.clone();
+        w.advance().unwrap();
+        w.draft.layout = "combined".into();
+        w.advance().unwrap();
+        w.advance().unwrap();
+        w.advance().unwrap();
+        w.advance().unwrap();
+
+        let mut app = ArmCurveApp::empty(Prefs::default(), true, root.clone());
+        app.projects.activate(Project::open(&w.draft.path()).unwrap());
+        let ctx = Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 850.0));
+
+        for dark in [true, false] {
+            if dark {
+                apply_dark_style(&ctx);
+            } else {
+                apply_light_style(&ctx);
+            }
+            app.projects.sidebar_open = true;
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| { app.ui_subtab(ui); },
+                );
+                output.textures_delta.clear();
+                texts = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                }).collect();
+            }
+            assert!(texts.iter().any(|t| t == "Project"), "sidebar must render Project menu");
+            assert!(texts.iter().any(|t| t.starts_with("Specimens (n=")), "sidebar must render count header");
+            assert!(texts.iter().any(|t| t.starts_with("Stages ")), "bottom status bar must render stages pill");
+
+            app.projects.sidebar_open = false;
+            let mut out_c = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| { app.ui_subtab(ui); },
+            );
+            out_c.textures_delta.clear();
+            let texts_c: Vec<String> = out_c.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            assert!(texts_c.iter().any(|t| t.contains('»')), "collapsed specimens strip must show expand button");
+        }
+        // Single-file mode exposes toolbar curve views and Project menu.
+        app.projects.current = None;
+        let mut out_sf = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| { app.ui_subtab(ui); },
+        );
+        out_sf.textures_delta.clear();
+        let texts_sf: Vec<String> = out_sf.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        for label in ["Project", "DC acquisition", "AC acquisition", "Demag curve"] {
+            assert!(texts_sf.iter().any(|t| t == label), "single-file toolbar missing {label}");
+        }
     }
 }

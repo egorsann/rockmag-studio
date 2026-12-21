@@ -1704,42 +1704,14 @@ impl App {
         if x.is_finite() && y.is_finite() {
             builder = builder.with_position([x, y]);
         }
-        let th = self.theme();
-        let (mut dock, mut toggle_bar) = (false, false);
-        let mut keys: Vec<super::Action> = vec![];
-        let mut geometry: Option<[f32; 4]> = None;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("ams-studio-gis-popout"), builder, |ui, _class| {
-            let rect = ui.available_rect_before_wrap();
-            ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
-            ui.allocate_rect(rect, Sense::hover());
-            self.gis_pane(ui, rect.shrink(6.0), &th);
-            let vctx = ui.ctx().clone();
-            dock = vctx.input(|i| i.viewport().close_requested()) || vctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::CTRL, egui::Key::Space));
-            toggle_bar = vctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::CTRL, egui::Key::B));
-            // the keys of the main window (Q / E, W, Shift+Q / E, F-keys ...) also work in this window
-            keys = self.shortcuts(&vctx);
-            vctx.input(|i| {
-                let v = i.viewport();
-                if v.maximized == Some(true) || v.minimized == Some(true) {
-                    return;
-                }
-                if let (Some(o), Some(inner)) = (v.outer_rect, v.inner_rect) {
-                    geometry = Some([o.min.x, o.min.y, inner.width(), inner.height()]);
-                }
+        let vid = egui::ViewportId::from_hash_of("ams-studio-gis-popout");
+        if self.shared_self.is_some() {
+            self.deferred_pops.push((vid, builder, super::PaneId::Gis));
+        } else {
+            let rctx = ctx.clone();
+            ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+                let _ = self.render_popout_viewport(ui, super::PaneId::Gis, &rctx);
             });
-        });
-        if toggle_bar {
-            self.gis.show_layers = !self.gis.show_layers;
-        }
-        for a in keys {
-            self.run(ctx, a);
-        }
-        if let Some(g) = geometry.filter(|_| !dock) {
-            self.gis_win = Some(g);
-        }
-        if dock {
-            self.gis_popped = false;
-            self.save_state();
         }
     }
 

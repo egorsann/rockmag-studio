@@ -437,13 +437,38 @@ struct PlotOverlays {
 fn series_color(
     seg: &parser::Segment,
     kind: &physics::CurveKind,
+    is_out: bool,
     pal: &theme::ThemePalette,
 ) -> Color32 {
-    match (seg, kind) {
-        (parser::Segment::Heating, physics::CurveKind::Ht) => pal.heat_red,
-        (parser::Segment::Heating, physics::CurveKind::Lt) => pal.warm_blue,
-        (parser::Segment::Cooling, _) => pal.cool_color,
+    match (seg, kind, is_out) {
+        (parser::Segment::Heating, physics::CurveKind::Ht, false) => pal.heat_red,
+        (parser::Segment::Heating, physics::CurveKind::Ht, true)  => pal.heat_red_oop,
+        (parser::Segment::Heating, physics::CurveKind::Lt, false) => pal.warm_blue,
+        (parser::Segment::Heating, physics::CurveKind::Lt, true)  => pal.warm_blue_oop,
+        (parser::Segment::Cooling, _, false) => pal.cool_color,
+        (parser::Segment::Cooling, _, true)  => pal.cool_color_oop,
     }
+}
+
+fn active_ref_lines_for_kinds(has_lt: bool, has_ht: bool) -> (Vec<&'static physics::RefLine>, bool) {
+    let mut refs = Vec::new();
+    if has_lt || !has_ht {
+        refs.extend(physics::REF_LINES_LT.iter());
+    }
+    if has_ht {
+        refs.extend(physics::REF_LINES_HT.iter());
+    }
+    (refs, has_lt || !has_ht)
+}
+
+fn active_ref_lines(state: &TxState, selected_ids: &[String]) -> (Vec<&'static physics::RefLine>, bool) {
+    let has_ht = selected_ids.iter().any(|id| {
+        state.runs.get(id).map_or(false, |r| r.kind_label == "HT")
+    });
+    let has_lt = selected_ids.iter().any(|id| {
+        state.runs.get(id).map_or(false, |r| r.kind_label == "LT")
+    });
+    active_ref_lines_for_kinds(has_lt, has_ht)
 }
 
 fn resolved_dark(state: &TxState, egui_dark: bool) -> bool {
@@ -518,7 +543,7 @@ fn push_curve_series_rich(
 
     let comp = if is_out { CompMode::Out } else { CompMode::In };
     if !h_pts.is_empty() {
-        let color = series_color(&parser::Segment::Heating, &kind, pal);
+        let color = series_color(&parser::Segment::Heating, &kind, is_out, pal);
         let dash_style = if is_out { DashStyle::Dotted } else { DashStyle::Solid };
         let branch_lbl = if is_lt { "warming" } else { "heating" };
         let name = if is_out {
@@ -548,7 +573,7 @@ fn push_curve_series_rich(
         });
     }
     if !c_pts.is_empty() {
-        let color = series_color(&parser::Segment::Cooling, &kind, pal);
+        let color = series_color(&parser::Segment::Cooling, &kind, is_out, pal);
         let dash_style = if is_out { DashStyle::DashDot } else { DashStyle::Dashed };
         let name = if is_out {
             format!("{} cooling χ″", base_name)
@@ -681,7 +706,7 @@ fn build_series_with_extras(
             } else {
                 2.0
             };
-            let alpha = if on_y2 { 0.78 } else { 1.0 };
+            let alpha = 1.0;
 
             let active_corr = corr.as_ref().and_then(|c| {
                 if view_mode == ViewMode::Raw { None }
@@ -1121,81 +1146,82 @@ pub fn draw_plot(
     }
 
     // Reference transition lines + clickable pills
-    let is_ht = selected_ids.iter().any(|id| {
-        state.runs.get(id).map_or(false, |r| r.kind_label == "HT")
-    });
-    let refs = if is_ht { physics::REF_LINES_HT } else { physics::REF_LINES_LT };
-    let mut new_hover_ref: Option<f64> = None;
-    for rl in refs {
-        let temp = rl.temperature;
-        if temp >= x_rng[0] && temp <= x_rng[1] {
-            let px = t2p_x(temp, &x_rng, &inner);
-            let center = Pos2::new(px, inner.top() - 10.0);
-            let pill_r = draw_pill(&painter, center, rl.label, pal.text_muted, pal.panel_alt, pal.border);
-            let resp = ui
-                .interact(
-                    pill_r,
-                    ui.scope_id().with(("ref_pill", rl.label)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{} ({:.0} °C) — hover to show marker, click to zoom", rl.label, temp));
-            if resp.hovered() {
-                new_hover_ref = Some(temp);
-            }
-            if resp.clicked() {
-                let half = ((full_x[1] - full_x[0]).abs() * 0.12).max(15.0);
-                ps.x_range = Some([temp - half, temp + half]);
-                ps.y_range = None;
-                state.marked_temp = Some(temp);
-                state.flash_temp = Some((temp, std::time::Instant::now()));
-                action = PlotAction::ZoomToTemp(temp);
-            }
-        }
-    }
-    ps.hover_ref = new_hover_ref;
-
-    // Show orange inversion / transition line ONLY while hovering its label (or inspector ref)
-    if let Some(pt) = state.hover_ref_temp.or(ps.hover_ref) {
-        if pt >= x_rng[0] && pt <= x_rng[1] {
-            let px = t2p_x(pt, &x_rng, &inner);
-            painter.line_segment(
-                [Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
-                Stroke::new(4.0, Color32::from_rgba_unmultiplied(251, 146, 60, 55)),
-            );
-            draw_dashed(
-                &painter,
-                &[Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
-                Stroke::new(1.5, pal.ref_line),
-                6.0,
-                4.0,
-            );
-        }
-    }
-
-    // Off-scale LT markers (clickable Besnus arrow)
-    if !is_ht {
-        for line in physics::OFF_SCALE_LT {
-            let mid = (line.from + line.to) / 2.0;
-            if mid < x_rng[0] {
-                let pill_r = draw_pill(
-                    &painter,
-                    Pos2::new(inner.left() + 58.0, inner.top() + 14.0),
-                    &format!("‹ {} ({}–{} K)", line.label, line.from as i32, line.to as i32),
-                    pal.text_muted,
-                    pal.panel_alt,
-                    pal.border,
-                );
-                let resp = ui.allocate_rect(pill_r, egui::Sense::click())
-                    .on_hover_text(line.label);
+    if state.settings.show_refs {
+        let (refs, show_lt_offscale) = active_ref_lines(state, selected_ids);
+        let mut new_hover_ref: Option<f64> = None;
+        for rl in refs {
+            let temp = rl.temperature;
+            if temp >= x_rng[0] && temp <= x_rng[1] {
+                let px = t2p_x(temp, &x_rng, &inner);
+                let center = Pos2::new(px, inner.top() - 10.0);
+                let pill_r = draw_pill(&painter, center, rl.label, pal.text_muted, pal.panel_alt, pal.border);
+                let resp = ui
+                    .interact(
+                        pill_r,
+                        ui.scope_id().with(("ref_pill", rl.label)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{} ({:.0} °C) — hover to show marker, click to zoom", rl.label, temp));
+                if resp.hovered() {
+                    new_hover_ref = Some(temp);
+                }
                 if resp.clicked() {
-                    let lo = full_x[0];
-                    ps.x_range = Some([lo, lo + 40.0]);
+                    let half = ((full_x[1] - full_x[0]).abs() * 0.12).max(15.0);
+                    ps.x_range = Some([temp - half, temp + half]);
                     ps.y_range = None;
-                    action = PlotAction::ZoomToTemp(lo);
+                    state.marked_temp = Some(temp);
+                    state.flash_temp = Some((temp, std::time::Instant::now()));
+                    action = PlotAction::ZoomToTemp(temp);
                 }
             }
         }
+        ps.hover_ref = new_hover_ref;
+
+        // Show orange inversion / transition line ONLY while hovering its label (or inspector ref)
+        if let Some(pt) = state.hover_ref_temp.or(ps.hover_ref) {
+            if pt >= x_rng[0] && pt <= x_rng[1] {
+                let px = t2p_x(pt, &x_rng, &inner);
+                painter.line_segment(
+                    [Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
+                    Stroke::new(4.0, Color32::from_rgba_unmultiplied(251, 146, 60, 55)),
+                );
+                draw_dashed(
+                    &painter,
+                    &[Pos2::new(px, inner.top()), Pos2::new(px, inner.bottom())],
+                    Stroke::new(1.5, pal.ref_line),
+                    6.0,
+                    4.0,
+                );
+            }
+        }
+
+        // Off-scale LT markers (clickable Besnus arrow)
+        if show_lt_offscale {
+            for line in physics::OFF_SCALE_LT {
+                let mid = (line.from + line.to) / 2.0;
+                if mid < x_rng[0].max(full_x[0]) {
+                    let pill_r = draw_pill(
+                        &painter,
+                        Pos2::new(inner.left() + 58.0, inner.top() + 14.0),
+                        &format!("‹ {} ({}–{} K)", line.label, line.from as i32, line.to as i32),
+                        pal.text_muted,
+                        pal.panel_alt,
+                        pal.border,
+                    );
+                    let resp = ui.allocate_rect(pill_r, egui::Sense::click())
+                        .on_hover_text(line.label);
+                    if resp.clicked() {
+                        let lo = full_x[0];
+                        ps.x_range = Some([lo, lo + 40.0]);
+                        ps.y_range = None;
+                        action = PlotAction::ZoomToTemp(lo);
+                    }
+                }
+            }
+        }
+    } else {
+        ps.hover_ref = None;
     }
 
     // Draw series curves + markers
@@ -1920,22 +1946,22 @@ pub fn export_plot_png(
     }
 
     // Reference lines (vertical dashed)
-    let is_ht = selected_ids.iter().any(|id| {
-        state.runs.get(id).map_or(false, |r| r.kind_label == "HT")
-    });
-    let ref_temps: &[f64] = if is_ht { &[320.0, 580.0, 675.0] } else { &[-153.0] };
-    for &temp in ref_temps {
-        if temp >= x_rng[0] && temp <= x_rng[1] {
-            let px = img_x(temp, &x_rng, inner_w) + ml as i32;
-            if px >= ml as i32 && px <= (w as i32 - mr as i32) {
-                // Dashed vertical line
-                let mut on = true;
-                for py in mt as i32..(h as i32 - mb as i32) {
-                    if on {
-                        put_pixel(&mut img, px, py, pal.ref_line);
-                        put_pixel(&mut img, px + 1, py, pal.ref_line);
+    if state.settings.show_refs {
+        let (refs, _) = active_ref_lines(state, &selected_ids);
+        for rl in refs {
+            let temp = rl.temperature;
+            if temp >= x_rng[0] && temp <= x_rng[1] {
+                let px = img_x(temp, &x_rng, inner_w) + ml as i32;
+                if px >= ml as i32 && px <= (w as i32 - mr as i32) {
+                    // Dashed vertical line
+                    let mut on = true;
+                    for py in mt as i32..(h as i32 - mb as i32) {
+                        if on {
+                            put_pixel(&mut img, px, py, pal.ref_line);
+                            put_pixel(&mut img, px + 1, py, pal.ref_line);
+                        }
+                        on = !on;
                     }
-                    on = !on;
                 }
             }
         }
@@ -2085,5 +2111,47 @@ mod tests {
         assert_eq!(y_decimals(ViewMode::Corrected), 2);
         assert!(view_label(ViewMode::Corrected).contains("10⁻⁶"));
         assert!(view_label(ViewMode::Inverse).contains("10⁶ SI⁻¹"));
+    }
+
+    fn rel_lum(c: Color32) -> f32 {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    }
+
+    #[test]
+    fn test_series_color_oop_darker_than_ip() {
+        for dark in [true, false] {
+            let pal = theme::palette(dark);
+            for (seg, kind) in [
+                (parser::Segment::Heating, physics::CurveKind::Ht),
+                (parser::Segment::Heating, physics::CurveKind::Lt),
+                (parser::Segment::Cooling, physics::CurveKind::Ht),
+                (parser::Segment::Cooling, physics::CurveKind::Lt),
+            ] {
+                let ip = series_color(&seg, &kind, false, &pal);
+                let oop = series_color(&seg, &kind, true, &pal);
+                assert!(
+                    rel_lum(oop) < rel_lum(ip) * 0.65,
+                    "dark={dark} {seg:?}/{kind:?}: OOP ({oop:?}) should be distinctly darker than IP ({ip:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_active_ref_lines_lt_ht_and_combined() {
+        let (lt_refs, lt_off) = active_ref_lines_for_kinds(true, false);
+        let lt_labels: Vec<&str> = lt_refs.iter().map(|r| r.label).collect();
+        assert_eq!(lt_labels, vec!["Tv", "Tm"]);
+        assert!(lt_off);
+
+        let (ht_refs, ht_off) = active_ref_lines_for_kinds(false, true);
+        let ht_labels: Vec<&str> = ht_refs.iter().map(|r| r.label).collect();
+        assert_eq!(ht_labels, vec!["Po", "Mag", "Hem"]);
+        assert!(!ht_off);
+
+        let (all_refs, all_off) = active_ref_lines_for_kinds(true, true);
+        let all_labels: Vec<&str> = all_refs.iter().map(|r| r.label).collect();
+        assert_eq!(all_labels, vec!["Tv", "Tm", "Po", "Mag", "Hem"]);
+        assert!(all_off);
     }
 }

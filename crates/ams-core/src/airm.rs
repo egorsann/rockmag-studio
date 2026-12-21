@@ -68,6 +68,117 @@ impl RemTensor {
     pub fn t(&self) -> f64 {
         shape_t(self.k)
     }
+    /// True if any used measurement is an axial position (`U1..U6`).
+    pub fn has_axial_positions(&self) -> bool {
+        self.measurements.iter().any(|m| m.used && m.position < 7)
+    }
+    /// True if at least 6 used measurements lie on the A-mode face-diagonal directions (`U7..U18`).
+    pub fn has_a_mode(&self) -> bool {
+        self.measurements.iter().filter(|m| m.used && (7..=18).contains(&m.position)).count() >= 6
+    }
+    /// Refit the tensor using only the A-mode face-diagonal positions (`U7..U18`, 6 antipodal pairs).
+    /// Axial positions (`U1..U6`) are marked unused (`used = false`) in the returned copy.
+    pub fn a_mode_tensor(&self) -> Option<RemTensor> {
+        let mut meas = self.measurements.clone();
+        let mut used = Vec::new();
+        for m in &mut meas {
+            if m.used && (7..=18).contains(&m.position) {
+                if let Some(h) = position_dir(m.position) {
+                    used.push((h, m.vector));
+                }
+            } else {
+                m.used = false;
+            }
+        }
+        if used.len() < 6 {
+            return None;
+        }
+        let (t, misfit) = fit_tensor(&used)?;
+        let (k, v) = eig_sym(&t);
+        Some(RemTensor {
+            name: self.name.clone(),
+            tensor: t,
+            k,
+            vecs: [lower(v[0]), lower(v[1]), lower(v[2])],
+            mean: (k[0] + k[1] + k[2]) / 3.0,
+            measurements: meas,
+            misfit,
+            n_positions: used.len(),
+        })
+    }
+}
+
+/// Extract core/specimen prefix from a filename stem (matching `arm_core::aniso::core_of`).
+pub fn core_of(stem: &str) -> String {
+    stem.split(|c: char| c == '_' || c == '-' || c == ' ' || c == '.')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Convert a symmetric tensor from JR6/Rema6 `[N, E, D]` coordinates to `ams_core` `[E, N, D]` coordinates (`P T P^T`).
+pub fn ned_tensor_to_end(t: &Mat3) -> Mat3 {
+    [
+        [t[1][1], t[1][0], t[1][2]],
+        [t[0][1], t[0][0], t[0][2]],
+        [t[2][1], t[2][0], t[2][2]],
+    ]
+}
+
+/// Compute `ams_core::params` values and `[K1, K2, K3]` `(dec, inc)` pairs in `[E, N, D]` for a `RemTensor`.
+/// Susceptibility-only parameters (`Kmean` at index 0, `K1..K3_unnorm*` at 28..31, `FTest`, `Phase_Angle*`)
+/// are left `NaN` because the JR-6 measures remanence only, never magnetic susceptibility.
+pub fn rem_tensor_params(t: &RemTensor, rot_end: &Mat3) -> ([f64; crate::params::N_PARAMS], [(f64, f64); 3]) {
+    let di = tensor_di(t, rot_end);
+    let mut v = [f64::NAN; crate::params::N_PARAMS];
+    if let Some(s) = crate::tensor::Shape::from_k(t.k) {
+        v[1..9].copy_from_slice(&[s.l, s.f, s.p, s.pj, s.t, s.u, s.q, s.e]);
+    }
+    let kn = t.k_norm();
+    for a in 0..3 {
+        v[9 + a] = kn[a];
+        v[12 + 2 * a] = di[a].0;
+        v[13 + 2 * a] = di[a].1;
+    }
+    v[31] = di[0].1;
+    v[32] = 90.0 - di[2].1;
+    v[33] = if di[2].0 > 180.0 { di[2].0 - 180.0 } else { di[2].0 + 180.0 };
+    (v, di)
+}
+
+/// Compute Jelinek normalized mean tensor principal axes `[K1, K2, K3]` in `[E, N, D]`,
+/// preserving `K1 >= K2 >= K3` ordering even for negative (diamagnetic) mean tensors.
+pub fn mean_principal_axes(tensors_end: &[Mat3]) -> Option<[Vec3; 3]> {
+    if tensors_end.is_empty() {
+        return None;
+    }
+    let mut sum = [[0.0f64; 3]; 3];
+    let mut count = 0usize;
+    for t in tensors_end {
+        let tr = t[0][0] + t[1][1] + t[2][2];
+        let mean = tr / 3.0;
+        let denom = mean.abs();
+        if !denom.is_finite() || denom <= 1e-30 {
+            continue;
+        }
+        for r in 0..3 {
+            for c in 0..3 {
+                sum[r][c] += t[r][c] / denom;
+            }
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / count as f64;
+    let avg = [
+        [sum[0][0] * inv, sum[0][1] * inv, sum[0][2] * inv],
+        [sum[1][0] * inv, sum[1][1] * inv, sum[1][2] * inv],
+        [sum[2][0] * inv, sum[2][1] * inv, sum[2][2] * inv],
+    ];
+    let (_, vecs) = eig_sym(&avg);
+    Some([lower(vecs[0]), lower(vecs[1]), lower(vecs[2])])
 }
 
 /// Convert a JR6/Rema6 [N, E, D] vector to `ams_core::tensor` [E, N, D] coordinates.
@@ -923,5 +1034,89 @@ mod tests {
         assert!((di_geo[0].0 - 90.0).abs() < 1e-6 || (di_geo[0].0 - 270.0).abs() < 1e-6, "rotated dec={}", di_geo[0].0);
         let m_di = meas_di(t, &r_spec);
         assert_eq!(m_di.len(), 6);
+    }
+
+    #[test]
+    fn core_of_extracts_prefix() {
+        assert_eq!(core_of("ER26PB002_AIRM_use"), "ER26PB002");
+        assert_eq!(core_of("ER26PB012-AARM"), "ER26PB012");
+        assert_eq!(core_of("SAMPLE1.ams"), "SAMPLE1");
+        assert_eq!(core_of("AB01 02"), "AB01");
+    }
+
+    #[test]
+    fn a_mode_tensor_drops_axial_positions() {
+        let k_true = [[3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        let rows: Vec<Jr6Row> = (1..=18u32)
+            .map(|pos| {
+                let h = position_dir(pos).unwrap();
+                let mut v = crate::tensor::mat_vec(&k_true, h);
+                if pos <= 6 {
+                    // Add a huge residual only on axial steps U1..U6.
+                    v[0] += 5.0;
+                }
+                Jr6Row {
+                    name: "C1".to_string(),
+                    step: format!("U{pos}"),
+                    vector: v,
+                    az: 0.0,
+                    dip: 0.0,
+                    bed: (0.0, 0.0),
+                    fold: (0.0, 0.0),
+                    params: None,
+                    prec: 0.0,
+                }
+            })
+            .collect();
+        let full = &tensors_from_rows(&rows)[0];
+        assert!(full.has_axial_positions());
+        assert!(full.has_a_mode());
+        let am = full.a_mode_tensor().expect("a_mode_tensor");
+        assert_eq!(am.n_positions, 12);
+        assert!(am.misfit < 1e-9, "A-mode should cancel axial-only residual, misfit={}", am.misfit);
+        assert!((am.k[0] - 3.0).abs() < 1e-6);
+        assert!((am.k[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rem_tensor_params_and_mean_principal_axes_match_conventions() {
+        let k_true = [[3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        let rows: Vec<Jr6Row> = (1..=6u32)
+            .map(|pos| {
+                let h = position_dir(pos).unwrap();
+                Jr6Row {
+                    name: "P1".to_string(),
+                    step: format!("U{pos}"),
+                    vector: crate::tensor::mat_vec(&k_true, h),
+                    az: 0.0,
+                    dip: 0.0,
+                    bed: (0.0, 0.0),
+                    fold: (0.0, 0.0),
+                    params: None,
+                    prec: 0.0,
+                }
+            })
+            .collect();
+        let t = &tensors_from_rows(&rows)[0];
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (vals, di) = rem_tensor_params(t, &id);
+        assert!(vals[0].is_nan(), "Kmean must be NaN for JR-6 remanence");
+        assert!(vals[28..31].iter().all(|v| v.is_nan()), "K1..K3_unnorm* must be NaN for JR-6 remanence");
+        assert!((vals[1] - 1.5).abs() < 1e-6); // L = K1/K2
+        assert!((vals[2] - 2.0).abs() < 1e-6); // F = K2/K3
+        assert!((vals[3] - 3.0).abs() < 1e-6); // P = K1/K3
+        assert!(vals[4] > 1.0 && vals[4].is_finite()); // Pj
+        assert!((vals[12] - di[0].0).abs() < 1e-9);
+        assert!(vals[18].is_nan()); // FTest undefined for remanence
+
+        // Mean principal axes preserves K1 >= K2 >= K3 even for negative eigenvalues.
+        let neg = [[-1.0, 0.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, -3.0]];
+        let v = mean_principal_axes(&[neg]).expect("mean axes");
+        assert!(dot(v[0], [1.0, 0.0, 0.0]).abs() > 0.999);
+        assert!(dot(v[1], [0.0, 1.0, 0.0]).abs() > 0.999);
+        assert!(dot(v[2], [0.0, 0.0, 1.0]).abs() > 0.999);
+        let t_end = ned_tensor_to_end(&k_true);
+        assert!((t_end[1][1] - 3.0).abs() < 1e-9);
+        assert!((t_end[0][0] - 2.0).abs() < 1e-9);
     }
 }

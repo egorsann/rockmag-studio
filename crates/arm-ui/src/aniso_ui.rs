@@ -2,13 +2,17 @@
 //! Tensors come from the JR6 lines whose steps are Rema6 direction labels (U1..U18, P1..P15, A, B, C, D modes);
 //! principal axes are compared with the AMS of the same specimens from an AGICO `.ams` file.
 
+mod display;
+use display::project_scatter;
 use crate::app::info_icon;
 use crate::plots::{self, Marker, Pal};
 use crate::prefs::Prefs;
+use ams_ui::plots as chart;
 use arm_core::aniso::{self, AmsSpecimen, RemTensor};
 use arm_core::dir::*;
 use arm_core::orient::{Coord, OrientParams, Orientation};
-use egui::{Align2, Color32, Rect, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// K1 red squares, K2 green triangles, K3 blue circles.
@@ -18,6 +22,30 @@ const OOP_RED: Color32 = Color32::from_rgb(0xe0, 0x20, 0x20);
 const K_MARK: [Marker; 3] = [Marker::Square, Marker::Triangle, Marker::Circle];
 /// ring around the axes of the selected sub-specimen on the net (user decision 2026-12-17)
 const SEL_YELLOW: Color32 = Color32::from_rgb(255, 235, 40);
+const ROW_H: f32 = 22.0;
+
+pub(super) fn theme_of(pal: &Pal) -> chart::Theme {
+    let accent = if pal.dark {
+        Color32::from_rgb(106, 160, 255)
+    } else {
+        Color32::from_rgb(59, 130, 246)
+    };
+    chart::Theme { dark: pal.dark, k_colors: K_COL, accent }
+}
+
+/// Optional type filter held on the keyboard while rubber-band selecting in Project mode:
+/// `1` = AARM, `2` = AIRM, `3` = AMS (combinations select the union).
+pub(super) fn type_key_filter(ui: &Ui) -> Option<[bool; 3]> {
+    ui.input(|i| {
+        if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+            return None;
+        }
+        let a = i.key_down(egui::Key::Num1);
+        let b = i.key_down(egui::Key::Num2);
+        let c = i.key_down(egui::Key::Num3);
+        (a || b || c).then_some([a, b, c])
+    })
+}
 
 #[derive(Clone)]
 pub struct AmsSet {
@@ -25,12 +53,53 @@ pub struct AmsSet {
     pub recs: Vec<AmsSpecimen>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+pub struct RowEntry {
+    pub idx: usize,
+    pub ti: Option<usize>,
+    pub name: String,
+}
+
+#[derive(Clone)]
+struct AnisoListDrag {
+    anchor: usize,
+    base_cubes: BTreeSet<(String, String)>,
+    base_picked: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct ProjectNetHit {
+    pos: egui::Pos2,
+    core: String,
+    name: String,
+    kind: usize,
+    axis: usize,
+    dec: f64,
+    inc: f64,
+    ti: Option<usize>,
+}
+
 pub struct Aniso {
     pub project: crate::aniso_project::Workspace,
-    show_detail_overlay: bool,
-    show_table_overlay: bool,
+    pub show_detail_overlay: bool,
+    pub show_table_overlay: bool,
+    display: display::DisplayOptions,
     plot_axes: Option<[[usize; 2]; 3]>,
+    pub list_filter: String,
+    pub list_rev: bool,
+    pub list_sel_only: bool,
+    pub specs_open: bool,
+    list_anchor: Option<usize>,
+    list_drag: Option<AnisoListDrag>,
+    pub maximized_pane: Option<usize>,
+    pub pane_rects: [Option<Rect>; 4],
+    pub pane_hover: [String; 4],
+    pane_hover_next: [String; 4],
+    pub pane_settings: [bool; 4],
+    pane_arrow_rect: [Rect; 4],
+    pub marker_size: f32,
+    pub show_caption: bool,
+    pub show_legend: bool,
     pub files: Vec<PathBuf>,
     pub tensors: Vec<RemTensor>,
     /// Unfiltered full-scheme tensors as loaded (used to toggle A-mode `U7..U18` without re-reading disk).
@@ -72,11 +141,261 @@ pub struct Aniso {
     pub msg: Option<String>,
 }
 
+impl Default for Aniso {
+    fn default() -> Self {
+        Self {
+            project: Default::default(),
+            show_detail_overlay: false,
+            show_table_overlay: false,
+            display: Default::default(),
+            plot_axes: None,
+            list_filter: String::new(),
+            list_rev: false,
+            list_sel_only: false,
+            specs_open: true,
+            list_anchor: None,
+            list_drag: None,
+            maximized_pane: None,
+            pane_rects: [None; 4],
+            pane_hover: Default::default(),
+            pane_hover_next: Default::default(),
+            pane_settings: [false; 4],
+            pane_arrow_rect: [Rect::NOTHING; 4],
+            marker_size: 4.5,
+            show_caption: true,
+            show_legend: true,
+            files: Vec::new(),
+            tensors: Vec::new(),
+            full_tensors: Vec::new(),
+            src: Vec::new(),
+            labels: Vec::new(),
+            orient: Vec::new(),
+            ams_sets: Vec::new(),
+            file_ams: Vec::new(),
+            notes: Vec::new(),
+            cur: 0,
+            geo: false,
+            all: false,
+            hide_ams: false,
+            out_phase: false,
+            a_mode: false,
+            scroll_cur: false,
+            picked: Vec::new(),
+            follow_names: Vec::new(),
+            follow_sel: 0,
+            picked_ext: None,
+            follow_meas: Vec::new(),
+            net_press: None,
+            oop_hint: None,
+            msg: None,
+        }
+    }
+}
+
 fn fname(p: &std::path::Path) -> String {
     p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 impl Aniso {
+    pub fn has_geo(&self) -> bool {
+        let project_geo = self
+            .project
+            .project
+            .as_ref()
+            .filter(|_| self.project.enabled)
+            .and_then(|p| p.cubes.get(&self.project.core))
+            .is_some_and(|cubes| {
+                cubes.values().any(|c| {
+                    c.ams.as_ref().and_then(|s| s.georot).is_some()
+                        || c.aarm_orient.or(c.airm_orient).is_some_and(|o| o.available(Coord::Geo))
+                })
+            });
+        project_geo
+            || (0..self.tensors.len()).any(|i| {
+                self.ams_of(i).and_then(|s| s.georot).is_some()
+                    || self.orient.get(i).copied().flatten().is_some_and(|o| o.available(Coord::Geo))
+            })
+    }
+
+    pub fn has_out_phase(&self) -> bool {
+        let project_out = self
+            .project
+            .project
+            .as_ref()
+            .filter(|_| self.project.enabled)
+            .is_some_and(|p| p.cubes.values().flat_map(|m| m.values()).any(|c| c.ams.as_ref().is_some_and(|s| s.has_out_phase())));
+        project_out || self.ams_sets.iter().any(|s| s.recs.iter().any(|r| r.has_out_phase()))
+    }
+
+    pub fn close_overlays(&mut self) -> bool {
+        let mut closed = false;
+        if self.project.close_modal() {
+            closed = true;
+        }
+        if self.show_detail_overlay {
+            self.show_detail_overlay = false;
+            closed = true;
+        }
+        if self.show_table_overlay {
+            self.show_table_overlay = false;
+            closed = true;
+        }
+        if self.pane_settings.iter().any(|&o| o) {
+            self.pane_settings = [false; 4];
+            closed = true;
+        }
+        if self.maximized_pane.take().is_some() {
+            closed = true;
+        }
+        closed
+    }
+
+    pub fn has_selection(&self) -> bool {
+        if self.project.enabled {
+            !self.project.selected_cubes.is_empty()
+        } else {
+            !self.picked.is_empty()
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.project.enabled {
+            self.project.clear_cube_selection();
+        }
+        self.picked.clear();
+    }
+
+    pub fn is_any_zoomed(&self, net_zoom: &plots::NetView) -> bool {
+        net_zoom.is_zoomed() || self.display.is_any_zoomed()
+    }
+
+    pub fn reset_all_zooms(&mut self, net_zoom: &mut plots::NetView) {
+        net_zoom.reset();
+        self.display.reset_all_zooms();
+    }
+
+    pub fn displayed_rows(&self) -> Vec<RowEntry> {
+        let following = self.project.enabled || !self.follow_names.is_empty();
+        let rows_n = if following { self.follow_names.len() } else { self.tensors.len() };
+        let needle = self.list_filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<RowEntry> = (0..rows_n)
+            .filter_map(|i| {
+                let name = if following { self.follow_names[i].clone() } else { self.label(i).to_string() };
+                let ti = if following { self.tensor_of_name(&self.follow_names[i]) } else { Some(i) };
+                if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) {
+                    return None;
+                }
+                if self.list_sel_only {
+                    let sel = if self.project.enabled {
+                        self.project.selected_cubes.contains(&(self.project.core.clone(), name.clone()))
+                    } else if let Some(t) = ti {
+                        self.picked.contains(&t) || (self.picked.is_empty() && if following { i == self.follow_sel } else { i == self.cur })
+                    } else {
+                        self.picked.is_empty() && following && i == self.follow_sel
+                    };
+                    if !sel {
+                        return None;
+                    }
+                }
+                Some(RowEntry { idx: i, ti, name })
+            })
+            .collect();
+        if self.list_rev {
+            rows.sort_by(|a, b| b.name.to_ascii_lowercase().cmp(&a.name.to_ascii_lowercase()));
+        }
+        rows
+    }
+
+    pub fn select_all(&mut self) {
+        if self.project.enabled {
+            self.project.select_all_visible();
+        } else {
+            let rows = self.displayed_rows();
+            let mut next = Vec::new();
+            for r in rows {
+                if let Some(ti) = r.ti {
+                    if !next.contains(&ti) {
+                        next.push(ti);
+                    }
+                }
+            }
+            next.sort_unstable();
+            self.picked = next;
+        }
+    }
+
+    pub fn invert_selection(&mut self) {
+        if self.project.enabled {
+            self.project.invert_selection();
+        } else {
+            let rows = self.displayed_rows();
+            let mut next = self.picked.clone();
+            for r in rows {
+                if let Some(ti) = r.ti {
+                    if let Some(pos) = next.iter().position(|&x| x == ti) {
+                        next.remove(pos);
+                    } else {
+                        next.push(ti);
+                    }
+                }
+            }
+            next.sort_unstable();
+            self.picked = next;
+        }
+    }
+
+    pub fn step_subspecimen(&mut self, delta: i32) {
+        let rows = self.displayed_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let cur_pos = if self.project.enabled {
+            rows.iter().position(|r| r.name == self.project.cube)
+        } else if !self.follow_names.is_empty() {
+            rows.iter().position(|r| r.idx == self.follow_sel)
+        } else {
+            rows.iter().position(|r| r.idx == self.cur)
+        };
+        let next_pos = match (cur_pos, delta > 0) {
+            (Some(p), true) => (p as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize,
+            (Some(p), false) => (p as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize,
+            (None, true) => 0,
+            (None, false) => rows.len() - 1,
+        };
+        let target = &rows[next_pos];
+        if self.project.enabled {
+            self.project.select_cube_in_core(&self.project.core.clone(), &target.name, egui::Modifiers::NONE);
+            if !self.project.selected_cubes.contains(&(self.project.core.clone(), target.name.clone())) {
+                self.project.selected_cubes.insert((self.project.core.clone(), target.name.clone()));
+            }
+        } else if !self.follow_names.is_empty() {
+            self.follow_sel = target.idx;
+            self.picked_ext = Some(target.idx);
+        }
+        if let Some(ti) = target.ti {
+            self.cur = ti;
+        }
+        self.list_anchor = Some(next_pos);
+        self.scroll_cur = true;
+    }
+
+    pub fn toggle_maximize_at(&mut self, pos: Option<egui::Pos2>) {
+        if self.maximized_pane.is_some() {
+            self.maximized_pane = None;
+            return;
+        }
+        if !self.project.enabled {
+            return;
+        }
+        if let Some(p) = pos {
+            if let Some(slot) = self.pane_rects.iter().position(|r| r.is_some_and(|rect| rect.contains(p))) {
+                self.maximized_pane = Some(slot);
+                return;
+            }
+        }
+        self.maximized_pane = Some(0);
+    }
+
     pub fn sync_project(&mut self, prefs: &Prefs) {
         if !self.project.enabled { return; }
         let core = self.project.core.clone();
@@ -395,6 +714,69 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
             a.msg = None;
         }
     }
+    egui::Panel::top("arm_aniso_toolbar")
+        .show_separator_line(true)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let tables_cfg = egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::MenuButton::new("Tables")
+                    .config(tables_cfg)
+                    .ui(ui, |ui| {
+                        let mut d_open = a.show_detail_overlay;
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut d_open, "Specimen details").changed() {
+                                a.show_detail_overlay = d_open;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("F1").weak().small());
+                            });
+                        });
+                        let mut t_open = a.show_table_overlay;
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut t_open, "Anisotropy table").changed() {
+                                a.show_table_overlay = t_open;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("F2").weak().small());
+                            });
+                        });
+                    });
+                ui.radio_value(&mut a.geo, false, "Specimen").on_hover_text("Specimen coordinates (F5)");
+                let has_geo = a.has_geo();
+                ui.add_enabled_ui(has_geo, |ui| ui.radio_value(&mut a.geo, true, "Geographic").on_hover_text("Geographic coordinates (F6)"));
+                info_icon(ui, "Geographic axes use the drill-core / Owens reorientation from the paired AMS _geo file when present, else the orientation in the JR6 lines. Both the remanence and the AMS axes are rotated together.");
+                ui.separator();
+                if !a.project.enabled { ui.checkbox(&mut a.all, "All specimens"); }
+                if a.project.enabled {
+                    for (i, label) in ["AARM", "AIRM", "AMS"].iter().enumerate() {
+                        let tip = format!("Show/hide {label} (hold {} while drag-selecting on a plot to pick only {label})", i + 1);
+                        if ui.selectable_label(a.project.show[i], *label).on_hover_text(tip).clicked() { a.project.show[i] = !a.project.show[i]; }
+                    }
+                    info_icon(
+                        ui,
+                        "Show or hide each anisotropy dataset on the stereonet and plots (AARM: anhysteretic remanence, AIRM: isothermal remanence, AMS: low-field susceptibility).\nHold 1 (AARM), 2 (AIRM), or 3 (AMS) while drag-selecting on any plot to pick only those types.",
+                    );
+                } else { ui.checkbox(&mut a.hide_ams, "Hide AMS"); }
+                ui.separator();
+                a.display.controls(ui);
+                info_icon(
+                    ui,
+                    "K1 (red squares) is the maximum axis, K2 (green triangles) intermediate, K3 (blue circles) minimum.\nClick K1/K2/K3 to toggle an axis across all datasets, or open Axes & planes to toggle individual datasets and principal planes (K2\u{2013}K3, K1\u{2013}K3, K1\u{2013}K2).",
+                );
+                ui.separator();
+                phase_buttons(a, ui, prefs);
+                ui.separator();
+                scheme_button(a, ui);
+                info_icon(
+                    ui,
+                    "Fits the remanence tensor from only the 12 antipodal face-diagonal positions (U7\u{2013}U18), dropping unpaired axial steps (+X, +Y, +Z / U1\u{2013}U6) so any constant un-demagnetized residual cancels.",
+                );
+            });
+        });
+    if !a.specs_open {
+        crate::app::collapsed_strip(ui, "an_specs_strip", "Show subspecimens list", "S\nu\nb\ns", &mut a.specs_open);
+    } else {
     egui::Panel::left("an_specs").resizable(true).default_size(200.0).min_size(160.0).show(ui, |ui| {
         // The open buttons fill this bar only while nothing is loaded; once a file is open the File menu at
         // the top carries Open ... (user decision 2026-12-17). Open AMS stays as long as one of the notes
@@ -421,12 +803,55 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         // The list follows the specimen bar: the cubes of the file it points at. With no file selected it
         // falls back to the loaded tensors (the old behaviour).
         let following = a.project.enabled || !a.follow_names.is_empty();
-        let rows_n = if following { a.follow_names.len() } else { a.tensors.len() };
-        ui.label(RichText::new(format!("Subspecimens (n={rows_n})")).strong());
-        let base: Vec<String> = (0..rows_n)
-            .map(|i| if following { a.follow_names[i].clone() } else { a.label(i).to_string() })
-            .collect();
-        let wn = base.iter().map(|s| s.chars().count()).max().unwrap_or(4);
+        let total_n = if following { a.follow_names.len() } else { a.tensors.len() };
+        let rows = a.displayed_rows();
+        let is_filtering = !a.list_filter.trim().is_empty() || a.list_sel_only;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Subspecimens (n={total_n})")).strong());
+            info_icon(
+                ui,
+                "Cubes of the active core (or open file).\nClick selects; Ctrl+click toggles; Shift+click selects a range in the displayed order; drag sweeps rows.\nUse Q / E or Up / Down to step, Ctrl+A to select all, Shift+Ins to invert, Esc to clear.",
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("«").on_hover_text("Hide subspecimens list").clicked() {
+                    a.specs_open = false;
+                }
+                if is_filtering {
+                    ui.label(RichText::new(format!("(n={}) of (n={total_n})", rows.len())).small().weak());
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let sort = if a.list_rev { "Z-A" } else { "A-Z" };
+            if ui.small_button(sort).on_hover_text("Sort subspecimens alphabetically / in reverse").clicked() {
+                a.list_rev = !a.list_rev;
+            }
+            let clear_w = if a.list_filter.is_empty() { 0.0 } else { 22.0 };
+            let w = (ui.available_width() - clear_w).max(40.0);
+            ui.add(egui::TextEdit::singleline(&mut a.list_filter).hint_text("filter").desired_width(w));
+            if !a.list_filter.is_empty() && ui.small_button("\u{d7}").on_hover_text("Clear filter").clicked() {
+                a.list_filter.clear();
+            }
+        });
+        ui.checkbox(&mut a.list_sel_only, "Selected only")
+            .on_hover_text("Show only selected subspecimens (Ctrl+click toggles, Shift+click selects a range, drag sweeps)");
+        let sel_n = if a.project.enabled { a.project.selected_cubes.len() } else { a.picked.len() };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(format!("Selected (n={sel_n})")).small().strong());
+            ui.add_enabled_ui(rows.iter().any(|r| r.ti.is_some()) || a.project.enabled, |ui| {
+                if ui.small_button("Invert").on_hover_text("Invert selection (Shift+Ins)").clicked() {
+                    a.invert_selection();
+                }
+            });
+            ui.add_enabled_ui(sel_n > 0, |ui| {
+                if ui.small_button("Clear").on_hover_text("Clear selection (Esc / Ctrl+Shift+F12)").clicked() {
+                    a.clear_selection();
+                }
+            });
+        });
+        let wn = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(4);
         // Reserve bottom space for the export button first so it never collides with the scroll list.
         egui::Panel::bottom("an_specs_export").frame(egui::Frame::NONE).show(ui, |ui| {
             ui.add_space(4.0);
@@ -434,40 +859,183 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
                 a.save_table(prefs);
             }
         });
-        let mut pick = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for i in 0..rows_n {
-                let ti = if following { a.tensor_of_name(&a.follow_names[i]) } else { Some(i) };
-                let (tail, mark, tip) = match ti {
+        let mods = ui.input(|i| i.modifiers);
+        let down = ui.input(|i| i.pointer.primary_down());
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if !down {
+            a.list_drag = None;
+        }
+        let mut started: Option<usize> = None;
+        let mut clicked: Option<usize> = None;
+        let mut hot: Option<usize> = None;
+        let scroll_cur = a.scroll_cur;
+        egui::ScrollArea::vertical().id_salt("an_specs_scroll").auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            for pos in range {
+                let row = &rows[pos];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), ROW_H), Sense::click_and_drag());
+                let (tail, mark, tip) = match row.ti {
                     Some(t) if a.ams_of(t).is_some() => (format!(" (n={})", a.tensors[t].n_positions), " AMS", "An AMS record of this specimen is open"),
                     Some(t) => (format!(" (n={})", a.tensors[t].n_positions), "", "No AMS record with this name"),
                     None => (String::new(), "", "No remanence tensor for this cube"),
                 };
-                let project_flags = a.project.project.as_ref().filter(|_| a.project.enabled).and_then(|p| p.cubes.get(&a.project.core)).and_then(|c| c.get(&base[i])).map(|c| format!("{}{}{}", if a.project.show[0] && c.aarm.is_some() { " AARM" } else { "" }, if a.project.show[1] && c.airm.is_some() { " AIRM" } else { "" }, if a.project.show[2] && c.ams.is_some() { " AMS" } else { "" }));
-                let label = if let Some(flags) = project_flags { RichText::new(format!("{}{flags}", base[i])).monospace() } else { RichText::new(format!("{:<wn$}{tail}{mark}", base[i])).monospace() };
-                let sel = if a.project.enabled { a.project.selected_cubes.contains(&(a.project.core.clone(), base[i].clone())) } else if following { i == a.follow_sel } else { i == a.cur };
-                let resp = ui.add(egui::Button::selectable(sel, label).wrap_mode(egui::TextWrapMode::Truncate).min_size(Vec2::new(ui.available_width(), 0.0))).on_hover_text(tip);
-                if sel && a.scroll_cur {
+                let project_flags = a
+                    .project
+                    .project
+                    .as_ref()
+                    .filter(|_| a.project.enabled)
+                    .and_then(|p| p.cubes.get(&a.project.core))
+                    .and_then(|c| c.get(&row.name))
+                    .map(|c| {
+                        format!(
+                            "{}{}{}",
+                            if a.project.show[0] && c.aarm.is_some() { " AARM" } else { "" },
+                            if a.project.show[1] && c.airm.is_some() { " AIRM" } else { "" },
+                            if a.project.show[2] && c.ams.is_some() { " AMS" } else { "" }
+                        )
+                    });
+                let text = if let Some(flags) = project_flags {
+                    format!("{}{flags}", row.name)
+                } else {
+                    format!("{:<wn$}{tail}{mark}", row.name)
+                };
+                let is_cur = if a.project.enabled {
+                    row.name == a.project.cube
+                } else if following {
+                    row.idx == a.follow_sel
+                } else {
+                    row.idx == a.cur
+                };
+                let sel = if a.project.enabled {
+                    a.project.selected_cubes.contains(&(a.project.core.clone(), row.name.clone()))
+                } else if !a.picked.is_empty() {
+                    row.ti.is_some_and(|t| a.picked.contains(&t))
+                } else {
+                    is_cur
+                };
+                let v = ui.visuals();
+                let bg = if sel {
+                    v.selection.bg_fill
+                } else if is_cur {
+                    v.selection.bg_fill.gamma_multiply(0.55)
+                } else if resp.hovered() {
+                    v.widgets.hovered.weak_bg_fill
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect.shrink2(Vec2::new(1.0, 0.5)), 3.0, bg);
+                }
+                if sel {
+                    let bar = Rect::from_min_max(rect.min + Vec2::new(1.0, 2.5), egui::pos2(rect.min.x + 4.0, rect.max.y - 2.5));
+                    ui.painter().rect_filled(bar, 1.0, v.selection.stroke.color);
+                }
+                let col = if sel || is_cur { v.strong_text_color() } else { v.text_color() };
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_max(egui::pos2(rect.min.x + 8.0, rect.min.y), rect.max))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                child.add(egui::Label::new(RichText::new(text).monospace().color(col)).truncate().selectable(false));
+                if is_cur && scroll_cur {
                     resp.scroll_to_me(None);
                     a.scroll_cur = false;
                 }
-                if resp.clicked() {
-                    pick = Some((i, ti));
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{tip}\nClick selects; Ctrl+click toggles; Shift+click selects a range; drag sweeps rows"));
+                if resp.drag_started() {
+                    started = Some(pos);
+                } else if resp.clicked() {
+                    clicked = Some(pos);
+                }
+                if pointer.is_some_and(|pt| rect.contains(pt)) {
+                    hot = Some(pos);
                 }
             }
         });
-        if let Some((i, ti)) = pick {
-            if a.project.enabled {
-                if let Some(name) = base.get(i) { a.project.select_cube(name, ui.input(|input| input.modifiers)); }
-            } else if following {
-                a.follow_sel = i;
-                a.picked_ext = Some(i);
+        if let Some(pos) = started {
+            let additive = mods.ctrl || mods.command;
+            let base_cubes = if additive { a.project.selected_cubes.clone() } else { Default::default() };
+            let base_picked = if additive { a.picked.clone() } else { Vec::new() };
+            a.list_drag = Some(AnisoListDrag { anchor: pos, base_cubes, base_picked });
+        }
+        if down && a.list_drag.is_some() {
+            if let (Some(d), Some(cur_pos)) = (&a.list_drag, hot) {
+                let (lo, hi) = (d.anchor.min(cur_pos), d.anchor.max(cur_pos));
+                if a.project.enabled {
+                    let mut next = d.base_cubes.clone();
+                    for r in &rows[lo..=hi] {
+                        next.insert((a.project.core.clone(), r.name.clone()));
+                    }
+                    a.project.selected_cubes = next;
+                    a.project.cube = rows[cur_pos].name.clone();
+                } else {
+                    let mut next = d.base_picked.clone();
+                    for r in &rows[lo..=hi] {
+                        if let Some(ti) = r.ti {
+                            if !next.contains(&ti) {
+                                next.push(ti);
+                            }
+                        }
+                    }
+                    next.sort_unstable();
+                    a.picked = next;
+                    if let Some(ti) = rows[cur_pos].ti {
+                        a.cur = ti;
+                    }
+                    if following {
+                        a.follow_sel = rows[cur_pos].idx;
+                    }
+                }
+                a.list_anchor = Some(d.anchor);
             }
-            if let Some(t) = ti {
-                a.cur = t;
+        } else if let Some(pos) = clicked {
+            let row = &rows[pos];
+            if a.project.enabled {
+                let order: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+                a.project.select_cube_in_order(&row.name, &order, mods);
+            } else if mods.shift {
+                let anchor = a.list_anchor.unwrap_or(pos).min(rows.len() - 1);
+                let (lo, hi) = (anchor.min(pos), anchor.max(pos));
+                if !(mods.ctrl || mods.command) {
+                    a.picked.clear();
+                }
+                for r in &rows[lo..=hi] {
+                    if let Some(ti) = r.ti {
+                        if !a.picked.contains(&ti) {
+                            a.picked.push(ti);
+                        }
+                    }
+                }
+                a.picked.sort_unstable();
+                if following {
+                    a.follow_sel = row.idx;
+                    a.picked_ext = Some(row.idx);
+                }
+            } else if mods.ctrl || mods.command {
+                if let Some(ti) = row.ti {
+                    if let Some(p) = a.picked.iter().position(|&x| x == ti) {
+                        a.picked.remove(p);
+                    } else {
+                        a.picked.push(ti);
+                        a.picked.sort_unstable();
+                    }
+                }
+                a.list_anchor = Some(pos);
+            } else {
+                a.picked.clear();
+                if following {
+                    a.follow_sel = row.idx;
+                    a.picked_ext = Some(row.idx);
+                }
+                a.list_anchor = Some(pos);
+            }
+            if let Some(ti) = row.ti {
+                a.cur = ti;
             }
         }
     });
+    }
     let ctx = ui.ctx().clone();
     if a.show_detail_overlay {
         let mut open = a.show_detail_overlay;
@@ -479,50 +1047,109 @@ pub fn page(a: &mut Aniso, ui: &mut Ui, prefs: &mut Prefs, pal: &Pal, zoom: &mut
         egui::Window::new("Anisotropy table").id(egui::Id::unique("an_table_overlay")).open(&mut open).resizable(true).default_size(Vec2::new(900.0, 300.0)).show(&ctx, |ui| table(a, ui));
         a.show_table_overlay = open;
     }
+    // Collect hover readouts for this frame while displaying the previous frame's readouts in pane headers.
+    a.pane_hover_next = Default::default();
+    a.pane_rects = [None; 4];
     let mut out = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(4.0).fill(ui.visuals().panel_fill)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.menu_button("Tables", |ui| {
-                ui.checkbox(&mut a.show_detail_overlay, "Specimen details");
-                ui.checkbox(&mut a.show_table_overlay, "Anisotropy table");
-            });
-            ui.radio_value(&mut a.geo, false, "Specimen");
-            let project_geo = a.project.project.as_ref().filter(|_| a.project.enabled).and_then(|p| p.cubes.get(&a.project.core)).is_some_and(|cubes| cubes.values().any(|c| c.ams.as_ref().and_then(|s| s.georot).is_some() || c.aarm_orient.or(c.airm_orient).is_some_and(|o| o.available(Coord::Geo))));
-            let has_geo = project_geo || (0..a.tensors.len()).any(|i| a.ams_of(i).and_then(|s| s.georot).is_some() || a.orient.get(i).copied().flatten().map_or(false, |o| o.available(Coord::Geo)));
-            ui.add_enabled_ui(has_geo, |ui| ui.radio_value(&mut a.geo, true, "Geographic"));
-            info_icon(ui, "Geographic axes use the drill-core / Owens reorientation from the paired AMS _geo file when present, else the orientation in the JR6 lines. Both the remanence and the AMS axes are rotated together.");
-            ui.separator();
-            if !a.project.enabled { ui.checkbox(&mut a.all, "All specimens"); }
-            if a.project.enabled {
-                for (i, label) in ["AARM", "AIRM", "AMS"].iter().enumerate() {
-                    if ui.selectable_label(a.project.show[i], *label).clicked() { a.project.show[i] = !a.project.show[i]; }
-                }
-            } else { ui.checkbox(&mut a.hide_ams, "Hide AMS"); }
-            ui.separator();
-            phase_buttons(a, ui, prefs);
-            ui.separator();
-            scheme_button(a, ui);
-            if !a.picked.is_empty() {
-                ui.separator();
-                ui.label(RichText::new(format!("Selected (n={})", a.picked.len())).strong());
-                if ui.small_button("clear").on_hover_text("Drop the rubber-band selection on this net").clicked() {
-                    a.picked.clear();
-                }
-            }
-        });
         let rect = ui.available_rect_before_wrap();
         if a.project.enabled && rect.width() > 440.0 && rect.height() > 280.0 {
-            let gap = 5.0;
-            let mid = rect.center();
-            let nets = Rect::from_min_max(rect.min, egui::pos2(mid.x - gap, mid.y - gap));
-            let panels = [Rect::from_min_max(egui::pos2(mid.x + gap, rect.top()), egui::pos2(rect.right(), mid.y-gap)), Rect::from_min_max(egui::pos2(rect.left(),mid.y+gap), egui::pos2(mid.x-gap,rect.bottom())), Rect::from_min_max(egui::pos2(mid.x+gap,mid.y+gap),rect.max)];
-            out = Some(nets); net(a, ui, nets, prefs, pal, zoom);
-            for (index, rect) in panels.into_iter().enumerate() {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("an_plot", index)), |ui| project_scatter(a, ui, rect, index, pal));
+            if let Some(max_slot) = a.maximized_pane {
+                a.pane_rects[max_slot] = Some(rect);
+                if max_slot == 0 {
+                    out = Some(rect);
+                    let body = display::pane_frame(a, ui, rect, 0, "Stereonet", pal, None);
+                    net(a, ui, body, prefs, pal, zoom);
+                } else {
+                    let panel = max_slot - 1;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("an_plot_max", panel)), |ui| project_scatter(a, ui, rect, panel, pal));
+                }
+            } else {
+                let gap = 5.0;
+                let mid = rect.center();
+                let nets = Rect::from_min_max(rect.min, egui::pos2(mid.x - gap * 0.5, mid.y - gap * 0.5));
+                let panels = [
+                    Rect::from_min_max(egui::pos2(mid.x + gap * 0.5, rect.top()), egui::pos2(rect.right(), mid.y - gap * 0.5)),
+                    Rect::from_min_max(egui::pos2(rect.left(), mid.y + gap * 0.5), egui::pos2(mid.x - gap * 0.5, rect.bottom())),
+                    Rect::from_min_max(egui::pos2(mid.x + gap * 0.5, mid.y + gap * 0.5), rect.max),
+                ];
+                a.pane_rects[0] = Some(nets);
+                out = Some(nets);
+                let net_body = display::pane_frame(a, ui, nets, 0, "Stereonet", pal, None);
+                net(a, ui, net_body, prefs, pal, zoom);
+                for (index, prect) in panels.into_iter().enumerate() {
+                    a.pane_rects[index + 1] = Some(prect);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(prect).id_salt(("an_plot", index)), |ui| project_scatter(a, ui, prect, index, pal));
+                }
             }
-        } else { out = Some(rect); net(a, ui, rect, prefs, pal, zoom); }
+        } else {
+            a.pane_rects[0] = Some(rect);
+            out = Some(rect);
+            let net_body = display::pane_frame(a, ui, rect, 0, "Stereonet", pal, None);
+            net(a, ui, net_body, prefs, pal, zoom);
+        }
     });
+    if a.pane_hover != a.pane_hover_next {
+        a.pane_hover = std::mem::take(&mut a.pane_hover_next);
+        ctx.request_repaint();
+    }
     out
+}
+
+/// AMS-style bottom status bar showing counts `(n=...)`, coordinate system, phase, and active file.
+pub fn status_bar(a: &Aniso, ui: &mut Ui, pal: &Pal) {
+    let (cells, _) = if a.project.enabled {
+        let cores_n = a.project.project.as_ref().map_or(0, |p| p.cubes.len());
+        let sub_n = a.project.project.as_ref().and_then(|p| p.cubes.get(&a.project.core)).map_or(0, |m| m.len());
+        let vis_n = a.project.visible_names().len();
+        let sel_n = a.project.selected_cubes.len();
+        let fname_s = a.project.project.as_ref().map(|p| fname(&p.path)).unwrap_or_else(|| "No project".into());
+        (
+            vec![
+                (format!("Cores (n={cores_n})"), Color32::from_rgb(255, 190, 245), 0.0f32),
+                (format!("Cubes (n={sub_n})"), Color32::from_rgb(130, 235, 130), 0.0),
+                (format!("Visible (n={vis_n})"), Color32::from_rgb(110, 240, 245), 0.0),
+                (format!("Sel (n={sel_n})"), Color32::from_rgb(255, 245, 90), 0.0),
+                (if a.geo { "GEO" } else { "SPEC" }.to_string(), Color32::from_rgb(180, 210, 255), 0.0),
+                (if a.out_phase { "Out-of-phase" } else { "In-phase" }.to_string(), if a.out_phase { Color32::from_rgb(255, 150, 150) } else { Color32::from_rgb(180, 245, 180) }, 0.0),
+                (format!("{}  \u{b7}  {fname_s}", a.project.core), Color32::from_rgb(140, 245, 140), 1.0),
+            ],
+            true,
+        )
+    } else {
+        let tn = a.tensors.len();
+        let ams_n = (0..tn).filter(|&i| a.ams_of(i).is_some()).count();
+        let sel_n = a.picked.len();
+        let cur_file = a.src.get(a.cur).and_then(|&fi| a.files.get(fi)).map(|p| fname(p)).unwrap_or_else(|| "NO FILE OPEN".into());
+        (
+            vec![
+                (format!("Tensors (n={tn})"), Color32::from_rgb(255, 190, 245), 0.0f32),
+                (format!("AMS (n={ams_n})"), Color32::from_rgb(130, 235, 130), 0.0),
+                (format!("Sel (n={sel_n})"), Color32::from_rgb(255, 245, 90), 0.0),
+                (if a.geo { "GEO" } else { "SPEC" }.to_string(), Color32::from_rgb(180, 210, 255), 0.0),
+                (if a.out_phase { "Out-of-phase" } else { "In-phase" }.to_string(), if a.out_phase { Color32::from_rgb(255, 150, 150) } else { Color32::from_rgb(180, 245, 180) }, 0.0),
+                (cur_file, Color32::from_rgb(140, 245, 140), 1.0),
+            ],
+            false,
+        )
+    };
+    let h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let fixed_count = cells.iter().filter(|c| c.2 == 0.0).count();
+    let fixed_w = 104.0;
+    let flex = (rect.width() - fixed_count as f32 * fixed_w).max(80.0);
+    let mut x = rect.min.x;
+    for (text, col, f) in cells {
+        let w = if f == 0.0 { fixed_w } else { flex };
+        let r = Rect::from_min_size(egui::pos2(x, rect.min.y), Vec2::new(w, h));
+        let col = if pal.dark { col.gamma_multiply(0.58) } else { col };
+        ui.painter().rect_filled(r.shrink(1.0), 4.0, col);
+        let tc = if pal.dark { Color32::WHITE } else { Color32::BLACK };
+        ui.painter()
+            .with_clip_rect(r)
+            .text(egui::pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, egui::FontId::proportional(12.0), tc);
+        x += w;
+    }
 }
 
 /// In-phase / Out-of-phase switch (key W). While the out-of-phase AMS is shown its button gets a fat red outline;
@@ -593,18 +1220,14 @@ pub(crate) fn draw_net_headless(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Pref
 }
 
 fn net(a: &mut Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &mut plots::NetView) {
-    let hits = draw_net_inner(a, ui, rect, prefs, pal, zoom, true);
-    if a.tensors.is_empty() && !a.project.enabled {
-        return;
-    }
-    let p = ui.painter_at(rect);
+    let th = theme_of(pal);
     let net_rect = rect.shrink2(Vec2::new(0.0, 14.0));
     let mods = ui.input(|i| i.modifiers);
-    let resp = ui
-        .interact(rect, ui.scope_id().with(("aniso_band", rect.min.x.to_bits() ^ rect.min.y.to_bits())), egui::Sense::drag())
-        .on_hover_text(
-            "Drag a rectangle to select the specimens whose markers sit inside it (it replaces the selection and their axes light up). With no modifier every K axis counts; Ctrl picks only K1, Alt only K2, Shift only K3 - the AMS Studio scheme. Measured directions join when nothing is held, Esc clears the selection (and with nothing selected takes a zoomed net back), Ctrl + scroll zooms about the pointer, and Alt + hover labels the nearest marker.",
-        );
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with("aniso_stereo_net"),
+        Sense::click_and_drag(),
+    );
     if resp.hovered() {
         if let Some(h) = resp.hover_pos() {
             let (zd, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
@@ -621,40 +1244,131 @@ fn net(a: &mut Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &
         zoom.clamp(net_rect);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
-    if resp.drag_started() {
-        a.net_press = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos());
-    }
-    let hover = ui.input(|i| i.pointer.hover_pos());
-    if let Some(a0) = a.net_press {
-        if resp.dragged() {
-            if let Some(b) = ui.input(|i| i.pointer.latest_pos()) {
-                plots::band_rect(&p, egui::Rect::from_two_pos(a0, b), pal.sel);
+    let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { chart::band(ui, &resp, "band") };
+    a.net_press = live.map(|r| r.min);
+    let hover = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
+    let p = ui.painter_at(rect);
+
+    if a.project.enabled {
+        let project_hits = draw_net_project(a, ui, rect, prefs, pal, zoom);
+        if let Some(l) = live {
+            chart::paint_band(ui, rect, l, &th);
+        }
+        let mask = crate::app::k_axis_mask(mods);
+        let type_keys = type_key_filter(ui);
+        let allows = |h: &ProjectNetHit| mask[h.axis] && type_keys.is_none_or(|tk| tk[h.kind]);
+        if let Some(r) = done {
+            let mut picked_keys: Vec<(String, String)> = Vec::new();
+            for h in project_hits.iter().filter(|h| allows(h) && r.contains(h.pos)) {
+                let key = (h.core.clone(), h.name.clone());
+                if !picked_keys.contains(&key) {
+                    picked_keys.push(key);
+                }
             }
-        } else if resp.drag_stopped() {
-            a.net_press = None;
-            if let Some(b) = ui.input(|i| i.pointer.latest_pos()) {
-                let r = egui::Rect::from_two_pos(a0, b);
-                if (a0 - b).length() > 4.0 {
-                    a.picked = crate::app::aniso_band_pick(&hits, r, crate::app::k_axis_mask(mods));
+            a.project.apply_band_cubes(picked_keys, false);
+        }
+        let nearest = hover.and_then(|hp| {
+            project_hits
+                .iter()
+                .filter_map(|h| {
+                    let d = h.pos.distance(hp);
+                    (d <= 10.0).then_some((d, h))
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0))
+                .map(|(_, h)| h)
+        });
+        if let Some(h) = nearest {
+            let kind_name = ["AARM", "AIRM", "AMS"][h.kind];
+            a.pane_hover_next[0] = format!("{} / {} \u{b7} {kind_name} K{}   Dec = {:5.1}   Inc = {:4.1}", h.core, h.name, h.axis + 1, h.dec, h.inc);
+            if mods.alt {
+                chart::label_box(&p, rect, h.pos, format!("{} / {}   {kind_name} K{}", h.core, h.name, h.axis + 1), &th);
+            }
+            if resp.clicked() {
+                a.project.select_cube_in_core(&h.core, &h.name, mods);
+                if let Some(ti) = h.ti {
+                    a.cur = ti;
+                }
+            }
+        }
+        return;
+    }
+
+    let hits = draw_net_inner(a, ui, rect, prefs, pal, zoom, false);
+    if a.tensors.is_empty() {
+        return;
+    }
+    if let Some(l) = live {
+        chart::paint_band(ui, rect, l, &th);
+    }
+    let mask = crate::app::k_axis_mask(mods);
+    if let Some(r) = done {
+        a.picked = crate::app::aniso_band_pick(&hits, r, mask);
+    }
+    if let Some(nearest) = crate::app::nearest_hit(&hits, hover) {
+        let label = match nearest.1 {
+            4 => format!("{}  K{} AMS ({})", a.label(nearest.2), nearest.3 + 1, if a.out_phase { "out-of-phase" } else { "in-phase" }),
+            1 if nearest.3 == usize::MAX => format!("{}  measured remanence", a.label(nearest.2)),
+            _ => format!("{}  K{} remanence", a.label(nearest.2), nearest.3 + 1),
+        };
+        a.pane_hover_next[0] = label.clone();
+        if mods.alt {
+            chart::label_box(&p, rect, nearest.0, label, &th);
+        }
+        if resp.clicked() && nearest.3 != usize::MAX {
+            let ti = nearest.2;
+            let rows = a.displayed_rows();
+            if mods.shift {
+                let target_pos = rows.iter().position(|r| r.ti == Some(ti)).unwrap_or(0);
+                let anchor_pos = a.list_anchor.unwrap_or(target_pos).min(rows.len().saturating_sub(1));
+                if !(mods.ctrl || mods.command) {
+                    a.picked.clear();
+                }
+                for r in &rows[anchor_pos.min(target_pos)..=anchor_pos.max(target_pos)] {
+                    if let Some(t) = r.ti {
+                        if !a.picked.contains(&t) {
+                            a.picked.push(t);
+                        }
+                    }
+                }
+                a.picked.sort_unstable();
+            } else if mods.ctrl || mods.command {
+                if let Some(pos) = a.picked.iter().position(|&x| x == ti) {
+                    a.picked.remove(pos);
+                } else {
+                    a.picked.push(ti);
+                    a.picked.sort_unstable();
+                }
+                a.list_anchor = rows.iter().position(|r| r.ti == Some(ti));
+            } else {
+                a.picked.clear();
+                a.cur = ti;
+                if let Some(pos) = rows.iter().position(|r| r.ti == Some(ti)) {
+                    a.list_anchor = Some(pos);
+                    if !a.follow_names.is_empty() {
+                        a.follow_sel = rows[pos].idx;
+                        a.picked_ext = Some(rows[pos].idx);
+                    }
                 }
             }
         }
     }
-    if mods.alt && a.project.enabled {
-        if let Some(pointer) = hover {
-            let project_net = plots::net_in_rect(net_rect, prefs.proj, zoom);
-            if let Some((pos, label)) = project_hover(a, &project_net, pointer) { plots::label_box(&p, rect, pos, label, pal); }
-        }
-    } else if mods.alt {
-        if let Some(nearest) = crate::app::nearest_hit(&hits, hover) {
-            let text = match nearest.1 {
-                4 => format!("{}  K{} AMS ({})", a.label(nearest.2), nearest.3 + 1, if a.out_phase { "out-of-phase" } else { "in-phase" }),
-                1 if nearest.3 == usize::MAX => format!("{}  measured remanence", a.label(nearest.2)),
-                _ => format!("{}  K{} remanence", a.label(nearest.2), nearest.3 + 1),
-            };
-            plots::label_box(&p, rect, nearest.0, text, pal);
-        }
+}
+
+fn draw_net_project(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &plots::NetView) -> Vec<ProjectNetHit> {
+    ui.painter().rect_filled(rect, 0.0, pal.bg);
+    let p = ui.painter_at(rect);
+    let net_rect = rect.shrink2(Vec2::new(0.0, 14.0));
+    let net = plots::net_in_rect(net_rect, prefs.proj, zoom);
+    net.frame(&p, pal, if a.geo { ["N", "E", "S", "W"] } else { ["+X", "+Y", "-X", "-Y"] });
+    if a.show_caption {
+        plots::text_bold(&p, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, if a.geo { "GEO" } else { "SPEC" }, 12.5, pal.fg);
+        plots::text(&p, rect.left_top() + Vec2::new(10.0, 28.0), Align2::LEFT_TOP, format!("{}, lower hemisphere", prefs.proj.label()), 11.5, pal.weak);
     }
+    let hits = draw_project_net_hits(a, &p, &net, rect, pal);
+    if zoom.is_zoomed() {
+        plots::text(&p, egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", zoom.zoom), 11.0, pal.weak);
+    }
+    hits
 }
 
 fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, zoom: &plots::NetView, border: bool) -> Vec<(egui::Pos2, u8, usize, usize)> {
@@ -667,24 +1381,29 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
     let net_rect = rect.shrink2(Vec2::new(0.0, 14.0));
     let net = plots::net_in_rect(net_rect, prefs.proj, zoom);
     net.frame(&p, pal, if a.geo { ["N", "E", "S", "W"] } else { ["+X", "+Y", "-X", "-Y"] });
-    plots::text_bold(&p, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, if a.geo { "GEO" } else { "SPEC" }, 12.5, pal.fg);
-    plots::text(&p, rect.left_top() + Vec2::new(10.0, 28.0), Align2::LEFT_TOP, format!("{}, lower hemisphere", prefs.proj.label()), 11.5, pal.weak);
+    if a.show_caption {
+        plots::text_bold(&p, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, if a.geo { "GEO" } else { "SPEC" }, 12.5, pal.fg);
+        plots::text(&p, rect.left_top() + Vec2::new(10.0, 28.0), Align2::LEFT_TOP, format!("{}, lower hemisphere", prefs.proj.label()), 11.5, pal.weak);
+    }
     if a.project.enabled {
         return draw_project_net(a, &p, &net, rect, pal);
     }
-    // legend
-    let mut y = rect.top() + 12.0;
-    for k in 0..3 {
-        let q = egui::pos2(rect.right() - 128.0, y + 6.0);
-        plots::marker(&p, q, 5.0, K_MARK[k], K_COL[k], true, pal.bg, false);
-        plots::marker(&p, q + Vec2::new(16.0, 0.0), 5.0, K_MARK[k], K_COL[k], false, pal.bg, false);
-        plots::text(&p, q + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER, format!("K{}", k + 1), 12.0, pal.fg);
-        y += 17.0;
-    }
-    plots::text(&p, egui::pos2(rect.right() - 136.0, y + 4.0), Align2::LEFT_CENTER, "filled remanence, open AMS", 10.5, pal.weak);
-    if !a.all {
-        plots::marker(&p, egui::pos2(rect.right() - 130.0, y + 22.0), 2.6, Marker::Circle, pal.weak, true, pal.bg, false);
-        plots::text(&p, egui::pos2(rect.right() - 122.0, y + 22.0), Align2::LEFT_CENTER, "measured remanences", 10.5, pal.weak);
+    if a.show_legend {
+        // legend
+        let mut y = rect.top() + 12.0;
+        for k in 0..3 {
+            if a.display.hidden.iter().all(|row| row[k]) { continue; }
+            let q = egui::pos2(rect.right() - 128.0, y + 6.0);
+            plots::marker(&p, q, 5.0, K_MARK[k], K_COL[k], true, pal.bg, false);
+            plots::marker(&p, q + Vec2::new(16.0, 0.0), 5.0, K_MARK[k], K_COL[k], false, pal.bg, false);
+            plots::text(&p, q + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER, format!("K{}", k + 1), 12.0, pal.fg);
+            y += 17.0;
+        }
+        plots::text(&p, egui::pos2(rect.right() - 136.0, y + 4.0), Align2::LEFT_CENTER, "filled remanence, open AMS", 10.5, pal.weak);
+        if !a.all {
+            plots::marker(&p, egui::pos2(rect.right() - 130.0, y + 22.0), 2.6, Marker::Circle, pal.weak, true, pal.bg, false);
+            plots::text(&p, egui::pos2(rect.right() - 122.0, y + 22.0), Align2::LEFT_CENTER, "measured remanences", 10.5, pal.weak);
+        }
     }
     let mut hits: Vec<(egui::Pos2, u8, usize, usize)> = vec![];
     if a.tensors.is_empty() {
@@ -718,23 +1437,55 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
         }
     }
     let list: Vec<usize> = if a.all { (0..a.tensors.len()).collect() } else { vec![sel_ti.unwrap_or(a.cur).min(a.tensors.len() - 1)] };
+    // Draw one Jelinek mean principal plane per anisotropy type across the displayed cubes.
+    let mut mean_tensors: [Vec<(M3, M3)>; 3] = Default::default();
+    for &i in &list {
+        let m = a.matrix(i);
+        if !a.hide_ams {
+            if let Some(s) = a.ams_of(i) {
+                if !a.out_phase || s.has_out_phase() {
+                    let tm = if a.out_phase { s.tensor_out } else { s.tensor };
+                    mean_tensors[2].push((tm, m));
+                }
+            }
+        }
+        let kind = usize::from(a.src.get(i).and_then(|&idx| a.files.get(idx)).is_some_and(|path| path.to_string_lossy().to_ascii_uppercase().contains("AIRM")));
+        mean_tensors[kind].push((a.tensors[i].tensor, m));
+    }
+    for kind in [2, 1, 0] {
+        if !a.display.planes[kind].iter().any(|&on| on) {
+            continue;
+        }
+        if let Some(mean_vecs) = mean_principal_axes(&mean_tensors[kind]) {
+            for k in 0..3 {
+                if a.display.planes[kind][k] {
+                    display::plane(&p, &net, mean_vecs[k], K_COL[k], true);
+                }
+            }
+        }
+    }
     for &i in &list {
         let m = a.matrix(i);
         let strong = !a.all || emph(i);
-        let r = 4.0 + if strong { 2.0 } else { 0.0 };
+        let r = (a.marker_size + if strong { 1.5 } else { -0.5 }).max(2.0);
         if !a.hide_ams {
             if let Some(s) = a.ams_of(i) {
                 let (_, v) = s.axes_of(a.out_phase);
                 for k in 0..3 {
-                    let (q, _) = net.pos(lower(mat_vec(&m, v[k])));
+                    let pole = lower(mat_vec(&m, v[k]));
+                    if a.display.hidden[2][k] { continue; }
+                    let (q, _) = net.pos(pole);
                     plots::marker(&p, q, r + 1.0, K_MARK[k], K_COL[k], false, pal.bg, a.picked.contains(&i));
                     hits.push((q, 4, i, k));
                 }
             }
         }
         let t = &a.tensors[i];
+        let kind = usize::from(a.src.get(i).and_then(|&idx| a.files.get(idx)).is_some_and(|path| path.to_string_lossy().to_ascii_uppercase().contains("AIRM")));
         for k in 0..3 {
-            let (q, _) = net.pos(lower(mat_vec(&m, t.vecs[k])));
+            let pole = lower(mat_vec(&m, t.vecs[k]));
+            if a.display.hidden[kind][k] { continue; }
+            let (q, _) = net.pos(pole);
             plots::marker(&p, q, r, K_MARK[k], K_COL[k], true, pal.bg, a.picked.contains(&i));
             if emph(i) {
                 // yellow ring: the selected sub-specimen is recognisable on the net
@@ -742,19 +1493,18 @@ fn draw_net_inner(a: &Aniso, ui: &mut Ui, rect: Rect, prefs: &Prefs, pal: &Pal, 
             }
             hits.push((q, 1, i, k));
         }
-        if a.all && emph(i) {
-            let (q, _) = net.pos(lower(mat_vec(&m, t.vecs[0])));
+        if let Some(k) = (0..3).find(|&k| a.all && emph(i) && !a.display.hidden[kind][k]) {
+            let (q, _) = net.pos(lower(mat_vec(&m, t.vecs[k])));
             plots::text(&p, q + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, a.label(i), 11.0, pal.fg);
         }
     }
     if zoom.is_zoomed() {
-        plots::text(&p, egui::pos2(rect.left() + 8.0, rect.bottom() - 6.0), Align2::LEFT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", zoom.zoom), 11.0, pal.weak);
+        plots::text(&p, egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", zoom.zoom), 11.0, pal.weak);
     }
     hits
 }
 
-const ARM_PARAMETERS: [&str; 20] = ["Mean tensor M (A/m)", "P", "Pj", "T", "L", "F", "Misfit (%)", "Positions (n)", "K1 remanence (A/m)", "K2 remanence (A/m)", "K3 remanence (A/m)", "K1 / mean", "K2 / mean", "K3 / mean", "K1 declination (°)", "K1 inclination (°)", "K2 declination (°)", "K2 inclination (°)", "K3 declination (°)", "K3 inclination (°)"];
-fn arm_parameter_label(index: usize) -> String { ARM_PARAMETERS[index % ARM_PARAMETERS.len()].to_string() }
+const ARM_PARAMETERS: [&str; 20] = ["Mean remanence (A/m)", "P", "Pj", "T", "L", "F", "Misfit (%)", "Positions (n)", "K1 remanence (A/m)", "K2 remanence (A/m)", "K3 remanence (A/m)", "K1 / mean", "K2 / mean", "K3 / mean", "K1 declination (°)", "K1 inclination (°)", "K2 declination (°)", "K2 inclination (°)", "K3 declination (°)", "K3 inclination (°)"];
 fn arm_parameter(cube: &crate::aniso_project::Cube, index: usize, kind: usize, geo: bool, a_mode: bool, out_phase: bool) -> Option<f64> {
     let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
     let t = raw.map(|r| if a_mode { r.a_mode_tensor().unwrap_or_else(|| r.clone()) } else { r.clone() });
@@ -779,6 +1529,7 @@ fn project_plot_points(a: &Aniso, axes: [usize; 2]) -> Vec<(String, String, f64,
     let Some(project) = &a.project.project else { return Vec::new(); };
     let mut points = Vec::new();
     for kind in [2,1,0] { if !a.project.show[kind] { continue; }
+        if !axes.iter().all(|&index| a.display.shows_parameter(kind, index)) { continue; }
         for (core,cubes) in &project.cubes { if !a.project.selected_cores.contains(core) { continue; } for (name,cube) in cubes {
             let selected = a.project.selected_cubes.contains(&(core.clone(),name.clone()));
             if let (Some(x),Some(y)) = (arm_parameter(cube,axes[0],kind,a.geo,a.a_mode,a.out_phase),arm_parameter(cube,axes[1],kind,a.geo,a.a_mode,a.out_phase)) { points.push((core.clone(),name.clone(),x,y,selected,kind)); }
@@ -786,38 +1537,7 @@ fn project_plot_points(a: &Aniso, axes: [usize; 2]) -> Vec<(String, String, f64,
     }
     points
 }
-fn project_scatter(a: &mut Aniso, ui: &mut Ui, rect: Rect, panel: usize, pal: &Pal) {
-    let mut axes = a.plot_axes.unwrap_or([[0,2], [2,3], [1,5]])[panel];
-    let colors = [Color32::from_rgb(160,55,40), Color32::from_rgb(80,155,230), Color32::from_rgb(180,110,210)];
-    ui.horizontal_wrapped(|ui| { for (axis, label) in [(0,"X"),(1,"Y")] {
-        egui::ComboBox::from_id_salt(("aniso_axis",panel,axis)).width(38.0).selected_text(label).show_ui(ui, |ui| {
-            for n in 0..ARM_PARAMETERS.len() { ui.selectable_value(&mut axes[axis], n, arm_parameter_label(n)); }
-        });
-    }
-        for (kind, label) in ["AARM", "AIRM", "AMS"].into_iter().enumerate() { if a.project.show[kind] { ui.colored_label(colors[kind], label); } }
-    });
-    a.plot_axes.get_or_insert([[0,2], [2,3], [1,5]])[panel] = axes;
-    let plot = Rect::from_min_max(egui::pos2(rect.left()+74.0, ui.cursor().top()+22.0), egui::pos2(rect.right()-16.0, rect.bottom()-45.0));
-    if plot.width() < 20.0 || plot.height() < 20.0 { return; }
-    let points = project_plot_points(a, axes);
-    let painter = ui.painter(); painter.rect_filled(plot, 0.0, pal.bg);
-    painter.rect_stroke(plot, 0.0, Stroke::new(1.0,pal.grid), egui::StrokeKind::Inside);
-    painter.text(egui::pos2(plot.center().x,rect.bottom()-3.0),Align2::CENTER_BOTTOM,arm_parameter_label(axes[0]),egui::FontId::proportional(12.0),pal.fg);
-    painter.text(egui::pos2(rect.left()+2.0,plot.top()-2.0),Align2::LEFT_BOTTOM,format!("Y: {}",arm_parameter_label(axes[1])),egui::FontId::proportional(12.0),pal.fg);
-    if points.is_empty() { painter.text(plot.center(),Align2::CENTER_CENTER,"No data for these parameters and visible types",egui::FontId::proportional(12.0),pal.weak); return; }
-    let range = |v: Vec<f64>| { let min=v.iter().copied().fold(f64::INFINITY,f64::min); let max=v.iter().copied().fold(f64::NEG_INFINITY,f64::max); let pad=if max>min { (max-min)*0.08 } else { max.abs().max(1e-12)*0.05 }; (min-pad,max+pad) };
-    let (xmin,xmax)=range(points.iter().map(|p|p.2).collect()); let (ymin,ymax)=range(points.iter().map(|p|p.3).collect());
-    let resp = ui.interact(plot,ui.scope_id().with(("scatter",panel)),egui::Sense::click());
-    let mut closest: Option<(f32,String,String,f64,f64,usize)> = None;
-    for (core,name,x,y,selected,kind) in points {
-        let q=egui::pos2(plot.left()+plot.width()*((x-xmin)/(xmax-xmin)) as f32,plot.bottom()-plot.height()*((y-ymin)/(ymax-ymin)) as f32);
-        painter.circle_filled(q,if selected { 4.5 } else { 3.0 },if selected { SEL_YELLOW } else { colors[kind] });
-        if let Some(pointer)=resp.hover_pos() { let d=pointer.distance(q); if d<12.0 && closest.as_ref().is_none_or(|c| d<=c.0) { closest=Some((d,core,name,x,y,kind)); } }
-    }
-    for (pos,text,align) in [(plot.left_bottom(),format!("{xmin:.3e}"),Align2::LEFT_TOP),(plot.right_bottom(),format!("{xmax:.3e}"),Align2::RIGHT_TOP),(plot.left_bottom(),format!("{ymin:.3e}"),Align2::RIGHT_BOTTOM),(plot.left_top(),format!("{ymax:.3e}"),Align2::RIGHT_TOP)] { painter.text(pos,align,text,egui::FontId::proportional(10.0),pal.weak); }
-    if let Some((_,core,name,x,y,kind)) = closest { let clicked=resp.clicked(); resp.on_hover_text(format!("{core} / {name} · {}\n{}: {x:.4}\n{}: {y:.4}",["AARM","AIRM","AMS"][kind],arm_parameter_label(axes[0]),arm_parameter_label(axes[1]))); if clicked { let mods=ui.input(|i|i.modifiers); a.project.core=core; a.project.select_cube(&name,mods); } }
-}
-
+#[cfg(test)]
 fn project_hover(a: &Aniso, net: &plots::Net, pointer: egui::Pos2) -> Option<(egui::Pos2, String)> {
     let project = a.project.project.as_ref()?;
     let mut best: Option<(f32, egui::Pos2, String)> = None;
@@ -833,6 +1553,7 @@ fn project_hover(a: &Aniso, net: &plots::Net, pointer: egui::Pos2) -> Option<(eg
                 let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
                 let rotation = if a.geo { let Some(m) = cube.ams.as_ref().and_then(|s| s.georot).or_else(|| orient.and_then(|o| o.matrix(Coord::Geo))) else { continue; }; m } else { I3 };
                 for (axis, vector) in axes.iter().enumerate() {
+                    if a.display.hidden[kind][axis] { continue; }
                     let (pos, _) = net.pos(lower(mat_vec(&rotation, *vector)));
                     let distance = pos.distance(pointer);
                     if distance <= 12.0 && best.as_ref().is_none_or(|x| distance <= x.0) {
@@ -846,6 +1567,52 @@ fn project_hover(a: &Aniso, net: &plots::Net, pointer: egui::Pos2) -> Option<(eg
 }
 
 fn draw_project_net(a: &Aniso, painter: &egui::Painter, net: &plots::Net, rect: Rect, pal: &Pal) -> Vec<(egui::Pos2, u8, usize, usize)> {
+    draw_project_net_hits(a, painter, net, rect, pal)
+        .into_iter()
+        .filter_map(|h| h.ti.map(|i| (h.pos, if h.kind == 2 { 4 } else { 1 }, i, h.axis)))
+        .collect()
+}
+
+/// Computes Jelinek mean principal axes (K1, K2, K3, lower hemisphere) from `(tensor, rotation)` pairs.
+/// Each tensor is normalized by the magnitude of its mean diagonal so K1 >= K2 >= K3 ordering is preserved.
+fn mean_principal_axes(tensors: &[(M3, M3)]) -> Option<[V3; 3]> {
+    let mut sum = [[0.0f64; 3]; 3];
+    let mut n = 0usize;
+    for (t, rot) in tensors {
+        if !t.iter().flatten().all(|x| x.is_finite()) {
+            continue;
+        }
+        let m = (t[0][0] + t[1][1] + t[2][2]) / 3.0;
+        let scale = if m.is_finite() && m.abs() > 1e-30 { m.abs() } else { 1.0 };
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut acc = 0.0;
+                for p in 0..3 {
+                    let rp = rot[i][p];
+                    for q in 0..3 {
+                        acc += rp * (t[p][q] / scale) * rot[j][q];
+                    }
+                }
+                sum[i][j] += acc;
+            }
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    let nf = n as f64;
+    let mut avg = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            avg[i][j] = 0.5 * (sum[i][j] + sum[j][i]) / nf;
+        }
+    }
+    let (_, v) = eigen_sym(&avg);
+    Some([lower(v[0]), lower(v[1]), lower(v[2])])
+}
+
+fn draw_project_net_hits(a: &Aniso, painter: &egui::Painter, net: &plots::Net, rect: Rect, pal: &Pal) -> Vec<ProjectNetHit> {
     let mut hits = Vec::new();
     let Some(project) = &a.project.project else { return hits; };
     let mut missing_geo = 0usize;
@@ -855,40 +1622,80 @@ fn draw_project_net(a: &Aniso, painter: &egui::Painter, net: &plots::Net, rect: 
         [Color32::from_rgb(255, 120, 120), Color32::from_rgb(115, 235, 140), Color32::from_rgb(120, 180, 255)],
     ];
     let outlines = [Color32::WHITE, Color32::BLACK, Color32::BLACK];
-    let outline_widths = [0.9, 2.0, 1.3];
-    let legend = rect.right_top() + Vec2::new(-150.0, 12.0);
-    for (row, kind) in [2, 1, 0].into_iter().enumerate() {
-        let y = legend.y + row as f32 * 17.0;
-        plots::text(painter, egui::pos2(legend.x, y), Align2::LEFT_CENTER, ["AARM", "AIRM", "AMS"][kind], 11.0, pal.fg);
-        for k in 0..3 { plots::marker_with_outline(painter, egui::pos2(legend.x + 66.0 + k as f32 * 22.0, y), 4.0, K_MARK[k], shades[kind][k], true, pal.bg, false, outlines[kind], outline_widths[kind]); }
-    }
-    plots::text(painter, egui::pos2(legend.x + 60.0, legend.y + 51.0), Align2::LEFT_CENTER, "K1   K2   K3", 10.0, pal.weak);
-    for kind in [2, 1, 0] {
-    for (core, cubes) in &project.cubes {
-    for (name, cube) in cubes {
-        let selected = a.project.selected_cubes.contains(&(core.clone(), name.clone()));
-        if !a.project.selected_cores.contains(core) { continue; }
-        let ams_rotation = cube.ams.as_ref().and_then(|s| s.georot);
+    let outline_widths = [1.0, 1.5, 1.0];
+    let mut markers = Vec::new();
+    if a.show_legend {
+        let legend = rect.right_top() + Vec2::new(-150.0, 12.0);
+        for (row, kind) in [2, 1, 0].into_iter().enumerate() {
             if !a.project.show[kind] { continue; }
-            let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
-            let tensor = raw.map(|t| if a.a_mode { t.a_mode_tensor().unwrap_or_else(|| t.clone()) } else { t.clone() });
-            let axes = if kind == 2 { cube.ams.as_ref().and_then(|s| if a.out_phase && !s.has_out_phase() { None } else { Some(s.axes_of(a.out_phase).1) }) } else { tensor.as_ref().map(|t| t.vecs) };
-            let Some(axes) = axes else { continue; };
-            let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
-            let rotation = if a.geo {
-                let Some(rotation) = ams_rotation.or_else(|| orient.and_then(|o| o.matrix(Coord::Geo))) else { missing_geo += 1; continue; };
-                rotation
-            } else { I3 };
-            let source_kind = if kind == 0 { crate::aniso_project::Kind::Aarm } else { crate::aniso_project::Kind::Airm };
-            let tensor_index = project.links.iter().find(|l| l.core == *core && l.kind == source_kind).and_then(|l| a.files.iter().position(|f| *f == l.path)).and_then(|fi| a.tensors.iter().enumerate().find(|(i,t)| a.src.get(*i) == Some(&fi) && Aniso::canon_name(&t.name).eq_ignore_ascii_case(name)).map(|(i,_)| i));
-            for k in 0..3 {
-                let (q, _) = net.pos(lower(mat_vec(&rotation, axes[k])));
-                let r = [4.0, 5.5, 7.0][kind] + if selected { 1.0 } else { 0.0 };
-                plots::marker_with_outline(painter, q, r, K_MARK[k], shades[kind][k], true, pal.bg, selected || tensor_index.is_some_and(|i| a.picked.contains(&i)), outlines[kind], outline_widths[kind]);
-                if let Some(i) = tensor_index { hits.push((q, if kind == 2 { 4 } else { 1 }, i, k)); }
+            let y = legend.y + row as f32 * 17.0;
+            plots::text(painter, egui::pos2(legend.x, y), Align2::LEFT_CENTER, ["AARM", "AIRM", "AMS"][kind], 11.0, pal.fg);
+            for k in 0..3 { if a.display.hidden[kind][k] { continue; } plots::marker_with_outline(painter, egui::pos2(legend.x + 66.0 + k as f32 * 22.0, y), 4.0, K_MARK[k], shades[kind][k], true, pal.bg, false, outlines[kind], outline_widths[kind]); }
+        }
+        plots::text(painter, egui::pos2(legend.x + 60.0, legend.y + 51.0), Align2::LEFT_CENTER, "K1   K2   K3", 10.0, pal.weak);
+    }
+    for kind in [2, 1, 0] {
+        for (core, cubes) in &project.cubes {
+            if !a.project.selected_cores.contains(core) || !a.project.show[kind] { continue; }
+            let want_planes = a.display.planes[kind].iter().any(|&on| on);
+            let mut core_tensors: Vec<(M3, M3)> = Vec::new();
+            for (name, cube) in cubes {
+                let selected = a.project.selected_cubes.contains(&(core.clone(), name.clone()));
+                let ams_rotation = cube.ams.as_ref().and_then(|s| s.georot);
+                let raw = match kind { 0 => cube.aarm.as_ref(), 1 => cube.airm.as_ref(), _ => None };
+                let tensor = raw.map(|t| if a.a_mode { t.a_mode_tensor().unwrap_or_else(|| t.clone()) } else { t.clone() });
+                let axes = if kind == 2 { cube.ams.as_ref().and_then(|s| if a.out_phase && !s.has_out_phase() { None } else { Some(s.axes_of(a.out_phase).1) }) } else { tensor.as_ref().map(|t| t.vecs) };
+                let Some(axes) = axes else { continue; };
+                let orient = match kind { 0 => cube.aarm_orient, 1 => cube.airm_orient, _ => cube.airm_orient.or(cube.aarm_orient) };
+                let rotation = if a.geo {
+                    let Some(rotation) = ams_rotation.or_else(|| orient.and_then(|o| o.matrix(Coord::Geo))) else { missing_geo += 1; continue; };
+                    rotation
+                } else { I3 };
+                if want_planes {
+                    let tm = if kind == 2 {
+                        cube.ams.as_ref().map(|s| if a.out_phase { s.tensor_out } else { s.tensor })
+                    } else {
+                        tensor.as_ref().map(|t| t.tensor)
+                    };
+                    if let Some(m3) = tm {
+                        core_tensors.push((m3, rotation));
+                    }
+                }
+                let source_kind = if kind == 0 { crate::aniso_project::Kind::Aarm } else { crate::aniso_project::Kind::Airm };
+                let tensor_index = project.links.iter().find(|l| l.core == *core && l.kind == source_kind).and_then(|l| a.files.iter().position(|f| *f == l.path)).and_then(|fi| a.tensors.iter().enumerate().find(|(i,t)| a.src.get(*i) == Some(&fi) && Aniso::canon_name(&t.name).eq_ignore_ascii_case(name)).map(|(i,_)| i));
+                for k in 0..3 {
+                    let pole = lower(mat_vec(&rotation, axes[k]));
+                    if a.display.hidden[kind][k] { continue; }
+                    let (q, _) = net.pos(pole);
+                    let (dec, inc) = to_di(pole);
+                    markers.push((selected || tensor_index.is_some_and(|i| a.picked.contains(&i)), kind, k, q));
+                    hits.push(ProjectNetHit { pos: q, core: core.clone(), name: name.clone(), kind, axis: k, dec, inc, ti: tensor_index });
+                }
+            }
+            if want_planes {
+                if let Some(mean_vecs) = mean_principal_axes(&core_tensors) {
+                    for k in 0..3 {
+                        if a.display.planes[kind][k] {
+                            display::plane(painter, net, mean_vecs[k], shades[kind][k], true);
+                        }
+                    }
+                }
             }
         }
     }
+    // Keep the axes above even a dense set of planes. Preserve K colours on selection.
+    markers.sort_by_key(|m| m.0);
+    let radii = [
+        (a.marker_size - 0.5).max(2.0),
+        (a.marker_size + 0.7).max(2.5),
+        (a.marker_size + 1.9).max(3.0),
+    ];
+    for (selected, kind, k, q) in markers {
+        let r = radii[kind] + if selected { 1.0 } else { 0.0 };
+        if selected {
+            painter.circle_stroke(q, r + 2.7, Stroke::new(1.9, if pal.dark { SEL_YELLOW } else { Color32::from_rgb(233, 142, 0) }));
+        }
+        plots::marker_with_outline(painter, q, r, K_MARK[k], shades[kind][k], true, pal.bg, false, outlines[kind], outline_widths[kind]);
     }
     if missing_geo > 0 { plots::text(painter, rect.left_top() + Vec2::new(10.0, 46.0), Align2::LEFT_TOP, format!("No geographic orientation for n={missing_geo} datasets; those markers are hidden"), 11.5, pal.weak); }
     hits
@@ -1067,6 +1874,21 @@ mod tests {
         a.project.show = [false, true, false]; let airm = run(&a); assert!(airm >= 3);
         a.project.show = [false, false, true]; let ams = run(&a); assert!(ams >= 3);
         assert_eq!(all, aarm + airm + ams);
+        for kind in 0..3 {
+            a.project.show = std::array::from_fn(|i| i == kind);
+            let count = run(&a);
+            for axis in 0..3 {
+                a.display.hidden[kind] = std::array::from_fn(|k| k != axis);
+                assert_eq!(run(&a) * 3, count);
+                for k in 0..3 {
+                    assert_eq!(!project_plot_points(&a, [11+k, 2]).is_empty(), axis == k);
+                }
+            }
+            a.display.hidden[kind] = [true;3];
+            a.display.planes[kind] = [true;3];
+            assert_eq!(run(&a), 0);
+            assert!(!project_plot_points(&a, [2,3]).is_empty());
+        }
         a.project.show = [false, false, false]; assert_eq!(run(&a), 0);
     }
 
@@ -1101,6 +1923,8 @@ mod tests {
         let (point, _) = net.pos(lower(axis));
         let (_, label) = project_hover(&a, &net, point).expect("AMS-only cube must be hoverable");
         assert!(label.contains(&name) && label.contains("AMS"));
+        a.display.hidden[2][0] = true;
+        assert!(project_hover(&a, &net, point).is_none());
     }
 
     #[test]
@@ -1155,5 +1979,448 @@ mod tests {
         a.sync_scheme();
         assert_eq!(a.tensors[0].n_positions, 15);
         assert!(a.table_text().contains("Remanence scheme: all_measured"));
+    }
+
+    fn run_frame(ctx: &egui::Context, a: &mut Aniso, prefs: &mut Prefs, zoom: &mut plots::NetView, time: f64, events: Vec<egui::Event>) -> Rect {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut net_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            net_rect = page(a, ui, prefs, &Pal::new(true), zoom).unwrap_or(Rect::NOTHING);
+        });
+        out.textures_delta.clear();
+        net_rect
+    }
+
+    fn make_project_aniso(tag: &str) -> (Aniso, Prefs, String, String) {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!("arm-aniso-ux-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        arm_core::demo::write_all(&dir).unwrap();
+        let links = vec![
+            Link { core: "CORE001".into(), kind: Kind::Aarm, path: dir.join("demo_AIRM.jr6") },
+            Link { core: "CORE001".into(), kind: Kind::Ams, path: dir.join("demo_AMS.ams") },
+        ];
+        let project = Project::load(dir.join("project.json"), links, [12, 0, 12, 90]).unwrap();
+        let cube_name = project.cubes["CORE001"].iter().find(|(_, c)| c.ams.is_some()).unwrap().0.clone();
+        let mut a = Aniso::default();
+        a.project.activate(project);
+        let prefs = Prefs::default();
+        a.sync_project(&prefs);
+        (a, prefs, "CORE001".into(), cube_name)
+    }
+
+    #[test]
+    fn project_stereonet_click_ctrl_shift_and_band_select_work_including_ams_only() {
+        let (mut a, mut prefs, core, ams_cube) = make_project_aniso("stereo");
+        // Keep the AMS-only cube isolated so no overlapping marker steals the click.
+        {
+            let cubes = a.project.project.as_mut().unwrap().cubes.get_mut(&core).unwrap();
+            cubes.retain(|n, _| *n == ams_cube);
+            let c = cubes.get_mut(&ams_cube).unwrap();
+            c.aarm = None;
+            c.airm = None;
+        }
+        let ctx = egui::Context::default();
+        let mut zoom = plots::NetView::default();
+        let mut t = 0.1;
+        // Settle layout frames so pane_rects[0] matches the painted stereonet exactly.
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![]);
+        t += 0.05;
+        let net_rect = run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![]);
+        t += 0.05;
+        let body = Rect::from_min_max(egui::pos2(net_rect.min.x + 4.0, net_rect.min.y + 30.0), egui::pos2(net_rect.max.x - 4.0, net_rect.max.y - 4.0));
+        let net_geo = plots::net_in_rect(body.shrink2(Vec2::new(0.0, 14.0)), prefs.proj, &zoom);
+        let ams_k1 = a.project.project.as_ref().unwrap().cubes[&core][&ams_cube].ams.as_ref().unwrap().axes_of(false).1[0];
+        let (k1_pos, _) = net_geo.pos(lower(ams_k1));
+
+        // Plain left-click selects the AMS-only cube.
+        a.project.selected_cubes.clear();
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(k1_pos)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: k1_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: k1_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        assert!(a.project.selected_cubes.contains(&(core.clone(), ams_cube.clone())), "plain click on AMS-only K1 must select cube");
+
+        // Ctrl+left-click toggles the same cube off.
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: k1_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::CTRL }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: k1_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::CTRL }]);
+        t += 0.05;
+        assert!(!a.project.selected_cubes.contains(&(core.clone(), ams_cube.clone())), "Ctrl+click on selected cube must toggle it off");
+
+        // Rubber-band drag across the entire net picks AMS-only cube when holding key 3 (AMS).
+        let p0 = egui::pos2(body.left() + 8.0, body.top() + 8.0);
+        let p1 = egui::pos2(body.right() - 8.0, body.bottom() - 8.0);
+        let key3 = egui::Event::Key { key: egui::Key::Num3, physical_key: Some(egui::Key::Num3), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(p0), key3]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(p1)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(a.project.selected_cubes.contains(&(core.clone(), ams_cube.clone())), "drag-select holding 3 must pick AMS cube");
+    }
+
+    #[test]
+    fn subspecimens_drag_select_sweeps_replace_and_additive() {
+        let (mut a, mut prefs, core, _) = make_project_aniso("listdrag");
+        let names = a.project.visible_names_of(&core);
+        assert!(names.len() >= 3);
+        let ctx = egui::Context::default();
+        let mut zoom = plots::NetView::default();
+        let mut t = 0.1;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![]);
+        t += 0.05;
+        // Click row 0..=2 with plain drag: start inside an_specs scroll area (x ~= 80, scan painted text rect for names[0] and names[2]).
+        let capture_row_pos = |a: &mut Aniso, prefs: &mut Prefs, zoom: &mut plots::NetView, t: f64, want: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                time: Some(t),
+                focused: true,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                page(a, ui, prefs, &Pal::new(true), zoom);
+            });
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(txt) if txt.pos.x < 220.0 && txt.galley.job.text.starts_with(want) => Some(txt.pos + Vec2::new(20.0, txt.galley.size().y * 0.5)),
+                _ => None,
+            }).expect("row text rendered")
+        };
+        let r0 = capture_row_pos(&mut a, &mut prefs, &mut zoom, t, &names[0]);
+        t += 0.05;
+        let r2 = capture_row_pos(&mut a, &mut prefs, &mut zoom, t, &names[2]);
+        t += 0.05;
+        a.project.selected_cubes.clear();
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(r0)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: r0, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(r2)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: r2, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(a.project.selected_cubes.contains(&(core.clone(), names[0].clone())));
+        assert!(a.project.selected_cubes.contains(&(core.clone(), names[1].clone())));
+        assert!(a.project.selected_cubes.contains(&(core.clone(), names[2].clone())));
+    }
+
+    #[test]
+    fn scatter_and_polar_band_select_replace_and_additive() {
+        let (mut a, mut prefs, core, _) = make_project_aniso("scatterband");
+        let names = a.project.visible_names_of(&core);
+        assert!(names.len() >= 2);
+        let ctx = egui::Context::default();
+        let mut zoom = plots::NetView::default();
+        let mut t = 0.1;
+        // Enable polar on panel 1 (slot 2) so both Cartesian (panel 0) and Polar (panel 1) are tested.
+        a.display.set_polar_for_test(1, true);
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![]);
+        t += 0.05;
+        let cart = a.pane_rects[1].expect("cartesian pane rect");
+        let polar = a.pane_rects[2].expect("polar pane rect");
+
+        // Drag across Cartesian plot (replace), starting well inside the plot area below header/controls/legend.
+        a.project.selected_cubes.clear();
+        let c0 = cart.min + Vec2::new(20.0, 90.0);
+        let c1 = cart.max - Vec2::new(10.0, 12.0);
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(c0)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: c0, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(c1)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: c1, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        assert!(!a.project.selected_cubes.is_empty(), "Cartesian rubber-band drag must select cubes (cart={cart:?}, c0={c0:?}, c1={c1:?})");
+
+        // Drag across Polar plot (replace).
+        a.project.selected_cubes.clear();
+        let p0 = polar.min + Vec2::new(20.0, 90.0);
+        let p1 = polar.max - Vec2::new(10.0, 12.0);
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(p0)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerMoved(p1)]);
+        t += 0.05;
+        run_frame(&ctx, &mut a, &mut prefs, &mut zoom, t, vec![egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(!a.project.selected_cubes.is_empty(), "Polar rubber-band drag must select cubes (polar={polar:?}, p0={p0:?}, p1={p1:?})");
+    }
+
+    #[test]
+    fn axes_and_planes_menu_stays_open_across_ticks_until_escape_or_outside_click() {
+        let (mut a, mut prefs, _, _) = make_project_aniso("axesmenu");
+        let ctx = egui::Context::default();
+        let mut zoom = plots::NetView::default();
+        let mut t = 0.1;
+
+        let find_text = |a: &mut Aniso, prefs: &mut Prefs, zoom: &mut plots::NetView, t: f64, needle: &str, events: Vec<egui::Event>| -> Option<egui::Pos2> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                time: Some(t),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                page(a, ui, prefs, &Pal::new(true), zoom);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(txt) if txt.galley.job.text == needle => Some(txt.pos + txt.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+
+        // Open "Axes & planes" menu.
+        let btn = find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![]).expect("Axes & planes button");
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerMoved(btn)]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        assert!(egui::Popup::is_any_open(&ctx), "Axes & planes popup must open");
+
+        // Locate the first checkbox in the popup grid (right of "AARM" label) and click it.
+        let aarm_pos = find_text(&mut a, &mut prefs, &mut zoom, t, "AARM", vec![]).expect("AARM row in popup");
+        let _ = aarm_pos;
+        // Click "Reset axes and planes" button or first checkbox inside popup via known popup rect:
+        // find the "K2–K3" column header and "AARM" row inside the open popup area (below the toolbar).
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+            time: Some(t),
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            page(&mut a, ui, &mut prefs, &Pal::new(true), &mut zoom);
+        });
+        out.textures_delta.clear();
+        let type_pos = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(txt) if txt.galley.job.text == "Type" => Some(txt.pos),
+            _ => None,
+        }).next().expect("Type header inside popup");
+        let k1_x = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(txt) if txt.galley.job.text == "K1" && txt.pos.x > type_pos.x && (txt.pos.y - type_pos.y).abs() < 6.0 => Some(txt.pos.x + txt.galley.size().x * 0.5),
+            _ => None,
+        }).next().expect("K1 header inside popup");
+        let row_y = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(txt) if txt.galley.job.text == "AARM" && (txt.pos.x - type_pos.x).abs() < 6.0 && txt.pos.y > type_pos.y + 4.0 => Some(txt.pos.y + txt.galley.size().y * 0.5),
+            _ => None,
+        }).next().expect("AARM label inside popup");
+        let chk_pos = egui::pos2(k1_x, row_y);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerMoved(chk_pos)]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: chk_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: chk_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        assert!(a.display.hidden[0][0], "clicking AARM K1 checkbox must toggle it off (chk_pos={chk_pos:?}, hidden={:?})", a.display.hidden);
+        assert!(egui::Popup::is_any_open(&ctx), "Axes & planes popup must stay open after toggling a checkbox");
+
+        // Pressing Esc closes the popup.
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::Key { key: egui::Key::Escape, physical_key: Some(egui::Key::Escape), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx), "Esc must close Axes & planes popup");
+
+        // Reopen and verify clicking outside also closes it.
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerMoved(btn)]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        assert!(egui::Popup::is_any_open(&ctx), "Axes & planes popup must reopen");
+        let outside = egui::pos2(1300.0, 800.0);
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerMoved(outside)]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        t += 0.05;
+        find_text(&mut a, &mut prefs, &mut zoom, t, "Axes & planes", vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx), "clicking outside must close Axes & planes popup");
+    }
+
+    #[test]
+    fn aniso_escape_order_and_shortcuts_in_app() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let mut app = crate::app::App::new_embedded(&ctx, vec![]);
+        let (mut a, _, _, _) = make_project_aniso("esc");
+        a.show_detail_overlay = true;
+        a.maximized_pane = Some(1);
+        a.display.zoom_for_test(0);
+        app.aniso = a;
+        app.mode = crate::app::Mode::Aniso;
+        app.aniso_zoom.zoom = 2.0;
+
+        let step = |app: &mut crate::app::App, t: f64, key: egui::Key, mods: egui::Modifiers| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                time: Some(t),
+                focused: true,
+                events: vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: mods }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.apply_tab_style(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| app.ui_tab(ui));
+            });
+            out.textures_delta.clear();
+        };
+
+        // 1st Esc closes overlays & maximized pane, keeping selection and zooms.
+        step(&mut app, 0.1, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.aniso.show_detail_overlay);
+        assert!(app.aniso.maximized_pane.is_none());
+        assert!(app.aniso.has_selection());
+        assert!(app.aniso.is_any_zoomed(&app.aniso_zoom));
+
+        // 2nd Esc clears selection, keeping zooms.
+        step(&mut app, 0.2, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.aniso.has_selection());
+        assert!(app.aniso.is_any_zoomed(&app.aniso_zoom));
+
+        // 3rd Esc resets both stereonet and scatter zooms.
+        step(&mut app, 0.3, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.aniso.is_any_zoomed(&app.aniso_zoom));
+
+        // Ctrl+A selects all, Shift+Insert inverts, Ctrl+Shift+F12 clears.
+        step(&mut app, 0.4, egui::Key::A, egui::Modifiers::CTRL);
+        assert!(!app.aniso.project.selected_cubes.is_empty());
+        step(&mut app, 0.5, egui::Key::Insert, egui::Modifiers::SHIFT);
+        assert!(app.aniso.project.selected_cubes.is_empty());
+        step(&mut app, 0.6, egui::Key::A, egui::Modifiers::CTRL);
+        step(&mut app, 0.7, egui::Key::F12, egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
+        assert!(app.aniso.project.selected_cubes.is_empty());
+
+        // F1/F2 toggle overlays; Ctrl+B toggles sidebar; Ctrl+Shift+Space maximizes pane.
+        step(&mut app, 0.8, egui::Key::F1, egui::Modifiers::NONE);
+        assert!(app.aniso.show_detail_overlay);
+        step(&mut app, 0.9, egui::Key::F2, egui::Modifiers::NONE);
+        assert!(app.aniso.show_table_overlay);
+        let before_open = app.prefs.browser_open;
+        step(&mut app, 1.0, egui::Key::B, egui::Modifiers::CTRL);
+        assert_eq!(app.prefs.browser_open, !before_open);
+        step(&mut app, 1.1, egui::Key::Space, egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
+        assert!(app.aniso.maximized_pane.is_some());
+    }
+
+    #[test]
+    fn mean_principal_axes_recovers_orthogonal_mean_and_preserves_sign() {
+        let diag = [[3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        let v = mean_principal_axes(&[(diag, I3), (diag, I3)]).expect("mean axes");
+        assert!(dot(v[0], [1.0, 0.0, 0.0]).abs() > 0.999);
+        assert!(dot(v[1], [0.0, 1.0, 0.0]).abs() > 0.999);
+        assert!(dot(v[2], [0.0, 0.0, 1.0]).abs() > 0.999);
+        assert!(dot(v[0], v[1]).abs() < 1e-9 && dot(v[1], v[2]).abs() < 1e-9 && dot(v[0], v[2]).abs() < 1e-9);
+
+        // Negative (diamagnetic) mean tensor preserves K1 >= K2 >= K3 ordering.
+        let neg = [[-1.0, 0.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, -3.0]];
+        let vn = mean_principal_axes(&[(neg, I3)]).expect("negative mean axes");
+        assert!(dot(vn[0], [1.0, 0.0, 0.0]).abs() > 0.999, "K1 must remain largest eigenvalue (-1)");
+        assert!(dot(vn[2], [0.0, 0.0, 1.0]).abs() > 0.999, "K3 must remain smallest eigenvalue (-3)");
+    }
+
+    #[test]
+    fn project_net_draws_one_mean_plane_per_specimen_not_per_cube() {
+        use crate::aniso_project::{Kind, Link, Project};
+        let dir = std::env::temp_dir().join(format!(
+            "arm-mean-planes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        arm_core::demo::write_all(&dir).unwrap();
+        let f1 = dir.join("c1.jr6");
+        let f2 = dir.join("c2.jr6");
+        std::fs::copy(dir.join("demo_AIRM.jr6"), &f1).unwrap();
+        std::fs::copy(dir.join("demo_AIRM.jr6"), &f2).unwrap();
+        let links = vec![
+            Link { core: "CORE1".into(), kind: Kind::Aarm, path: f1 },
+            Link { core: "CORE2".into(), kind: Kind::Aarm, path: f2 },
+        ];
+        let project = Project::load(dir.join("project.json"), links, [12, 0, 12, 90]).unwrap();
+        assert!(project.cubes["CORE1"].len() >= 2, "demo AIRM should have multiple cubes per core");
+        let mut a = Aniso::default();
+        a.project.activate(project);
+        a.geo = false;
+        a.project.show = [true, false, false];
+        a.display.hidden[0] = [true; 3];
+        a.display.planes[0][2] = true; // K1-K2 plane
+
+        let count_planes = |aniso: &Aniso| -> usize {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(600.0));
+            let net = plots::net_in_rect(rect, Prefs::default().proj, &plots::NetView::default());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let _ = draw_project_net_hits(aniso, ui.painter(), &net, rect, &Pal::new(true));
+            });
+            out.textures_delta.clear();
+            let mut n = 0usize;
+            for cs in &out.shapes {
+                if let egui::Shape::Path(p) = &cs.shape {
+                    if p.points.len() >= 100 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        a.project.selected_cores = ["CORE1".to_string()].into_iter().collect();
+        assert_eq!(count_planes(&a), 1, "1 selected core must draw exactly 1 mean K1-K2 plane");
+
+        a.project.selected_cores = ["CORE1".to_string(), "CORE2".to_string()].into_iter().collect();
+        assert_eq!(count_planes(&a), 2, "2 selected cores must draw exactly 2 mean K1-K2 planes");
+    }
+
+    #[test]
+    fn aniso_toolbar_and_collapsible_subspecimens_strip() {
+        let mut a = Aniso::default();
+        let mut prefs = Prefs::default();
+        let mut zoom = plots::NetView::default();
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        for dark in [true, false] {
+            crate::app::apply_style(&ctx, dark);
+            let pal = Pal::new(dark);
+            a.specs_open = true;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let _ = page(&mut a, ui, &mut prefs, &pal, &mut zoom);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<String> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            assert!(texts.iter().any(|t| t == "Tables"), "toolbar must render Tables");
+            assert!(texts.iter().any(|t| t.starts_with("Subspecimens (n=")), "sidebar header must render");
+
+            a.specs_open = false;
+            let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let _ = page(&mut a, ui, &mut prefs, &pal, &mut zoom);
+            });
+            out2.textures_delta.clear();
+            let texts2: Vec<String> = out2.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            assert!(texts2.iter().any(|t| t.contains('»')), "collapsed strip must render expand button");
+            assert!(!texts2.iter().any(|t| t.starts_with("Subspecimens (n=")), "collapsed strip must hide full sidebar");
+        }
     }
 }

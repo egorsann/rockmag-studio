@@ -19,13 +19,28 @@ use std::sync::Arc;
 const TEX_PX: u32 = 256;
 const DEFAULT_NEEDLE: &str = "cube_crops";
 
-/// The 4 direction layers from the AMS dashboard code (`cm_dir_*`), appended after the hyperspectral layers.
-/// `(key, menu label, is_k3, is_geographic)`
-pub(super) const DIR_LAYERS: [(&str, &str, bool, bool); 4] = [
-    ("cm_dir_spec_bev", "Bird's-eye K1 (photo view)", false, false),
-    ("cm_dir_spec_bev_k3", "Bird's-eye K3 (photo view)", true, false),
-    ("cm_dir_geo", "Geographic K1", false, true),
-    ("cm_dir_geo_k3", "Geographic K3", true, true),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirSource {
+    Ams,
+    Aarm,
+    Airm,
+}
+
+/// Direction layers for the Core viewer (`cm_dir_*`), appended after the hyperspectral layers.
+/// `(key, menu label, is_k3, is_geographic, source)`
+pub(super) const DIR_LAYERS: [(&str, &str, bool, bool, DirSource); 12] = [
+    ("cm_dir_spec_bev", "Bird's-eye K1 (photo view)", false, false, DirSource::Ams),
+    ("cm_dir_spec_bev_k3", "Bird's-eye K3 (photo view)", true, false, DirSource::Ams),
+    ("cm_dir_geo", "Geographic K1", false, true, DirSource::Ams),
+    ("cm_dir_geo_k3", "Geographic K3", true, true, DirSource::Ams),
+    ("cm_dir_aarm_spec_bev", "AARM — Bird's-eye K1 (photo view)", false, false, DirSource::Aarm),
+    ("cm_dir_aarm_spec_bev_k3", "AARM — Bird's-eye K3 (photo view)", true, false, DirSource::Aarm),
+    ("cm_dir_aarm_geo", "AARM — Geographic K1", false, true, DirSource::Aarm),
+    ("cm_dir_aarm_geo_k3", "AARM — Geographic K3", true, true, DirSource::Aarm),
+    ("cm_dir_airm_spec_bev", "AIRM — Bird's-eye K1 (photo view)", false, false, DirSource::Airm),
+    ("cm_dir_airm_spec_bev_k3", "AIRM — Bird's-eye K3 (photo view)", true, false, DirSource::Airm),
+    ("cm_dir_airm_geo", "AIRM — Geographic K1", false, true, DirSource::Airm),
+    ("cm_dir_airm_geo_k3", "AIRM — Geographic K3", true, true, DirSource::Airm),
 ];
 
 /// A folder with cube photos found below the folder the user pointed at.
@@ -123,7 +138,7 @@ pub(super) struct CoreViewState {
     hy_faces: HashMap<(String, usize), Arc<HashMap<(u32, char), crate::hyper::Faces>>>,
     /// One value per cube for a hyperspectral parameter (specimen, key), for the colour-coding of the plots; kept until
     /// the parameters are read again. A cell, because the plot panes only borrow the program.
-    hy_cube: std::cell::RefCell<HashMap<(String, String), Arc<HashMap<(u32, char), f64>>>>,
+    hy_cube: std::sync::Mutex<HashMap<(String, String), Arc<HashMap<(u32, char), f64>>>>,
 }
 
 impl Default for CoreViewState {
@@ -437,7 +452,7 @@ impl App {
         let row = h.rows.iter().position(|r| r.key == cfg.hy_key)?;
         let d = self.doc.as_ref().filter(|d| !d.synthetic)?;
         let specimen = spec_id(&d.path);
-        let cubes = self.cv.hy_cube.borrow_mut().entry((specimen.clone(), cfg.hy_key.clone())).or_insert_with(|| Arc::new(h.cube_values(&specimen, row))).clone();
+        let cubes = self.cv.hy_cube.lock().unwrap().entry((specimen.clone(), cfg.hy_key.clone())).or_insert_with(|| Arc::new(h.cube_values(&specimen, row))).clone();
         let mut out = HashMap::new();
         for (i, s) in d.specs.iter().enumerate() {
             let letter = s.name.trim().chars().next().unwrap_or('A').to_ascii_uppercase();
@@ -804,7 +819,7 @@ impl App {
                             let n = h.rows.len();
                             self.cv.hy = Some(Arc::new(h));
                             self.cv.hy_faces.clear();
-                            self.cv.hy_cube.borrow_mut().clear();
+                            self.cv.hy_cube.lock().unwrap().clear();
                             if let Some(k) = self.cv.hy.as_ref().and_then(|h| h.rows.iter().position(|r| r.key == self.cv.mode_key)) {
                                 self.cv.mode = k + 1;
                             } else if let Some(k) = DIR_LAYERS.iter().position(|d| d.0 == self.cv.mode_key) {
@@ -1236,13 +1251,49 @@ impl App {
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new("Direction layers (AMS)").weak().small());
-                        for (k, (key, label, _, _)) in DIR_LAYERS.iter().enumerate() {
-                            let m_idx = 1 + n_hy + k;
-                            if ui.radio(self.cv.mode == m_idx, *label).on_hover_text(*key).clicked() {
-                                pick = Some(m_idx);
-                                ui.close();
-                            }
+                        ui.label(RichText::new("Direction layers").weak().small());
+                        let ds_cols = if dark {
+                            [
+                                Color32::from_rgb(199, 153, 255), // AMS violet
+                                Color32::from_rgb(255, 148, 97),  // AARM coral
+                                Color32::from_rgb(85, 199, 245),  // AIRM sky
+                            ]
+                        } else {
+                            [
+                                Color32::from_rgb(124, 58, 237),
+                                Color32::from_rgb(217, 70, 32),
+                                Color32::from_rgb(2, 132, 199),
+                            ]
+                        };
+                        for (row, rlabel) in [
+                            (0usize, "Bird's-eye K1"),
+                            (1, "Bird's-eye K3"),
+                            (2, "Geographic K1"),
+                            (3, "Geographic K3"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(rlabel).small()));
+                                for (src_i, short) in [(0usize, "AMS"), (1, "AARM"), (2, "AIRM")] {
+                                    let k = src_i * 4 + row;
+                                    let (key, full_label, _, _, _) = DIR_LAYERS[k];
+                                    let m_idx = 1 + n_hy + k;
+                                    let on = self.cv.mode == m_idx;
+                                    let txt = if on {
+                                        RichText::new(short).small().strong().color(ds_cols[src_i])
+                                    } else {
+                                        RichText::new(short).small()
+                                    };
+                                    if ui
+                                        .add(egui::Button::selectable(on, txt))
+                                        .on_hover_text(format!("{full_label} ({key})"))
+                                        .clicked()
+                                    {
+                                        pick = Some(m_idx);
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                         ui.separator();
                         ui.label(RichText::new("Ctrl+Shift+E next, Ctrl+Shift+Q previous").weak().small());
@@ -1348,9 +1399,9 @@ impl App {
             let d_scale = self.cv.hy.as_ref().map_or(0.65, |h| h.look.d_scale);
             param_draw = Some(self.cv_build_param_draw(d, p, d_scale));
         } else if let Some(dk) = dir_idx {
-            let (_, label, is_k3, is_geo) = DIR_LAYERS[dk];
+            let (_, label, is_k3, is_geo, src) = DIR_LAYERS[dk];
             let d_scale = self.cv.hy.as_ref().map_or(0.65, |h| h.look.d_scale);
-            dir_draw = Some(self.cv_build_dir_draw(d, label, is_k3, is_geo, d_scale));
+            dir_draw = Some(self.cv_build_dir_draw(d, label, is_k3, is_geo, src, d_scale));
         } else if self.cv.mode > 0 {
             if let Some(h) = self.cv.hy.clone() {
                 let row = self.cv.mode - 1;
@@ -1383,18 +1434,176 @@ impl App {
         out
     }
 
-    fn cv_build_dir_draw(&self, d: &crate::doc::Doc, label: &str, is_k3: bool, is_geo: bool, d_scale: f32) -> core_view::DirDraw {
+    fn cv_build_dir_draw(&self, d: &crate::doc::Doc, label: &str, is_k3: bool, is_geo: bool, src: DirSource, d_scale: f32) -> core_view::DirDraw {
         use ams_core::alteration::{self, F_CRITICAL, SUB_F_CRITICAL};
         use ams_core::coords::CoordSys;
         use ams_core::core::slice_of;
 
         let cs = if is_geo { CoordSys::Geographic } else { CoordSys::Specimen };
+        let ref_idx = if is_k3 { 2 } else { 0 };
+        let alt = self.alt.as_ref().and_then(|(_, a)| a.as_ref());
+
+        let mut geo_planes: Vec<Vec<(f32, f32)>> = vec![];
+        if is_geo {
+            for q in &self.st_planes {
+                if !q.on || !q.applies_to(Some(&self.cv.specimen)) {
+                    continue;
+                }
+                let (dd, dp) = (q.dip_dir.to_radians(), q.dip.to_radians());
+                let strike = [(dd - std::f64::consts::FRAC_PI_2).sin(), (dd - std::f64::consts::FRAC_PI_2).cos(), 0.0];
+                let down_dip = [dp.cos() * dd.sin(), dp.cos() * dd.cos(), dp.sin()];
+                let pts: Vec<(f32, f32)> = (0..36)
+                    .map(|k| {
+                        let t = std::f64::consts::PI * k as f64 / 35.0;
+                        let (ct, st) = (t.cos(), t.sin());
+                        let vx = ct * strike[0] + st * down_dip[0];
+                        let vy = ct * strike[1] + st * down_dip[1];
+                        let vz = ct * strike[2] + st * down_dip[2];
+                        let dec = vx.atan2(vy).to_degrees().rem_euclid(360.0);
+                        let inc = vz.clamp(0.0, 1.0).asin().to_degrees();
+                        let (px, py) = ams_core::density::project(dec, inc);
+                        (px as f32, py as f32)
+                    })
+                    .collect();
+                geo_planes.push(pts);
+            }
+        }
+
+        if src != DirSource::Ams {
+            // Map `(slice, letter)` -> `doc.specs[i]` so geographic rotations reuse the paired AMS `.ams`/`.ged`.
+            let mut spec_by_key: HashMap<(u32, char), &ams_core::ams::Specimen> = HashMap::new();
+            for sp in &d.specs {
+                if let Some(sl) = slice_of(&sp.name) {
+                    let letter = sp.name.trim().chars().next().unwrap_or('A').to_ascii_uppercase();
+                    spec_by_key.entry((sl, letter)).or_insert(sp);
+                }
+            }
+            let mut entries: Vec<((u32, char), String, [(f64, f64); 3])> = Vec::new();
+            let proj_cubes = self.aniso_project.project.as_ref().and_then(|p| {
+                let want = self.cv.specimen.trim().to_ascii_uppercase();
+                p.cubes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&want))
+                    .map(|(_, m)| m)
+                    .or_else(|| p.cubes.get(&self.aniso_project.core))
+            });
+            if let Some(cubes) = proj_cubes {
+                let shared_core_geo = d
+                    .specs
+                    .iter()
+                    .find_map(|sp| match sp.georot {
+                        Some(g @ ams_core::georot::GeoRot::Core(_)) => Some(g),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        cubes.values().find_map(|c| match c.ams.as_ref().and_then(|sp| sp.georot) {
+                            Some(g @ ams_core::georot::GeoRot::Core(_)) => Some(g),
+                            _ => None,
+                        })
+                    });
+                for (cname, cube) in cubes {
+                    let Some(sl) = slice_of(cname) else { continue };
+                    let letter = cname.trim().chars().next().unwrap_or('A').to_ascii_uppercase();
+                    let (t_opt, jo_opt) = match src {
+                        DirSource::Aarm => (&cube.aarm, &cube.aarm_orient),
+                        DirSource::Airm => (&cube.airm, &cube.airm_orient),
+                        DirSource::Ams => unreachable!(),
+                    };
+                    let Some(t_raw) = t_opt else { continue };
+                    let t = self.aniso_project.effective_rem(t_raw);
+                    let ams_sp = spec_by_key.get(&(sl, letter)).copied().or(cube.ams.as_ref());
+                    let rot = if is_geo {
+                        if let Some(sp) = ams_sp {
+                            match (&sp.georot, &sp.orient) {
+                                (Some(g), _) => g.matrix(),
+                                (None, Some(ro)) => ams_core::orient::geo_rotation(ro),
+                                (None, None) => jo_opt
+                                    .as_ref()
+                                    .filter(|jo| jo.az.abs() > 1e-9 || jo.dip.abs() > 1e-9 || jo.bed.0.abs() > 1e-9 || jo.bed.1.abs() > 1e-9)
+                                    .map(|jo| ams_core::airm::jr6_rotation(jo, cs, &self.orient))
+                                    .or_else(|| shared_core_geo.map(|g| g.matrix()))
+                                    .unwrap_or_else(|| self.orient.rotation(cs)),
+                            }
+                        } else {
+                            jo_opt
+                                .as_ref()
+                                .filter(|jo| jo.az.abs() > 1e-9 || jo.dip.abs() > 1e-9 || jo.bed.0.abs() > 1e-9 || jo.bed.1.abs() > 1e-9)
+                                .map(|jo| ams_core::airm::jr6_rotation(jo, cs, &self.orient))
+                                .or_else(|| shared_core_geo.map(|g| g.matrix()))
+                                .unwrap_or_else(|| self.orient.rotation(cs))
+                        }
+                    } else {
+                        self.orient.rotation(CoordSys::Specimen)
+                    };
+                    let mut di = ams_core::airm::tensor_di(&t, &rot);
+                    if !is_geo {
+                        di = [
+                            core_view::specimen_bev(di[0].0, di[0].1),
+                            core_view::specimen_bev(di[1].0, di[1].1),
+                            core_view::specimen_bev(di[2].0, di[2].1),
+                        ];
+                    }
+                    entries.push(((sl, letter), cname.clone(), di));
+                }
+            } else if src == DirSource::Airm {
+                // Fallback for non-project single-file mode: use companion AIRM loaded by `ARM view`.
+                for (ai, t) in self.arm.loaded.tensors.iter().enumerate() {
+                    let Some(sl) = slice_of(&t.name) else { continue };
+                    let letter = t.name.trim().chars().next().unwrap_or('A').to_ascii_uppercase();
+                    let rot = self.arm.spec_rot_end(ai, Some(d), cs, &self.orient);
+                    let mut di = ams_core::airm::tensor_di(t, &rot);
+                    if !is_geo {
+                        di = [
+                            core_view::specimen_bev(di[0].0, di[0].1),
+                            core_view::specimen_bev(di[1].0, di[1].1),
+                            core_view::specimen_bev(di[2].0, di[2].1),
+                        ];
+                    }
+                    entries.push(((sl, letter), t.name.clone(), di));
+                }
+            }
+            let ref_dirs: Vec<(f64, f64)> = entries.iter().map(|(_, _, di)| di[ref_idx]).collect();
+            let ref_res: Vec<bool> = vec![true; entries.len()];
+            let background: Vec<Option<bool>> = entries
+                .iter()
+                .map(|(_, nm, _)| alt.map_or(Some(false), |a| a.altered(nm).map(|x| !x)))
+                .collect();
+            let (devs, ref_kind) = alteration::deviations(&ref_dirs, &ref_res, &background);
+            let use_bg = matches!(ref_kind, alteration::RefKind::Background(_));
+            let mean_pts: Vec<(f64, f64)> = (0..entries.len())
+                .filter(|&i| !use_bg || background[i] == Some(true))
+                .map(|i| ref_dirs[i])
+                .collect();
+            let mean_dec_inc = alteration::axial_mean(&mean_pts).map(|m| {
+                let dec = m[0].atan2(m[1]).to_degrees().rem_euclid(360.0);
+                let inc = m[2].abs().clamp(0.0, 1.0).asin().to_degrees();
+                (dec, inc)
+            });
+            let mut cubes = HashMap::new();
+            for (i, (key, _, di)) in entries.into_iter().enumerate() {
+                cubes.insert(
+                    key,
+                    core_view::DirCube {
+                        dev: devs[i],
+                        dec_inc: di,
+                        resolved: [true; 3],
+                        planes: geo_planes.clone(),
+                    },
+                );
+            }
+            return core_view::DirDraw {
+                label: label.to_string(),
+                is_k3,
+                d_scale,
+                mean_dec_inc,
+                cubes,
+            };
+        }
+
         let derived = d.derive(self.out_phase, cs, &self.orient);
         let n = d.specs.len().min(derived.len());
-        let alt = self.alt.as_ref().and_then(|(_, a)| a.as_ref());
         let background: Vec<Option<bool>> = (0..n).map(|i| alt.map_or(Some(false), |a| a.altered(&d.specs[i].name).map(|x| !x))).collect();
 
-        let ref_idx = if is_k3 { 2 } else { 0 };
         let ref_sub = if is_k3 { 2 } else { 1 };
         let mut all_dirs: Vec<[(f64, f64); 3]> = Vec::with_capacity(n);
         let mut all_res: Vec<[bool; 3]> = Vec::with_capacity(n);
@@ -1432,32 +1641,6 @@ impl App {
             let inc = m[2].abs().clamp(0.0, 1.0).asin().to_degrees();
             (dec, inc)
         });
-
-        let mut geo_planes: Vec<Vec<(f32, f32)>> = vec![];
-        if is_geo {
-            for q in &self.st_planes {
-                if !q.on || !q.applies_to(Some(&self.cv.specimen)) {
-                    continue;
-                }
-                let (dd, dp) = (q.dip_dir.to_radians(), q.dip.to_radians());
-                let strike = [(dd - std::f64::consts::FRAC_PI_2).sin(), (dd - std::f64::consts::FRAC_PI_2).cos(), 0.0];
-                let down_dip = [dp.cos() * dd.sin(), dp.cos() * dd.cos(), dp.sin()];
-                let pts: Vec<(f32, f32)> = (0..36)
-                    .map(|k| {
-                        let t = std::f64::consts::PI * k as f64 / 35.0;
-                        let (ct, st) = (t.cos(), t.sin());
-                        let vx = ct * strike[0] + st * down_dip[0];
-                        let vy = ct * strike[1] + st * down_dip[1];
-                        let vz = ct * strike[2] + st * down_dip[2];
-                        let dec = vx.atan2(vy).to_degrees().rem_euclid(360.0);
-                        let inc = vz.clamp(0.0, 1.0).asin().to_degrees();
-                        let (px, py) = ams_core::density::project(dec, inc);
-                        (px as f32, py as f32)
-                    })
-                    .collect();
-                geo_planes.push(pts);
-            }
-        }
 
         let mut cubes = HashMap::new();
         for i in 0..n {
@@ -1670,9 +1853,15 @@ mod tests {
                                         let _ = ui.radio(k == 0, lbl);
                                     }
                                     ui.separator();
-                                    ui.label("Direction layers (AMS)");
-                                    for (_, lbl, _, _) in DIR_LAYERS {
-                                        let _ = ui.radio(false, lbl);
+                                    ui.label("Direction layers");
+                                    for rlabel in ["Bird's-eye K1", "Bird's-eye K3", "Geographic K1", "Geographic K3"] {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(rlabel).small()));
+                                            for short in ["AMS", "AARM", "AIRM"] {
+                                                let _ = ui.add(egui::Button::selectable(false, RichText::new(short).small()));
+                                            }
+                                        });
                                     }
                                     ui.separator();
                                     ui.label(RichText::new("Ctrl+Shift+E next, Ctrl+Shift+Q previous").weak().small());
@@ -1739,6 +1928,64 @@ mod tests {
         eprintln!("show_on_cubes: found_phase_angle={found_phase_angle}, max_x={max_x}");
         assert!(found_phase_angle, "Phase_Angle* must be visible in Show on the cubes submenu");
         assert!(max_x < 960.0, "submenu must stay compact (<960px from x=320), got max_x={max_x}");
+    }
+
+    #[test]
+    fn cv_build_dir_draw_builds_aarm_and_airm_birdseye_and_geo_layers() {
+        use super::super::aniso_project::{AnisoProject, Cube as ProjCube};
+        let mut text = String::new();
+        let k_true = [[3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        for pos in 1..=6u32 {
+            let h = ams_core::airm::position_dir(pos).unwrap();
+            let m = ams_core::tensor::mat_vec(&k_true, h);
+            text.push_str(&format!(
+                "B12       U{pos:<6}  {:>7.3} {:>7.3} {:>7.3}  -2\n",
+                m[0] * 100.0,
+                m[1] * 100.0,
+                m[2] * 100.0
+            ));
+        }
+        let rows = ams_core::airm::parse_jr6_rows(&text).unwrap();
+        let t = ams_core::airm::tensors_from_rows(&rows).into_iter().next().unwrap();
+        let mut proj = AnisoProject::default();
+        proj.cubes.entry("ER001".into()).or_default().insert(
+            "B12".into(),
+            ProjCube {
+                name: "B12".into(),
+                aarm: Some(t.clone()),
+                airm: Some(t),
+                ams: None,
+                aarm_orient: Some(ams_core::airm::Jr6Orient { az: 45.0, dip: 10.0, bed: (0.0, 0.0), fold: (0.0, 0.0), params: None }),
+                airm_orient: Some(ams_core::airm::Jr6Orient { az: 45.0, dip: 10.0, bed: (0.0, 0.0), fold: (0.0, 0.0), params: None }),
+            },
+        );
+        let ctx = egui::Context::default();
+        let mut app = App::create(&ctx, None);
+        app.set = None;
+        app.sd = Default::default();
+        app.aniso_project.activate(proj);
+        app.cv.specimen = "ER001".into();
+        let doc = crate::doc::Doc {
+            path: PathBuf::from("ER001_use.ams"),
+            raw: vec![],
+            specs: vec![],
+            active: vec![],
+            selected: vec![],
+            modified: false,
+            synthetic: true,
+            note: None,
+        };
+        for src in [DirSource::Aarm, DirSource::Airm] {
+            for is_geo in [false, true] {
+                for is_k3 in [false, true] {
+                    let dd = app.cv_build_dir_draw(&doc, "test", is_k3, is_geo, src, 0.65);
+                    assert_eq!(dd.cubes.len(), 1, "expected cube B12 for {src:?} geo={is_geo} k3={is_k3}");
+                    let dc = dd.cubes.get(&(12, 'B')).expect("key (12, 'B')");
+                    assert_eq!(dc.resolved, [true; 3]);
+                    assert!(dc.dec_inc[0].0.is_finite() && dc.dec_inc[0].1.is_finite());
+                }
+            }
+        }
     }
 }
 
