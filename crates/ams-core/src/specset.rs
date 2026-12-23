@@ -14,7 +14,7 @@ pub struct SpecFolder {
     /// folder, the ID (`sub/1234567` when the shared folder is `sub`).
     pub name: String,
     pub dir: PathBuf,
-    /// Data file names (`.ams` or `.ran`), sorted without regard to case. The out-of-phase halves of split specimens
+    /// Data file names (`.ams`, `.ran`, `.are`, or `.asc`), sorted without regard to case. The out-of-phase halves of split specimens
     /// are not listed: they are in `pairs`.
     pub files: Vec<String>,
     /// Specimens whose in-phase and out-of-phase data are two files: (the file listed in `files`, its out-of-phase file).
@@ -27,17 +27,26 @@ pub enum Kind {
     #[default]
     Ams,
     Ran,
+    Are,
+    Asc,
 }
 
 impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Ams, Kind::Ran, Kind::Are, Kind::Asc];
+
     pub fn ext(self) -> &'static str {
         match self {
             Kind::Ams => "ams",
             Kind::Ran => "ran",
+            Kind::Are => "are",
+            Kind::Asc => "asc",
         }
     }
     pub fn has(self, name: &str) -> bool {
         name.rsplit_once('.').map_or(false, |(_, e)| e.eq_ignore_ascii_case(self.ext()))
+    }
+    pub fn any_has(name: &str) -> bool {
+        Self::ALL.iter().any(|k| k.has(name))
     }
 }
 
@@ -199,8 +208,11 @@ pub struct RawScan {
 impl RawScan {
     /// Number of files of each kind: (.ams, .ran).
     pub fn counts(&self) -> (usize, usize) {
-        let n = |k: Kind| self.dirs.iter().map(|(_, f)| f.iter().filter(|n| k.has(n)).count()).sum();
-        (n(Kind::Ams), n(Kind::Ran))
+        (self.count_kind(Kind::Ams), self.count_kind(Kind::Ran))
+    }
+    /// Number of files of a specific kind.
+    pub fn count_kind(&self, k: Kind) -> usize {
+        self.dirs.iter().map(|(_, f)| f.iter().filter(|n| k.has(n)).count()).sum()
     }
 }
 
@@ -229,7 +241,7 @@ fn walk(dir: &Path, depth: usize, out: &mut RawScan) {
                 continue;
             }
             subs.push(p);
-        } else if Kind::Ams.has(&name) || Kind::Ran.has(&name) {
+        } else if Kind::any_has(&name) {
             files.push(name);
         }
     }

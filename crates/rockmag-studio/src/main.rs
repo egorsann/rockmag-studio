@@ -41,8 +41,8 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
         if has_ext(&["cur", "clw"]) {
             return StudioTab::Tx;
         }
-        // a folder of specimens (.ams, or an Anisoft 4.2 .ran) belongs to the AMS tab, not to ARM behind it
-        if has_ext(&["ams", "ran"]) {
+        // a folder of specimens (.ams, .ran, .are, .asc) belongs to the AMS tab, not to ARM behind it
+        if has_ext(&["ams", "ran", "are", "asc"]) {
             return StudioTab::Ams;
         }
         return StudioTab::Arm;
@@ -53,7 +53,7 @@ fn tab_from_path(path: &std::path::Path) -> StudioTab {
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("ams") | Some("ran") => StudioTab::Ams,
+        Some("ams") | Some("ran") | Some("are") | Some("asc") => StudioTab::Ams,
         Some("cur" | "clw") => StudioTab::Tx,
         _ => StudioTab::Arm,
     }
@@ -74,7 +74,7 @@ fn route_for_file(path: &std::path::Path) -> Option<StudioTab> {
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("ams") | Some("ran") => Some(StudioTab::Ams),
+        Some("ams") | Some("ran") | Some("are") | Some("asc") => Some(StudioTab::Ams),
         Some("cur") | Some("clw") => Some(StudioTab::Tx),
         Some("jr6") | Some("jra") | Some("rs3") | Some("rmg") | Some("rsy") => Some(StudioTab::Arm),
         _ => None,
@@ -612,7 +612,7 @@ impl RockMagStudio {
                                     egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                     msg,
                                 )
-                                .on_hover_text("Supported files: .ams, .ran, .jr6, .jra, .rs3, .rmg, .rsy, .cur, .clw (or folders). Click to dismiss.")
+                                .on_hover_text("Supported files: .ams, .ran, .are, .asc, .jr6, .jra, .rs3, .rmg, .rsy, .cur, .clw (or folders). Click to dismiss.")
                                 .clicked()
                             {
                                 self.drop_notice = None;
@@ -929,6 +929,10 @@ mod tests {
         };
         assert_eq!(tab_from_path(&mk("a.ams")), StudioTab::Ams);
         assert_eq!(tab_from_path(&mk("a.ran")), StudioTab::Ams);
+        assert_eq!(tab_from_path(&mk("a.are")), StudioTab::Ams);
+        assert_eq!(tab_from_path(&mk("a.asc")), StudioTab::Ams);
+        assert_eq!(route_for_file(&mk("b.are")), Some(StudioTab::Ams));
+        assert_eq!(route_for_file(&mk("b.asc")), Some(StudioTab::Ams));
         assert_eq!(tab_from_path(&mk("a.cur")), StudioTab::Tx);
         assert_eq!(tab_from_path(&mk("a.clw")), StudioTab::Tx);
         assert_eq!(tab_from_path(&mk("a.rmg")), StudioTab::Arm);

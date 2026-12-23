@@ -1998,7 +1998,9 @@ impl App {
         match a {
             Action::Open => {
                 // several files can be chosen (Ctrl / Shift); a whole folder of specimens is File > Open Folder of Specimens
-                let mut dlg = crate::fdialog::FileDialog::new().add_filter("AMS and RAN files", &["ams", "ran"]).set_title("Open Data File(s)  (for a whole folder of specimens: File > Open Folder of Specimens, Ctrl+Shift+O)");
+                let mut dlg = crate::fdialog::FileDialog::new()
+                    .add_filter("Anisotropy files (*.ams, *.ran, *.are, *.asc)", &["ams", "ran", "are", "asc", "AMS", "RAN", "ARE", "ASC"])
+                    .set_title("Open Data File(s)  (for a whole folder of specimens: File > Open Folder of Specimens, Ctrl+Shift+O)");
                 if self.browser_dir.is_dir() {
                     dlg = dlg.set_directory(&self.browser_dir);
                 }
@@ -5913,8 +5915,8 @@ mod pops_tests {
             instrument: "MFK1".into(),
             orient: None,
             georot: None,
-            inphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: ip_t, ftest: [0.0; 3] },
-            outphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: oop_t, ftest: [0.0; 3] },
+            inphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: ip_t, ftest: [0.0; 3], conf: [0.0; 3] },
+            outphase: ams_core::ams::Phase { km: 1.0e-3, sd: [0.0; 3], tensor: oop_t, ftest: [0.0; 3], conf: [0.0; 3] },
         };
         let doc = Doc {
             path: PathBuf::from("synthetic_phase.ams"),

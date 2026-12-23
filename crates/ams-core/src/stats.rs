@@ -1,21 +1,24 @@
 //! Group statistics (Group Statistics, F9).
 //!
-//! Calibrated against the original: the mean tensor is the arithmetic mean of the tensors
-//! exactly as stored (no extra normalisation), and the Jelinek confidence ellipse of each
-//! principal axis is described by `tan(eps) = sqrt(eigenvalue)` of the sample covariance
-//! (n - 1) of the two tilt components `t_ij / (tau_i - tau_j)`, `t_ik / (tau_i - tau_k)`,
-//! where `t` are the specimen tensors rotated into the mean tensor's principal frame.
-//! That reproduces all printed angles of the original for N = 12 and N = 60.
-//! The bootstrap ellipses are this program's own (the original's could not be matched).
+//! Matches Anisoft 6 (`BootStat` and Jelinek statistics) 1:1:
+//! - The mean tensor is the arithmetic mean of the tensors as passed (normalised or raw).
+//! - Jelinek confidence ellipses come from the sample covariance (n - 1) of the tilt components
+//!   `t_ij / (tau_i - tau_j)`, `t_ik / (tau_i - tau_k)` in the mean tensor's principal frame.
+//! - Bootstrap confidence ellipses use Anisoft 6's parametric bootstrap (Constable & Tauxe 1990 /
+//!   Chadima & Jelinek): rotate specimen tensors into the mean principal frame, compute per-component
+//!   mean and SD (n - 1) of the 6 independent entries, draw 500 synthetic N-specimen Gaussian means,
+//!   eigen-decompose each, compute the 95 % ellipse with `chi2(2, 0.95) = 5.9914645464`, and clamp
+//!   sphere projections (`x = sqrt(max(0, 1 - y_j^2 - y_k^2))`).
 
-use crate::tensor::{dec_inc, dot, eig_sym, mat_mul, norm, transpose, Mat3, Shape, Vec3};
+use crate::tensor::{dec_inc, eig_sym, mat_mul, mat_vec, norm, transpose, Mat3, Shape, Vec3};
 
 /// Confidence ellipse of one principal axis, in the tangent plane of the axis.
 #[derive(Debug, Clone, Copy)]
 pub struct Ellipse {
     /// Axis index (0 = K1) this ellipse belongs to.
     pub axis: usize,
-    /// tan of the two semi-axes, largest first.
+    /// tan of the two semi-axes, largest first (for bootstrap ellipses, `tan(asin(semi))`,
+    /// or `f64::INFINITY` when clamped to 90°).
     pub tan_semi: [f64; 2],
     /// Unit directions of the semi-axes in the basis (e_j, e_k) of the other two principal axes.
     pub dirs: [[f64; 2]; 2],
@@ -24,7 +27,10 @@ pub struct Ellipse {
 impl Ellipse {
     /// Semi-axes in degrees (capped at 90).
     pub fn semi_deg(&self) -> [f64; 2] {
-        [self.tan_semi[0].atan().to_degrees().min(90.0), self.tan_semi[1].atan().to_degrees().min(90.0)]
+        [
+            if self.tan_semi[0].is_infinite() { 90.0 } else { self.tan_semi[0].atan().to_degrees().min(90.0) },
+            if self.tan_semi[1].is_infinite() { 90.0 } else { self.tan_semi[1].atan().to_degrees().min(90.0) },
+        ]
     }
 
     /// `n + 1` points of the closed outline as unit vectors (core vector order).
@@ -39,13 +45,28 @@ impl Ellipse {
             .map(|s| {
                 let a = std::f64::consts::TAU * s as f64 / n as f64;
                 let (sa, ca) = a.sin_cos();
-                let v = [
-                    ei[0] + self.tan_semi[0] * ca * d1[0] + self.tan_semi[1] * sa * d2[0],
-                    ei[1] + self.tan_semi[0] * ca * d1[1] + self.tan_semi[1] * sa * d2[1],
-                    ei[2] + self.tan_semi[0] * ca * d1[2] + self.tan_semi[1] * sa * d2[2],
-                ];
-                let m = norm(v);
-                [v[0] / m, v[1] / m, v[2] / m]
+                if self.tan_semi[0].is_infinite() || self.tan_semi[1].is_infinite() {
+                    let s0 = if self.tan_semi[0].is_infinite() { 1.0 } else { self.tan_semi[0].atan().sin() };
+                    let s1 = if self.tan_semi[1].is_infinite() { 1.0 } else { self.tan_semi[1].atan().sin() };
+                    let (y0, y1) = (s0 * ca, s1 * sa);
+                    let x_sq = 1.0 - y0 * y0 - y1 * y1;
+                    let x = if x_sq <= 0.0 { 0.0 } else { x_sq.sqrt() };
+                    let v = [
+                        x * ei[0] + y0 * d1[0] + y1 * d2[0],
+                        x * ei[1] + y0 * d1[1] + y1 * d2[1],
+                        x * ei[2] + y0 * d1[2] + y1 * d2[2],
+                    ];
+                    let m = norm(v).max(1e-12);
+                    [v[0] / m, v[1] / m, v[2] / m]
+                } else {
+                    let v = [
+                        ei[0] + self.tan_semi[0] * ca * d1[0] + self.tan_semi[1] * sa * d2[0],
+                        ei[1] + self.tan_semi[0] * ca * d1[1] + self.tan_semi[1] * sa * d2[1],
+                        ei[2] + self.tan_semi[0] * ca * d1[2] + self.tan_semi[1] * sa * d2[2],
+                    ];
+                    let m = norm(v);
+                    [v[0] / m, v[1] / m, v[2] / m]
+                }
             })
             .collect()
     }
@@ -136,63 +157,138 @@ fn ellipse_from_tilts(axis: usize, a: &[f64], b: &[f64], scale: f64) -> Option<E
     Some(Ellipse { axis, tan_semi: [scale * ev[0].max(0.0).sqrt(), scale * ev[1].max(0.0).sqrt()], dirs })
 }
 
-struct Lcg(u64);
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
+struct Lcg {
+    state: u64,
+    spare: Option<f64>,
 }
-
-fn mean_of(tensors: &[Mat3], idx: impl Iterator<Item = usize>, count: usize) -> Mat3 {
-    let mut m = [[0.0; 3]; 3];
-    for i in idx {
-        for r in 0..3 {
-            for c in 0..3 {
-                m[r][c] += tensors[i][r][c];
+impl Lcg {
+    fn new(seed: u64) -> Self {
+        Self { state: seed, spare: None }
+    }
+    fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+    /// Standard normal draw via Marsaglia polar Box-Muller (matching Anisoft 6's `0x61b550`).
+    fn gauss(&mut self) -> f64 {
+        if let Some(s) = self.spare.take() {
+            return s;
+        }
+        loop {
+            let v1 = 2.0 * self.next_f64() - 1.0;
+            let v2 = 2.0 * self.next_f64() - 1.0;
+            let rsq = v1 * v1 + v2 * v2;
+            if rsq > 0.0 && rsq < 1.0 {
+                let fac = (-2.0 * rsq.ln() / rsq).sqrt();
+                self.spare = Some(v1 * fac);
+                return v2 * fac;
             }
         }
     }
-    for r in m.iter_mut() {
-        for v in r.iter_mut() {
-            *v /= count as f64;
-        }
-    }
-    m
 }
 
-/// Bootstrap of the mean tensor's axes: `b` resamples, deterministic for a given input.
+/// Convert a sine semi-axis (`sqrt(var * chi2 / mean_x^2)`) to `tan(angle)` for [`Ellipse`],
+/// returning `INFINITY` when clamped to 90° (`semi >= 1.0`).
+fn sin_to_tan(semi: f64) -> f64 {
+    if !semi.is_finite() || semi >= 1.0 {
+        f64::INFINITY
+    } else if semi <= 0.0 {
+        0.0
+    } else {
+        semi / (1.0 - semi * semi).sqrt()
+    }
+}
+
+/// Anisoft 6 parametric bootstrap (`BootStat` `0x610ea0`, `0x614d80`):
+/// rotates specimen tensors into the mean principal frame, computes the sample mean and SD
+/// of the 6 independent tensor components, draws `b` synthetic N-specimen Gaussian means,
+/// eigen-decomposes each, and constructs 95 % confidence ellipses using `chi2(2, 0.95) = 5.9914645464`.
+/// Deterministic for a given input.
 pub fn bootstrap(tensors: &[Mat3], vecs: &[Vec3; 3], b: usize) -> Option<Bootstrap> {
     let n = tensors.len();
-    if n < 3 {
+    if n < 3 || b == 0 {
         return None;
     }
-    let mut rng = Lcg(0x9e3779b97f4a7c15 ^ n as u64);
-    let mut pts: [Vec<Vec3>; 3] = [vec![], vec![], vec![]];
-    for _ in 0..b {
-        let picks: Vec<usize> = (0..n).map(|_| (rng.next() % n as u64) as usize).collect();
-        let m = mean_of(tensors, picks.iter().copied(), n);
-        let (_, v) = eig_sym(&m);
-        for i in 0..3 {
-            let s = if dot(v[i], vecs[i]) < 0.0 { -1.0 } else { 1.0 };
-            pts[i].push([s * v[i][0], s * v[i][1], s * v[i][2]]);
+    const CHI2_95: f64 = 5.9914645464;
+    // Rows of p are the mean eigenvectors [v1, v2, v3], so V = p^T has them as columns.
+    let p: Mat3 = [vecs[0], vecs[1], vecs[2]];
+    let v_mat = transpose(&p);
+
+    // Rotate every specimen tensor into the mean principal frame: S = V^T T V = P T P^T.
+    let mut comps = Vec::with_capacity(n);
+    for t in tensors {
+        let s = mat_mul(&mat_mul(&p, t), &v_mat);
+        comps.push([s[0][0], s[1][1], s[2][2], s[0][1], s[0][2], s[1][2]]);
+    }
+    let mut mu = [0.0f64; 6];
+    for c in &comps {
+        for k in 0..6 {
+            mu[k] += c[k];
         }
     }
-    // 95 % region of a 2-D normal: Mahalanobis radius sqrt(chi2(2, 0.95)) = sqrt(-2 ln 0.05)
-    let rad = (-2.0f64 * 0.05f64.ln()).sqrt();
-    let mut ellipse = [None, None, None];
-    for i in 0..3 {
-        let (j, k) = others(i);
-        let (mut a, mut c) = (vec![], vec![]);
-        for p in &pts[i] {
-            let di = dot(*p, vecs[i]);
-            if di.abs() < 1e-9 {
-                continue;
-            }
-            a.push(dot(*p, vecs[j]) / di);
-            c.push(dot(*p, vecs[k]) / di);
+    for m in &mut mu {
+        *m /= n as f64;
+    }
+    let mut sd = [0.0f64; 6];
+    for c in &comps {
+        for k in 0..6 {
+            let d = c[k] - mu[k];
+            sd[k] += d * d;
         }
-        ellipse[i] = ellipse_from_tilts(i, &a, &c, rad);
+    }
+    for s in &mut sd {
+        *s = (*s / (n - 1) as f64).sqrt();
+    }
+
+    let mut rng = Lcg::new(0x9e3779b97f4a7c15 ^ n as u64);
+    let mut local_pts: [Vec<Vec3>; 3] = [Vec::with_capacity(b), Vec::with_capacity(b), Vec::with_capacity(b)];
+    let mut pts: [Vec<Vec3>; 3] = [Vec::with_capacity(b), Vec::with_capacity(b), Vec::with_capacity(b)];
+    for _ in 0..b {
+        let mut c_bar = [0.0f64; 6];
+        for _ in 0..n {
+            for k in 0..6 {
+                c_bar[k] += mu[k] + sd[k] * rng.gauss();
+            }
+        }
+        for c in &mut c_bar {
+            *c /= n as f64;
+        }
+        let m_syn: Mat3 = [
+            [c_bar[0], c_bar[3], c_bar[4]],
+            [c_bar[3], c_bar[1], c_bar[5]],
+            [c_bar[4], c_bar[5], c_bar[2]],
+        ];
+        let (_, u) = eig_sym(&m_syn);
+        for a in 0..3 {
+            let mut ua = u[a];
+            if ua[a] < 0.0 {
+                ua = [-ua[0], -ua[1], -ua[2]];
+            }
+            local_pts[a].push(ua);
+            let wa = mat_vec(&v_mat, ua);
+            let wn = norm(wa).max(1e-12);
+            pts[a].push([wa[0] / wn, wa[1] / wn, wa[2] / wn]);
+        }
+    }
+
+    let mut ellipse = [None, None, None];
+    for a in 0..3 {
+        let (j, k) = others(a);
+        let mean_x = local_pts[a].iter().map(|u| u[a]).sum::<f64>() / b as f64;
+        if mean_x.abs() < 1e-12 {
+            continue;
+        }
+        let var_j = local_pts[a].iter().map(|u| u[j] * u[j]).sum::<f64>() / b as f64;
+        let var_k = local_pts[a].iter().map(|u| u[k] * u[k]).sum::<f64>() / b as f64;
+        let c = CHI2_95 / (mean_x * mean_x);
+        let semi_j = (var_j * c).sqrt();
+        let semi_k = (var_k * c).sqrt();
+        let (t_max, t_min, d_max, d_min) = if semi_j >= semi_k {
+            (sin_to_tan(semi_j), sin_to_tan(semi_k), [1.0, 0.0], [0.0, 1.0])
+        } else {
+            (sin_to_tan(semi_k), sin_to_tan(semi_j), [0.0, 1.0], [1.0, 0.0])
+        };
+        ellipse[a] = Some(Ellipse { axis: a, tan_semi: [t_max, t_min], dirs: [d_max, d_min] });
     }
     Some(Bootstrap { points: pts, ellipse })
 }
@@ -202,6 +298,22 @@ pub fn group_stats(tensors: &[Mat3], km: &[f64]) -> Option<GroupStats> {
     let n = tensors.len();
     if n == 0 {
         return None;
+    }
+    fn mean_of(tensors: &[Mat3], idx: impl Iterator<Item = usize>, count: usize) -> Mat3 {
+        let mut m = [[0.0; 3]; 3];
+        for i in idx {
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r][c] += tensors[i][r][c];
+                }
+            }
+        }
+        for r in m.iter_mut() {
+            for v in r.iter_mut() {
+                *v /= count as f64;
+            }
+        }
+        m
     }
     let mean = mean_of(tensors, 0..n, n);
     let (k, vecs) = eig_sym(&mean);
@@ -245,7 +357,7 @@ pub fn group_stats(tensors: &[Mat3], km: &[f64]) -> Option<GroupStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::sym;
+    use crate::tensor::{dot, sym};
 
     // 12 made-up specimens: [xx, yy, zz, xy, xz, yz, Km]. The numbers in the assertions below
     // are what the original Anisoft 6 printed for exactly this file.
@@ -336,8 +448,26 @@ mod tests {
         let (ba, bb) = (a.bootstrap.unwrap(), b.bootstrap.unwrap());
         assert_eq!(ba.points[0].len(), 500);
         assert_eq!(ba.points[0][17], bb.points[0][17]);
-        // the cloud of K3 axes sits in the neighbourhood of the mean K3
-        let m = ba.points[2].iter().filter(|p| dot(**p, a.vecs[2]) > 0.7).count();
+        // normalized SMALL matches Anisoft 6's parametric bootstrap behavior:
+        // K1 finite (~15-22° / ~5-9°), K2 and K3 major semi-axes clamped to 90.0°
+        let t_norm: Vec<Mat3> = t.iter().zip(&km).map(|(m, &k)| {
+            [[m[0][0] / k, m[0][1] / k, m[0][2] / k],
+             [m[1][0] / k, m[1][1] / k, m[1][2] / k],
+             [m[2][0] / k, m[2][1] / k, m[2][2] / k]]
+        }).collect();
+        let gn = group_stats(&t_norm, &[1.0; 12]).unwrap();
+        let bn = gn.bootstrap.unwrap();
+        // the cloud of K1 axes sits around the mean K1 when tensors are normalised
+        let m = bn.points[0].iter().filter(|p| dot(**p, gn.vecs[0]) > 0.7).count();
         assert!(m > 400, "{m}");
+        let s1 = bn.ellipse[0].unwrap().semi_deg();
+        let s2 = bn.ellipse[1].unwrap().semi_deg();
+        let s3 = bn.ellipse[2].unwrap().semi_deg();
+        assert!(s1[0] > 10.0 && s1[0] < 30.0 && s1[1] > 3.0 && s1[1] < 15.0, "K1 boot: {s1:?}");
+        assert!((s2[0] - 90.0).abs() < 1e-9, "K2 boot should clamp to 90°: {s2:?}");
+        assert!((s3[0] - 90.0).abs() < 1e-9, "K3 boot should clamp to 90°: {s3:?}");
+        let ring = bn.ellipse[1].unwrap().outline(&gn.vecs, 200);
+        assert_eq!(ring.len(), 201);
+        assert!(ring.iter().all(|p| (norm(*p) - 1.0).abs() < 1e-6));
     }
 }

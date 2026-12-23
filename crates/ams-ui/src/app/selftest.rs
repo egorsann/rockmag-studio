@@ -46,11 +46,11 @@ fn lcg(seed: &mut u64) -> f64 {
 
 fn phase(seed: &mut u64, km: f64) -> Phase {
     let (a, b) = (0.05 + 0.1 * lcg(seed), 0.05 * lcg(seed));
-    Phase { km, sd: [1e-3, 2e-3, 3e-3], tensor: sym(1.0 + a, 1.0 - a * 0.5, 1.0 - a * 0.5, b, -b * 0.5, b * 0.3), ftest: [5.0, 2.0, 1.5] }
+    Phase { km, sd: [1e-3, 2e-3, 3e-3], tensor: sym(1.0 + a, 1.0 - a * 0.5, 1.0 - a * 0.5, b, -b * 0.5, b * 0.3), ftest: [5.0, 2.0, 1.5], conf: [0.0; 3] }
 }
 
 fn zero() -> Phase {
-    Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3] }
+    Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3], conf: [0.0; 3] }
 }
 
 /// `n` specimens `<id>-A1`.. with both phases (or one phase only).

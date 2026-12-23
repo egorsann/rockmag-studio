@@ -2134,12 +2134,14 @@ mod tests {
                 sd: [0.0; 3],
                 tensor: [[1.2e-3, 0.0, 0.0], [0.0, 1.0e-3, 0.0], [0.0, 0.0, 0.8e-3]],
                 ftest: [0.0; 3],
+                conf: [0.0; 3],
             },
             outphase: ams_core::ams::Phase {
                 km: 0.0,
                 sd: [0.0; 3],
                 tensor: [[0.0; 3]; 3],
                 ftest: [0.0; 3],
+                conf: [0.0; 3],
             },
         };
         proj.cubes
@@ -2337,12 +2339,14 @@ mod tests {
                     sd: [0.0; 3],
                     tensor: [[1.2e-3, 0.0, 0.0], [0.0, 1.0e-3, 0.0], [0.0, 0.0, 0.8e-3]],
                     ftest: [0.0; 3],
+                    conf: [0.0; 3],
                 },
                 outphase: ams_core::ams::Phase {
                     km: 0.0,
                     sd: [0.0; 3],
                     tensor: [[0.0; 3]; 3],
                     ftest: [0.0; 3],
+                    conf: [0.0; 3],
                 },
             });
 
@@ -2533,6 +2537,7 @@ mod tests {
             sd: [0.0; 3],
             tensor: ams_core::tensor::sym(1.4e-3, 1.0e-3, 0.7e-3, 0.0, 0.0, 0.0),
             ftest: [10.0, 5.0, 5.0],
+            conf: [0.0; 3],
         };
         let ams_path = dir.join("ER001_AMS.ams");
         let bytes = ams_core::ams::build_record("ER001_B12", &ph, &ph, 200.0, 976.0);
@@ -2933,12 +2938,14 @@ mod tests {
                     sd: [0.0; 3],
                     tensor: ams_t,
                     ftest: [0.0; 3],
+                    conf: [0.0; 3],
                 },
                 outphase: ams_core::ams::Phase {
                     km: 0.0,
                     sd: [0.0; 3],
                     tensor: [[0.0; 3]; 3],
                     ftest: [0.0; 3],
+                    conf: [0.0; 3],
                 },
             };
             cubes.insert(

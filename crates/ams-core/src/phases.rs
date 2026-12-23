@@ -16,8 +16,8 @@ pub enum Role {
 }
 
 /// Name words that say which phase a file or record holds (compared in lower case).
-const IN_WORDS: &[&[&str]] = &[&["in", "phase"], &["inphase"], &["ip"], &["real"], &["in"]];
-const OUT_WORDS: &[&[&str]] = &[&["out", "of", "phase"], &["out", "phase"], &["outphase"], &["outofphase"], &["oop"], &["op"], &["im"], &["imag"], &["imaginary"], &["quad"], &["quadrature"], &["out"]];
+const IN_WORDS: &[&[&str]] = &[&["in", "phase"], &["inphase"], &["ip"], &["real"], &["in"], &["kre"]];
+const OUT_WORDS: &[&[&str]] = &[&["out", "of", "phase"], &["out", "phase"], &["outphase"], &["outofphase"], &["oop"], &["op"], &["im"], &["imag"], &["imaginary"], &["quad"], &["quadrature"], &["out"], &["kim"]];
 
 fn tokens(s: &str) -> Vec<(String, String)> {
     // (separator before, word)
@@ -266,10 +266,10 @@ mod tests {
     use crate::tensor::sym;
 
     fn ph(km: f64, d: f64) -> Phase {
-        Phase { km, sd: [0.0; 3], tensor: sym(d, d + 0.1, 3.0 - 2.0 * d - 0.1, 0.01, 0.0, 0.0), ftest: [0.0; 3] }
+        Phase { km, sd: [0.0; 3], tensor: sym(d, d + 0.1, 3.0 - 2.0 * d - 0.1, 0.01, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] }
     }
     fn zero() -> Phase {
-        Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3] }
+        Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3], conf: [0.0; 3] }
     }
 
     #[test]
@@ -279,6 +279,8 @@ mod tests {
         assert_eq!(split_phase_word("X-in-phase"), ("X".into(), Some(Role::InPhase)));
         assert_eq!(split_phase_word("X out of phase"), ("X".into(), Some(Role::OutOfPhase)));
         assert_eq!(split_phase_word("A2_Im"), ("A2".into(), Some(Role::OutOfPhase)));
+        assert_eq!(split_phase_word("ZZ01_P-1_Kre"), ("ZZ01_P-1".into(), Some(Role::InPhase)));
+        assert_eq!(split_phase_word("ZZ01_P-1_KIm"), ("ZZ01_P-1".into(), Some(Role::OutOfPhase)));
         assert_eq!(split_phase_word("ZZ01_Impact"), ("ZZ01_Impact".into(), None));
         assert_eq!(split_phase_word("Im"), ("Im".into(), None), "a lone word is the specimen, not a tag");
         assert_eq!(split_phase_word("ZZ01-A1"), ("ZZ01-A1".into(), None));

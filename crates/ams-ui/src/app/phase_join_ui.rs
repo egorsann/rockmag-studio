@@ -44,11 +44,15 @@ pub(super) struct PhaseJoin {
     pub msg: String,
 }
 
-/// The records of one data file: `.ams` as it is, `.ran` converted (no partner is looked for).
+/// The records of one data file: `.ams` as it is, `.ran`/`.are`/`.asc` converted (no partner is looked for).
 pub(super) fn records_of(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if crate::doc::is_ran(path) {
         ams_core::import::ran_to_records(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    } else if crate::doc::is_are(path) {
+        ams_core::import::are_to_records(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    } else if crate::doc::is_asc(path) {
+        ams_core::import::asc_to_records(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         if bytes.is_empty() || bytes.len() % ams_core::ams::RECORD_LEN != 0 {
             return Err(format!("{}: not an .ams file ({} bytes is not a whole number of 640-byte records)", path.display(), bytes.len()));
@@ -296,8 +300,10 @@ impl App {
     fn pick_data_file(&self, title: &str, kind: Kind, hint: Option<&Path>) -> Option<PathBuf> {
         let mut dlg = crate::fdialog::FileDialog::new().set_title(title);
         dlg = match kind {
-            Kind::Ams => dlg.add_filter("AMS files (*.ams)", &["ams"]),
-            Kind::Ran => dlg.add_filter("RAN files (*.ran)", &["ran"]),
+            Kind::Ams => dlg.add_filter("AMS files (*.ams)", &["ams", "AMS"]),
+            Kind::Ran => dlg.add_filter("RAN files (*.ran)", &["ran", "RAN"]),
+            Kind::Are => dlg.add_filter("ARE files (*.are)", &["are", "ARE"]),
+            Kind::Asc => dlg.add_filter("ASC files (*.asc)", &["asc", "ASC"]),
         };
         let start = hint.and_then(|h| h.parent().map(|p| p.to_path_buf())).filter(|p| p.is_dir()).or_else(|| Some(self.browser_dir.clone()).filter(|p| p.is_dir()));
         if let Some(d) = start {
@@ -535,10 +541,10 @@ mod tests {
     use ams_core::tensor::sym;
 
     fn ph(km: f64, d: f64) -> Phase {
-        Phase { km, sd: [0.0; 3], tensor: sym(d, d + 0.1, 3.0 - 2.0 * d - 0.1, 0.01, 0.0, 0.0), ftest: [0.0; 3] }
+        Phase { km, sd: [0.0; 3], tensor: sym(d, d + 0.1, 3.0 - 2.0 * d - 0.1, 0.01, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] }
     }
     fn zero() -> Phase {
-        Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3] }
+        Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3], conf: [0.0; 3] }
     }
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pj-{tag}-{}", std::process::id()));

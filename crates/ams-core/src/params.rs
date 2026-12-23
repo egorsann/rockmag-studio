@@ -67,9 +67,8 @@ pub fn param_class(i: usize) -> u8 {
 }
 
 /// Value of every parameter for one specimen and phase; `NaN` where undefined.
-/// `E12`, `E23`, `E13` are approximate confidence angles in degrees:
-/// `atan(rms(sd_i, sd_j) / (k_i - k_j))` from the stored standard deviations (the original uses
-/// the full covariance of the tensor, which is not stored; this matches it to about 5 %).
+/// `E12`, `E23`, `E13` are the exact 95% confidence angles in degrees stored in the
+/// `.ams` record (or parsed from `.asc`), matching Anisoft 6 1:1; `NaN` when absent/zero.
 pub fn param_values(km: f64, ax: &Axes, ph: &Phase) -> [f64; N_PARAMS] {
     param_values_vol(km, ax, ph, REF_VOLUME)
 }
@@ -90,16 +89,11 @@ pub fn param_values_vol(km: f64, ax: &Axes, ph: &Phase, vol_cm3: f64) -> [f64; N
     v[18] = ph.ftest[0];
     v[19] = ph.ftest[1];
     v[20] = ph.ftest[2];
-    let ang = |i: usize, j: usize| {
-        let d = ax.k_norm[i] - ax.k_norm[j];
-        if d.abs() < 1e-12 {
-            return nan;
-        }
-        (((ph.sd[i].powi(2) + ph.sd[j].powi(2)) / 2.0).sqrt() / d.abs()).atan().to_degrees()
-    };
-    v[21] = ang(0, 1);
-    v[22] = ang(1, 2);
-    v[23] = ang(0, 2);
+    if ph.conf.iter().any(|&c| c.is_finite() && c > 0.0) {
+        v[21] = ph.conf[0];
+        v[22] = ph.conf[1];
+        v[23] = ph.conf[2];
+    }
     // lab sheet
     let l = crate::lab::lab(km, ax.k_norm, ph.sd, vol_cm3, 0.0);
     v[24] = l.km_vol;
@@ -165,7 +159,7 @@ mod tests {
 
     #[test]
     fn values_follow_the_label_order() {
-        let ph = Phase { km: 2e-3, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [11.0, 22.0, 33.0] };
+        let ph = Phase { km: 2e-3, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [11.0, 22.0, 33.0], conf: [0.5, 0.4, 0.2] };
         let ax = Axes::from_tensor(&ph.tensor);
         let v = param_values(ph.km, &ax, &ph);
         assert_eq!(PARAM_LABELS[0], "Kmean");
@@ -174,13 +168,13 @@ mod tests {
         assert_eq!(PARAM_LABELS[3], "P");
         assert!((v[9] - 1.2).abs() < 1e-9 && (v[11] - 0.8).abs() < 1e-9);
         assert_eq!((v[18], v[19], v[20]), (11.0, 22.0, 33.0));
-        assert!(v[21] > 0.0 && v[21] < 1.0);
+        assert_eq!((v[21], v[22], v[23]), (0.5, 0.4, 0.2));
         assert!(param_sd(10, &ph) == 1e-3 && param_sd(3, &ph).is_nan());
     }
 
     #[test]
     fn lab_parameters_sit_after_the_original_ones() {
-        let ph = Phase { km: 2e-3, sd: [0.0; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [0.0; 3] };
+        let ph = Phase { km: 2e-3, sd: [0.0; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] };
         let ax = Axes::from_tensor(&ph.tensor);
         let v = param_values_vol(ph.km, &ax, &ph, 5.0);
         assert!(PARAM_LABELS[FIRST_LAB..].iter().all(|l| l.ends_with('*')) && PARAM_LABELS[..FIRST_LAB].iter().all(|l| !l.ends_with('*')));
@@ -196,7 +190,7 @@ mod tests {
 
     #[test]
     fn k_prime_is_the_rms_deviation_of_the_axes_from_their_mean() {
-        let ph = Phase { km: 2e-3, sd: [0.0; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [0.0; 3] };
+        let ph = Phase { km: 2e-3, sd: [0.0; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] };
         let ax = Axes::from_tensor(&ph.tensor);
         let v = param_values(ph.km, &ax, &ph);
         // axes 2.4e-3, 2.0e-3, 1.6e-3: deviations +-4e-4 and 0
@@ -224,17 +218,17 @@ mod tests {
 
     #[test]
     fn undefined_shape_gives_nan() {
-        let ph = Phase { km: 1.0, sd: [0.0; 3], tensor: sym(1.0, 1.0, 1.0, 0.0, 0.0, 0.0), ftest: [0.0; 3] };
+        let ph = Phase { km: 1.0, sd: [0.0; 3], tensor: sym(1.0, 1.0, 1.0, 0.0, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] };
         let ax = Axes::from_tensor(&ph.tensor);
         let v = param_values(1.0, &ax, &ph);
-        assert!(v[3].is_nan() && v[21].is_nan());
+        assert!(v[3].is_nan() && v[21].is_nan() && v[22].is_nan() && v[23].is_nan());
     }
 
     /// A tensor with a negative mean (an out-of-phase Km <= 0 with mixed signs, as in the real files): the axes keep their
     /// stored values and order instead of flipping, and every shape parameter and K' stay blank.
     #[test]
     fn a_negative_mean_leaves_the_shape_blank_and_does_not_flip_the_axes() {
-        let ph = Phase { km: -4.2e-6, sd: [0.0; 3], tensor: sym(0.95, -0.40, -1.65, 0.0, 0.0, 0.0), ftest: [5.0, 2.0, 2.0] };
+        let ph = Phase { km: -4.2e-6, sd: [0.0; 3], tensor: sym(0.95, -0.40, -1.65, 0.0, 0.0, 0.0), ftest: [5.0, 2.0, 2.0], conf: [0.0; 3] };
         let ax = Axes::from_tensor(&ph.tensor);
         assert!(ax.shape.is_none());
         assert!(ax.k_norm[0] > ax.k_norm[1] && ax.k_norm[1] > ax.k_norm[2]);

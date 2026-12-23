@@ -118,8 +118,8 @@ pub fn simulated_record(name: &str, t: &Mat3) -> Vec<u8> {
             }
         }
     }
-    let ph = Phase { km, sd: [0.0; 3], tensor: tn, ftest: [0.0; 3] };
-    let zero = Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3] };
+    let ph = Phase { km, sd: [0.0; 3], tensor: tn, ftest: [0.0; 3], conf: [0.0; 3] };
+    let zero = Phase { km: 0.0, sd: [0.0; 3], tensor: [[0.0; 3]; 3], ftest: [0.0; 3], conf: [0.0; 3] };
     let mut r = build_record(name, &ph, &zero, 0.0, 0.0);
     r[44..60].fill(b' ');
     r[44..52].copy_from_slice(b"SimulDat");
@@ -396,7 +396,7 @@ mod tests {
     use crate::tensor::sym;
 
     fn ph(km: f64, t: Mat3) -> Phase {
-        Phase { km, sd: [1e-3; 3], tensor: t, ftest: [5.0, 1.0, 1.0] }
+        Phase { km, sd: [1e-3; 3], tensor: t, ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] }
     }
 
     #[test]

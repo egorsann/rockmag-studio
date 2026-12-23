@@ -1270,7 +1270,7 @@ mod tests {
         use ams_core::tensor::sym;
         let mut raw = vec![];
         for (n, k) in names.iter().zip(kms) {
-            let ph = Phase { km: *k, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0] };
+            let ph = Phase { km: *k, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] };
             raw.extend(build_record(n, &ph, &ph, 400.0, 1220.0));
         }
         let specs = ams_core::ams::parse(&raw).unwrap();

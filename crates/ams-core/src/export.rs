@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn exports_header_and_row() {
-        let p = Phase { km: 1e-3, sd: [1e-3; 3], tensor: sym(1.2e-3, 1.0e-3, 0.8e-3, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0] };
+        let p = Phase { km: 1e-3, sd: [1e-3; 3], tensor: sym(1.2e-3, 1.0e-3, 0.8e-3, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] };
         let sp = parse(&build_record("ZZ01-A1", &p, &p, 400.0, 1220.0)).unwrap();
         let out = csv(&[&sp[0]], false);
         let lines: Vec<&str> = out.lines().collect();
@@ -135,8 +135,8 @@ mod tests {
 
     #[test]
     fn both_phases_side_by_side() {
-        let ip = Phase { km: 2e-3, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0] };
-        let op = Phase { km: 1e-5, sd: [2e-2; 3], tensor: sym(0.9, 1.0, 1.1, 0.1, 0.0, 0.0), ftest: [2.0, 1.0, 1.0] };
+        let ip = Phase { km: 2e-3, sd: [1e-3; 3], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] };
+        let op = Phase { km: 1e-5, sd: [2e-2; 3], tensor: sym(0.9, 1.0, 1.1, 0.1, 0.0, 0.0), ftest: [2.0, 1.0, 1.0], conf: [0.0; 3] };
         let sp = parse(&build_record("ZZ01-A1", &ip, &op, 400.0, 1220.0)).unwrap();
         let out = csv_both(&[&sp[0]]);
         let lines: Vec<&str> = out.lines().collect();
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn lab_sheet_columns_and_errors_are_exported() {
-        let ip = Phase { km: 2e-3, sd: [0.012, 0.01, 0.008], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0] };
+        let ip = Phase { km: 2e-3, sd: [0.012, 0.01, 0.008], tensor: sym(1.2, 1.0, 0.8, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] };
         let sp = parse(&build_record("ZZ01-A1", &ip, &ip, 400.0, 1220.0)).unwrap();
         let out = csv_both(&[&sp[0]]);
         let lines: Vec<&str> = out.lines().collect();
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn undefined_parameters_are_left_empty() {
-        let neg = Phase { km: 1e-6, sd: [0.0; 3], tensor: sym(1.2, 1.0, -0.2, 0.0, 0.0, 0.0), ftest: [0.0; 3] };
+        let neg = Phase { km: 1e-6, sd: [0.0; 3], tensor: sym(1.2, 1.0, -0.2, 0.0, 0.0, 0.0), ftest: [0.0; 3], conf: [0.0; 3] };
         let sp = parse(&build_record("ZZ01-A1", &neg, &neg, 400.0, 1220.0)).unwrap();
         let out = csv_both(&[&sp[0]]);
         let lines: Vec<&str> = out.lines().collect();

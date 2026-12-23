@@ -6,7 +6,8 @@
 //!   instrument text at 44, program text at 52, reference volume (10.0 cm3) at 68;
 //! * two identical 144-byte blocks: in-phase ("Kre") at 180, out-of-phase
 //!   ("KIm") at 324. Inside a block: `Km` +0, `K1..3_SD` +20, raw tensor +32
-//!   in the order Tyy, Txx, Tzz, Txy, Txz, Tyz, F-tests +128.
+//!   in the order Tyy, Txx, Tzz, Txy, Txz, Tyz, 95% confidence angles +92..+112
+//!   (E13, E12, E23, E12, E23, E13), F-tests +128.
 //!
 //! K1-K3 stored at block +8 are NOT trusted: they are recomputed from the tensor.
 
@@ -50,6 +51,8 @@ pub struct Phase {
     /// Raw tensor in specimen coordinates.
     pub tensor: Mat3,
     pub ftest: [f64; 3],
+    /// Stored 95% confidence angles `[E12, E23, E13]` in degrees (0 when absent).
+    pub conf: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +129,8 @@ fn parse_phase(rec: &[u8], base: usize) -> Phase {
         sd,
         tensor: sym(txx, tyy, tzz, txy, txz, tyz),
         ftest: [f32_at(rec, base + 128), f32_at(rec, base + 132), f32_at(rec, base + 136)],
+        // stored order at +92..+112: E13, E12, E23, E12, E23, E13
+        conf: [f32_at(rec, base + 96), f32_at(rec, base + 100), f32_at(rec, base + 92)],
     }
 }
 
@@ -203,6 +208,13 @@ pub fn build_record_with(name: &str, phase_in: &Phase, phase_out: &Phase, field:
             put(20 + 4 * i, p.sd[i]);
             put(128 + 4 * i, p.ftest[i]);
         }
+        // store [E13, E12, E23, E12, E23, E13] at +92..+112
+        put(92, p.conf[2]);
+        put(96, p.conf[0]);
+        put(100, p.conf[1]);
+        put(104, p.conf[0]);
+        put(108, p.conf[1]);
+        put(112, p.conf[2]);
         let t = &p.tensor;
         for (i, v) in [t[1][1], t[0][0], t[2][2], t[0][1], t[0][2], t[1][2]].into_iter().enumerate() {
             put(32 + 4 * i, v);
@@ -221,6 +233,7 @@ mod tests {
             sd: [1e-3, 1e-3, 1e-3],
             tensor: sym(1.2 * km, 1.0 * km, 0.8 * km, 0.02 * km, 0.0, -0.01 * km),
             ftest: [10.0, 2.0, 3.0],
+            conf: [1.2, 0.8, 0.5],
         }
     }
 
@@ -234,6 +247,14 @@ mod tests {
         assert_eq!(s[0].instrument, "DEMO");
         assert!((s[0].freq_hz - 1220.0).abs() < 1e-6);
         assert!((s[1].inphase.km - 2e-3).abs() < 1e-9);
+        assert!((s[0].inphase.conf[0] - 1.2).abs() < 1e-6);
+        assert!((s[0].inphase.conf[1] - 0.8).abs() < 1e-6);
+        assert!((s[0].inphase.conf[2] - 0.5).abs() < 1e-6);
+        // verify duplicated slots at +92..+112
+        assert!((f32_at(&bytes, OFF_KRE + 92) - 0.5).abs() < 1e-6);
+        assert!((f32_at(&bytes, OFF_KRE + 104) - 1.2).abs() < 1e-6);
+        assert!((f32_at(&bytes, OFF_KRE + 108) - 0.8).abs() < 1e-6);
+        assert!((f32_at(&bytes, OFF_KRE + 112) - 0.5).abs() < 1e-6);
         let ax = s[0].inphase.axes();
         assert!(ax.k_norm[0] > ax.k_norm[1] && ax.k_norm[1] > ax.k_norm[2]);
         assert!(((ax.k_norm[0] + ax.k_norm[1] + ax.k_norm[2]) / 3.0 - 1.0).abs() < 1e-6);

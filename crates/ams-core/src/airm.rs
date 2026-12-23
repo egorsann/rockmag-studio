@@ -903,6 +903,7 @@ mod tests {
             sd: [0.0; 3],
             tensor: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             ftest: [0.0; 3],
+            conf: [0.0; 3],
         };
         Specimen {
             name: name.to_string(),

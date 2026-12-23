@@ -129,7 +129,15 @@ fn scan_working_files(root: &Path) -> Result<Vec<Link>, String> {
                     Some(Kind::Aarm)
                 } else if name.ends_with("_use.jr6") && name.contains("_airm") {
                     Some(Kind::Airm)
-                } else if name.ends_with("_use.ams") {
+                } else if name.ends_with("_use.are") && name.contains("_aarm") {
+                    Some(Kind::Aarm)
+                } else if name.ends_with("_use.are") && name.contains("_airm") {
+                    Some(Kind::Airm)
+                } else if name.ends_with("_use.asc") && name.contains("_aarm") {
+                    Some(Kind::Aarm)
+                } else if name.ends_with("_use.asc") && name.contains("_airm") {
+                    Some(Kind::Airm)
+                } else if name.ends_with("_use.ams") || name.ends_with("_use.asc") {
                     Some(Kind::Ams)
                 } else {
                     None
@@ -177,7 +185,59 @@ fn relative_path(root: &Path, target: &Path) -> PathBuf {
     result
 }
 
-/// Load an `.ams` (or `.ran`) file together with its dependency-JSON drill-core orientation
+/// Selectable file extensions for linking each anisotropy fabric type.
+fn kind_file_extensions(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Ams => &["ams", "AMS", "ran", "RAN", "asc", "ASC", "are", "ARE"],
+        Kind::Aarm | Kind::Airm => &["jr6", "jra", "JR6", "JRA", "are", "ARE", "asc", "ASC"],
+    }
+}
+
+/// Convert an `ams::Specimen` (from `.are`, `.asc`, `.ran`, or `.ams`, in `[E, N, D]` coordinates)
+/// into a `RemTensor` (in JR6 `[N, E, D]` coordinates) and optional `Jr6Orient`.
+fn specimen_to_rem_tensor(rec: &ams::Specimen) -> (RemTensor, Option<Jr6Orient>) {
+    let ph = &rec.inphase;
+    let mut t_end = ph.tensor;
+    let tr3 = (t_end[0][0] + t_end[1][1] + t_end[2][2]) / 3.0;
+    if ph.km != 0.0
+        && ph.km.is_finite()
+        && tr3.abs() > 1e-12
+        && (tr3.abs() - 1.0).abs() < 0.05
+        && (ph.km.abs() - 1.0).abs() > 0.05
+    {
+        let s = ph.km.abs();
+        for row in &mut t_end {
+            for v in row.iter_mut() {
+                *v *= s;
+            }
+        }
+    }
+    // `ned_tensor_to_end` swaps axes 0 and 1, so it is its own inverse (`END <-> NED`).
+    let t_ned = airm::ned_tensor_to_end(&t_end);
+    let (k, raw_vecs) = ams_core::tensor::eig_sym(&t_ned);
+    let lower = |v: [f64; 3]| if v[2] < 0.0 { [-v[0], -v[1], -v[2]] } else { v };
+    let vecs = [lower(raw_vecs[0]), lower(raw_vecs[1]), lower(raw_vecs[2])];
+    let tensor = RemTensor {
+        name: rec.name.clone(),
+        tensor: t_ned,
+        k,
+        vecs,
+        mean: (k[0] + k[1] + k[2]) / 3.0,
+        measurements: Vec::new(),
+        misfit: 0.0,
+        n_positions: 0,
+    };
+    let orient = rec.orient.as_ref().map(|o| Jr6Orient {
+        az: o.alpha,
+        dip: o.phi,
+        bed: o.fol[0],
+        fold: o.fol[1],
+        params: Some([o.op[0] as i32, o.op[1] as i32, o.op[2] as i32, o.op[3] as i32]),
+    });
+    (tensor, orient)
+}
+
+/// Load an `.ams`, `.ran`, `.are`, or `.asc` file together with its dependency-JSON drill-core orientation
 /// and any companion `_geo` partner file reorientations, matching `App::open_path`.
 pub(super) fn load_ams_with_georot(path: &Path) -> Result<Vec<ams::Specimen>, String> {
     let mut d = crate::doc::Doc::open(path)?;
@@ -271,6 +331,45 @@ impl AnisoProject {
                             cube.name,
                             link.path.display()
                         ));
+                    }
+                }
+            } else if crate::doc::is_ams(&link.path) {
+                let recs = load_ams_with_georot(&link.path)?;
+                if recs.is_empty() {
+                    p.warnings.push(format!(
+                        "No tensors in {}",
+                        link.path.display()
+                    ));
+                }
+                for rec in recs {
+                    let name = canonical(&link.core, &rec.name);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let (t, orient) = specimen_to_rem_tensor(&rec);
+                    let cube = p
+                        .cubes
+                        .entry(link.core.clone())
+                        .or_default()
+                        .entry(name.clone())
+                        .or_default();
+                    cube.name = name;
+                    if link.kind == Kind::Aarm {
+                        cube.aarm_orient = orient;
+                        if cube.aarm.replace(t).is_some() {
+                            return Err(format!(
+                                "Duplicate AARM cube in {}",
+                                link.path.display()
+                            ));
+                        }
+                    } else {
+                        cube.airm_orient = orient;
+                        if cube.airm.replace(t).is_some() {
+                            return Err(format!(
+                                "Duplicate AIRM cube in {}",
+                                link.path.display()
+                            ));
+                        }
                     }
                 }
             } else {
@@ -1290,8 +1389,8 @@ impl AnisoProjectState {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let tip = match self.setup_step {
-                            0 => "Scan a folder for working files (*_use.jr6, *_use.ams) or add files manually. You can change any file's type, specimen ID, or path right here.",
-                            1 => "Verify every specimen has the right AARM, AIRM, and AMS file linked. Click Change… or Choose… on any row to swap or assign a file.",
+                            0 => "Scan a folder for working files (*_use.jr6, *_use.are, *_use.asc, *_use.ams) or add files manually (.jr6/.jra/.are/.asc for AARM/AIRM; .ams/.ran/.asc/.are for AMS). You can change any file's type, specimen ID, or path right here.",
+                            1 => "Verify every specimen has the right AARM, AIRM, and AMS file linked. Click Change… or Choose… on any row to swap or assign a file (.jr6, .are, .asc, .ams, .ran).",
                             _ => "Double-check the final matrix before saving. You can still click Change… or Choose… in any cell without losing your work.",
                         };
                         super::info_icon(ui, tip);
@@ -1729,11 +1828,7 @@ impl AnisoProjectState {
                     }
                 }
                 SetupFileAction::AddKind(kind) => {
-                    let ext = if kind == Kind::Ams {
-                        &["ams", "AMS"][..]
-                    } else {
-                        &["jr6", "jra", "JR6", "JRA"][..]
-                    };
+                    let ext = kind_file_extensions(kind);
                     if let Some(files) = fdialog::FileDialog::new()
                         .set_title(format!("Add {} file(s)", kind.token()))
                         .set_directory(&base_dir)
@@ -1764,11 +1859,7 @@ impl AnisoProjectState {
                 SetupFileAction::ReplaceLink(idx) => {
                     if let Some(link) = self.draft.get(idx) {
                         let kind = link.kind;
-                        let ext = if kind == Kind::Ams {
-                            &["ams", "AMS"][..]
-                        } else {
-                            &["jr6", "jra", "JR6", "JRA"][..]
-                        };
+                        let ext = kind_file_extensions(kind);
                         let start_dir = link.path.parent().unwrap_or(&base_dir);
                         if let Some(path) = fdialog::FileDialog::new()
                             .set_title(format!("Change {} file for {}", kind.token(), link.core))
@@ -1783,11 +1874,7 @@ impl AnisoProjectState {
                     }
                 }
                 SetupFileAction::PickSlot { core, kind } => {
-                    let ext = if kind == Kind::Ams {
-                        &["ams", "AMS"][..]
-                    } else {
-                        &["jr6", "jra", "JR6", "JRA"][..]
-                    };
+                    let ext = kind_file_extensions(kind);
                     if let Some(path) = fdialog::FileDialog::new()
                         .set_title(format!("Choose {} file for {core}", kind.token()))
                         .set_directory(&base_dir)
@@ -1913,6 +2000,87 @@ mod tests {
         let reopened = AnisoProject::read(&proj_path).unwrap();
         assert_eq!(reopened.links.len(), 1);
         assert!(reopened.cubes["AB001"]["B12"].airm.is_some());
+    }
+
+    #[test]
+    fn project_links_are_and_asc_for_all_anisotropy_kinds() {
+        let dir = std::env::temp_dir().join(format!(
+            "ams-aniso-are-asc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Synthetic .are (64-byte header + 1 x 64-byte record)
+        let mut are = vec![b' '; 64];
+        are[0] = 3;
+        are[1] = 0;
+        are[48..60].copy_from_slice(b"6  0  6  0  ");
+        let mut rec = vec![0u8; 64];
+        rec[..12].fill(b' ');
+        rec[..3].copy_from_slice(b"A01");
+        rec[16..20].copy_from_slice(&200.0f32.to_le_bytes());
+        // (nn, ee, dd, ne, ed, nd) -> K1 strictly along North (Dec=0, Inc=0)
+        for (i, v) in [1.3f32, 1.0, 0.7, 0.0, 0.0, 0.0].iter().enumerate() {
+            rec[20 + 4 * i..24 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        are.extend(rec);
+        let are_path = dir.join("ZZ01_AARM_use.are");
+        std::fs::write(&are_path, are).unwrap();
+
+        let asc_text = "\
+A01              ANISOTROPY OF SUSCEPTIBILITY    Program Safyr7
+********
+Azi     0      O.P. :   6   0   6   0                 Nom. vol. 10.00
+Dip     0      Demag. fac. :  NO   Holder  0.00E+00   Act. vol. 10.00
+  Field         Mean      Standard              Tests for anisotropy
+  [A/m]         susc.     err. [%]             F        F12        F23
+ 400 F1       1.000E-03    0.0500            120.5       12.3       18.4
+          Normed principal                     95% confidence angles
+          susceptibilities                   E12        E23        E13
+   1.2000      1.0000      0.8000            0.4        0.3        0.2
++- 0.0010      0.0010      0.0010
+                  Principal directions             Normed tensor
+Specimen  D          0      90       0        1.2000   1.0000   0.8000
+system    I          0       0      90        0.0000   0.0000   0.0000
+";
+        let asc_airm = dir.join("ZZ01_AIRM_use.asc");
+        let asc_ams = dir.join("ZZ01_AMS_use.asc");
+        std::fs::write(&asc_airm, asc_text).unwrap();
+        std::fs::write(&asc_ams, asc_text).unwrap();
+
+        // File extension pickers must include .are and .asc
+        assert!(kind_file_extensions(Kind::Aarm).contains(&"are"));
+        assert!(kind_file_extensions(Kind::Aarm).contains(&"asc"));
+        assert!(kind_file_extensions(Kind::Airm).contains(&"are"));
+        assert!(kind_file_extensions(Kind::Airm).contains(&"asc"));
+        assert!(kind_file_extensions(Kind::Ams).contains(&"asc"));
+        assert!(kind_file_extensions(Kind::Ams).contains(&"are"));
+
+        let proj_path = dir.join("ZZ_anisotropy_rockmag_dependancy.json");
+        let proj = AnisoProject::load(
+            proj_path.clone(),
+            vec![
+                Link { core: "ZZ01".into(), kind: Kind::Aarm, path: are_path },
+                Link { core: "ZZ01".into(), kind: Kind::Airm, path: asc_airm },
+                Link { core: "ZZ01".into(), kind: Kind::Ams, path: asc_ams },
+            ],
+        )
+        .unwrap();
+        let cube = &proj.cubes["ZZ01"]["A01"];
+        let aarm = cube.aarm.as_ref().expect("AARM loaded from .are");
+        assert!(cube.airm.is_some(), "AIRM loaded from .asc");
+        assert!(cube.ams.is_some(), "AMS loaded from .asc");
+        // Verify NED coordinate frame: K1 must lie along North [1, 0, 0]
+        assert!(aarm.vecs[0][0].abs() > 0.99, "K1 vector should be North: {:?}", aarm.vecs[0]);
+        assert!((aarm.mean - 200e-6).abs() < 1e-8, "Km should scale from 1e-6: {}", aarm.mean);
+
+        proj.save().unwrap();
+        let reopened = AnisoProject::read(&proj_path).unwrap();
+        assert_eq!(reopened.links.len(), 3);
     }
 
     #[test]

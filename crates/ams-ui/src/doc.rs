@@ -262,13 +262,42 @@ pub fn read_owens_marks(ams: &Path) -> Vec<bool> {
     r[a + 1..b].split(',').filter_map(|t| match t.trim() { "1" => Some(true), "0" => Some(false), _ => None }).collect()
 }
 
-/// A data file the program opens: `.ams`, or Anisoft 4.2's `.ran` (converted in memory).
+/// A data file the program opens: `.ams`, Anisoft 4.2's `.ran`, REMA6W's `.are`, or Safyr7's `.asc` (converted in memory).
 pub fn is_ams(p: &Path) -> bool {
-    p.extension().map_or(false, |e| e.eq_ignore_ascii_case("ams") || e.eq_ignore_ascii_case("ran"))
+    p.extension().map_or(false, |e| {
+        e.eq_ignore_ascii_case("ams")
+            || e.eq_ignore_ascii_case("ran")
+            || e.eq_ignore_ascii_case("are")
+            || e.eq_ignore_ascii_case("asc")
+    })
 }
 
 pub fn is_ran(p: &Path) -> bool {
     p.extension().map_or(false, |e| e.eq_ignore_ascii_case("ran"))
+}
+
+pub fn is_are(p: &Path) -> bool {
+    p.extension().map_or(false, |e| e.eq_ignore_ascii_case("are"))
+}
+
+pub fn is_asc(p: &Path) -> bool {
+    p.extension().map_or(false, |e| e.eq_ignore_ascii_case("asc"))
+}
+
+fn decode_file_bytes(path: &Path, bytes: &[u8]) -> Result<(Vec<u8>, Option<String>), String> {
+    if is_ran(path) {
+        let r = ams_core::import::ran_to_records(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((r, Some("converted from a .ran file".to_string())))
+    } else if is_are(path) {
+        let r = ams_core::import::are_to_records(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((r, Some("converted from a .are file".to_string())))
+    } else if is_asc(path) {
+        let text = String::from_utf8_lossy(bytes);
+        let r = ams_core::import::asc_to_records(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((r, Some("converted from an .asc file".to_string())))
+    } else {
+        Ok((bytes.to_vec(), None))
+    }
 }
 
 fn stem_of(p: &Path) -> String {
@@ -309,16 +338,14 @@ pub fn read_records(path: &Path, partner: Option<&Path>) -> Result<(Vec<u8>, Opt
         }
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let ran = is_ran(path);
-    let base = if ran { ams_core::import::ran_to_records(&bytes).map_err(|e| format!("{}: {e}", path.display()))? } else { bytes };
-    let mut note = ran.then(|| "converted from a .ran file".to_string());
+    let (base, mut note) = decode_file_bytes(path, &bytes)?;
     // an out-of-phase half opened by itself: its in-phase file stays the main one, so there is nothing to join
     let partner: Option<PathBuf> = partner.map(|p| p.to_path_buf()).or_else(|| find_partner(path));
     if let Some(pp) = partner {
         let have_op = base.chunks_exact(ams_core::ams::RECORD_LEN).any(|r| ams_core::phases::block_has_data(r, ams_core::ams::OFF_KIM));
         if !have_op {
             let pb = std::fs::read(&pp).map_err(|e| format!("{}: {e}", pp.display()))?;
-            let op = if is_ran(&pp) { ams_core::import::ran_to_records(&pb).map_err(|e| format!("{}: {e}", pp.display()))? } else { pb };
+            let (op, _) = decode_file_bytes(&pp, &pb)?;
             let (m, rep) = ams_core::phases::merge_phases(&base, &op).map_err(|e| format!("{} + {}: {e}", path.display(), pp.display()))?;
             note = Some(format!(
                 "in-phase from {}, out-of-phase from {}: {} specimen(s) joined{}",
@@ -365,7 +392,7 @@ mod tests {
 
     fn tmp_doc() -> (tempdir::D, PathBuf) {
         let d = tempdir::D::new();
-        let ph = Phase { km: 1e-3, sd: [1e-3; 3], tensor: sym(1.2e-3, 1.0e-3, 0.8e-3, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0] };
+        let ph = Phase { km: 1e-3, sd: [1e-3; 3], tensor: sym(1.2e-3, 1.0e-3, 0.8e-3, 0.0, 0.0, 0.0), ftest: [5.0, 1.0, 1.0], conf: [0.0; 3] };
         let mut b = build_record("ZZ01-A1", &ph, &ph, 400.0, 1220.0);
         b.extend(build_record("ZZ01-B1", &ph, &ph, 400.0, 1220.0));
         let p = d.0.join("ZZ01.ams");

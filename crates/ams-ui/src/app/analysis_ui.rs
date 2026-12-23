@@ -492,7 +492,7 @@ impl App {
                         });
                     }
                     ui.label(RichText::new("SD = standard deviation over the specimens (the original calls it SEM).").small().weak());
-                    ui.label(RichText::new("Bootstrap: 500 resamples, 95 % ellipse; this program's own method, so it differs from the original.").small().weak());
+                    ui.label(RichText::new("Bootstrap: Anisoft 6 parametric bootstrap (Constable & Tauxe 1990 / Chadima & Jelinek), 500 draws, 95 % ellipse.").small().weak());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if big_btn(ui, Icon::Save, "Export Data", true, dark) {
@@ -549,8 +549,8 @@ impl App {
             if recalc {
                 let axes: Vec<Vec3> = idx.iter().map(|&i| { let (d, n) = derived[i].axes.dec_inc[axis]; from_dec_inc(d, n) }).collect();
                 let k = ui_state.smooth.max(1) as f64;
-                let grid = density::density(&axes, 260, k);
-                let peak = if axes.is_empty() { 0.0 } else { density::peak(&axes, k).max(grid.max) };
+                let grid = density::density(&axes, density::ANISOFT_GRID_N, k);
+                let peak = grid.max;
                 let eig = density::orientation_eigen(&axes);
                 ui_state.calc = Some(ContourCalc { stamp, axes, grid, peak, eig, tex: None });
                 recalc = false;

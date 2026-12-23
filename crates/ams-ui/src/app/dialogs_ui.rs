@@ -535,8 +535,11 @@ impl App {
 
     pub(super) fn import_files(&mut self) {
         let mut dlg = crate::fdialog::FileDialog::new()
-            .add_filter("Anisoft 4.2 / AGICO binary (*.ran)", &["ran"])
-            .add_filter("Comma-delimited (*.csv)", &["csv"])
+            .add_filter("Anisotropy files (*.ran, *.are, *.asc, *.csv)", &["ran", "are", "asc", "csv", "RAN", "ARE", "ASC", "CSV"])
+            .add_filter("Anisoft 4.2 / AGICO binary (*.ran)", &["ran", "RAN"])
+            .add_filter("REMA6W binary tensor (*.are)", &["are", "ARE"])
+            .add_filter("AGICO ASCII report (*.asc)", &["asc", "ASC"])
+            .add_filter("Comma-delimited (*.csv)", &["csv", "CSV"])
             .set_title("Import Data File(s)");
         if self.browser_dir.is_dir() {
             dlg = dlg.set_directory(&self.browser_dir);
@@ -546,13 +549,21 @@ impl App {
         let read = std::fs::read(&p).map_err(|e| e.to_string());
         let mut joined_note: Option<String> = None;
         let res = read.and_then(|bytes| match ext.as_str() {
-            // a .ran with its out-of-phase partner next to it (X.ran + X_Im.ran) comes in as full records
+            // a .ran / .are / .asc with its out-of-phase partner next to it (X + X_Im) comes in as full records
             "ran" => crate::doc::read_records(&p, None).map(|(r, note)| {
                 joined_note = note.filter(|n| n.contains("joined"));
                 (r, 0usize)
             }).or_else(|_| ams_core::import::ran_to_records(&bytes).map(|r| (r, 0usize))),
+            "are" => crate::doc::read_records(&p, None).map(|(r, note)| {
+                joined_note = note.filter(|n| n.contains("joined"));
+                (r, 0usize)
+            }).or_else(|_| ams_core::import::are_to_records(&bytes).map(|r| (r, 0usize))),
+            "asc" => crate::doc::read_records(&p, None).map(|(r, note)| {
+                joined_note = note.filter(|n| n.contains("joined"));
+                (r, 0usize)
+            }).or_else(|_| ams_core::import::asc_to_records(&String::from_utf8_lossy(&bytes)).map(|r| (r, 0usize))),
             "csv" => ams_core::import::csv_to_records(&String::from_utf8_lossy(&bytes)),
-            _ => Err("Import reads .ran (Anisoft 4.2) and .csv (written by Anisoft or AMS Studio) files. The other lab formats of the original's list (ASC, SI2B, AMSSpin, SushiBar, TorqueZurich, AMSBurgos, IODP, BillMorris, Toulouse, Molyneux) are not supported.".to_string()),
+            _ => Err("Import reads .ran (Anisoft 4.2), .are (REMA6W), .asc (AGICO Safyr7/Kappabridge) and .csv (written by Anisoft or AMS Studio) files. The other lab formats of the original's list (SI2B, AMSSpin, SushiBar, TorqueZurich, AMSBurgos, IODP, BillMorris, Toulouse, Molyneux) are not supported.".to_string()),
         });
         match res {
             Ok((raw, skipped)) => {
@@ -561,9 +572,9 @@ impl App {
                     Ok(d) => {
                         let n = d.specs.len();
                         self.set_doc(d);
-                        self.info = Some(format!("Imported {n} specimen(s) from {}{}.\nUse File > Save Active Records As to keep them as an .ams file.{}", p.display(), if skipped > 0 { format!(" ({skipped} unreadable row(s) skipped)") } else { String::new() }, match (&joined_note, ext == "ran") {
-                            (Some(n), _) => format!("\n{n}. A .ran file has no standard deviations and no F-tests."),
-                            (None, true) => "\nThis .ran file has no out-of-phase partner next to it (named like X_Im.ran), so it has no out-of-phase data; use Edit > Recombine to join a pair. A .ran file has no standard deviations and no F-tests.".to_string(),
+                        self.info = Some(format!("Imported {n} specimen(s) from {}{}.\nUse File > Save Active Records As to keep them as an .ams file.{}", p.display(), if skipped > 0 { format!(" ({skipped} unreadable row(s) skipped)") } else { String::new() }, match (&joined_note, ext == "ran" || ext == "are") {
+                            (Some(n), _) => format!("\n{n}. A .{ext} file has no standard deviations and no F-tests."),
+                            (None, true) => format!("\nThis .{ext} file has no out-of-phase partner next to it (named like X_Im.{ext}), so it has no out-of-phase data; use Edit > Recombine to join a pair. A .{ext} file has no standard deviations and no F-tests."),
                             _ => String::new(),
                         }));
                     }

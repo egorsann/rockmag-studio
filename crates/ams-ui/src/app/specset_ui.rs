@@ -44,7 +44,7 @@ impl Default for SetOpts {
 
 impl SetOpts {
     pub fn to_text(&self) -> String {
-        let k = match self.kind { Kind::Ams => "ams", Kind::Ran => "ran" };
+        let k = self.kind.ext();
         let l = match self.layout { FileLayout::Auto => "auto", FileLayout::OwnFolders => "own", FileLayout::OneFolder => "one" };
         let p = match self.phases { Phases::Off => "off", Phases::ByName => "name", Phases::Yes => "yes" };
         let s = match self.scheme {
@@ -62,7 +62,12 @@ impl SetOpts {
             return None;
         }
         Some(SetOpts {
-            kind: if v[0] == "ran" { Kind::Ran } else { Kind::Ams },
+            kind: match v[0] {
+                "ran" => Kind::Ran,
+                "are" => Kind::Are,
+                "asc" => Kind::Asc,
+                _ => Kind::Ams,
+            },
             layout: match v[1] { "own" => FileLayout::OwnFolders, "one" => FileLayout::OneFolder, _ => FileLayout::Auto },
             phases: match v[2] { "off" => Phases::Off, "yes" => Phases::Yes, _ => Phases::ByName },
             scheme: match v[3] {
@@ -302,11 +307,20 @@ impl App {
                 Ok(raw) => {
                     sd.rx = None;
                     sd.scanning = false;
-                    // the questions start from what the folder holds: .ams unless there are only .ran files
-                    let (n_ams, n_ran) = raw.counts();
-                    if n_ams == 0 && n_ran > 0 {
-                        sd.opts.kind = Kind::Ran;
-                    } else if n_ran == 0 {
+                    // the questions start from what the folder holds: .ams unless another type is the only one present
+                    let n_ams = raw.count_kind(Kind::Ams);
+                    let n_ran = raw.count_kind(Kind::Ran);
+                    let n_are = raw.count_kind(Kind::Are);
+                    let n_asc = raw.count_kind(Kind::Asc);
+                    if n_ams == 0 {
+                        if n_ran > 0 {
+                            sd.opts.kind = Kind::Ran;
+                        } else if n_asc > 0 {
+                            sd.opts.kind = Kind::Asc;
+                        } else if n_are > 0 {
+                            sd.opts.kind = Kind::Are;
+                        }
+                    } else if n_ran == 0 && n_are == 0 && n_asc == 0 {
                         sd.opts.kind = Kind::Ams;
                     }
                     sd.raw = raw;
@@ -746,13 +760,16 @@ use egui::Stroke;
 /// The questions before the list of main files: where the files lie, which file type, whether the phases are split and
 /// how the specimen ID is written. Returns (continue, cancel).
 fn ask_ui(ui: &mut Ui, sd: &mut SetDialog, dark: bool, _hint: &str) -> (bool, bool) {
-    let (n_ams, n_ran) = sd.raw.counts();
+    let n_ams = sd.raw.count_kind(Kind::Ams);
+    let n_ran = sd.raw.count_kind(Kind::Ran);
+    let n_are = sd.raw.count_kind(Kind::Are);
+    let n_asc = sd.raw.count_kind(Kind::Asc);
     let before = sd.opts;
     ui.horizontal(|ui| {
         ui.label(RichText::new("How are your specimen files stored?").strong().size(20.0));
         super::info_icon(ui, "Three short questions so that AMS Studio finds the right file of every specimen. The answers are remembered for the next time you open a folder.\nThe pre-selected answers are what the program saw in the names; if they are right, press Continue.");
     });
-    ui.label(RichText::new(format!("Found: .ams files (n={n_ams}), .ran files (n={n_ran}) in folders (n={})", sd.raw.dirs.len())).weak());
+    ui.label(RichText::new(format!("Found: .ams (n={n_ams}), .ran (n={n_ran}), .are (n={n_are}), .asc (n={n_asc}) in folders (n={})", sd.raw.dirs.len())).weak());
 
     ui.label(RichText::new("1.  Where are your files?").strong().size(16.0));
     if card(ui, sd.opts.layout == FileLayout::OwnFolders, "Each specimen has its own folder", "parent/ER01/ER01_use.ams    parent/ER02/ER02_use.ams", "One folder per specimen, with that specimen's data files inside (a folder with a single file also counts). The folder is the specimen; the file names only matter when a folder holds several files.", dark) {
@@ -776,6 +793,12 @@ fn ask_ui(ui: &mut Ui, sd: &mut SetDialog, dark: bool, _hint: &str) -> (bool, bo
         }
         if chip(ui, sd.opts.kind == Kind::Ran, &format!(".ran  (n={n_ran})")) {
             sd.opts.kind = Kind::Ran;
+        }
+        if chip(ui, sd.opts.kind == Kind::Are, &format!(".are  (n={n_are})")) {
+            sd.opts.kind = Kind::Are;
+        }
+        if chip(ui, sd.opts.kind == Kind::Asc, &format!(".asc  (n={n_asc})")) {
+            sd.opts.kind = Kind::Asc;
         }
     });
 
